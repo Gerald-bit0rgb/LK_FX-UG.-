@@ -35,7 +35,18 @@ data class ChartOverlaySettings(
     val showBreakerBlocks: Boolean = true,
     val showLiquidity: Boolean = false,
     val showPremiumDiscount: Boolean = true,
-    val showSessionLevels: Boolean = false
+    val showSessionLevels: Boolean = false,
+    // AI-powered three-timeframe chart annotation visibility controls
+    val showAiAnnotations: Boolean = true,
+    val showAiDtf: Boolean = true,
+    val showAiEtf: Boolean = true,
+    val showAiCetf: Boolean = true,
+    val showAiSwings: Boolean = true,
+    val showAiBosChoch: Boolean = true,
+    val showAiLiquidity: Boolean = true,
+    val showAiOrderBlocks: Boolean = true,
+    val showAiFvgs: Boolean = true,
+    val showAiPremiumDiscount: Boolean = true
 )
 
 data class AppPreferences(
@@ -49,6 +60,7 @@ data class AppPreferences(
     val mtfConfig: MtfConfig = MtfConfig(),
     val notificationsEnabled: Boolean = true,
     val backgroundMonitorEnabled: Boolean = true,
+    val autoAiMonitorEnabled: Boolean = true,
     val watchlistSymbols: Set<String> = emptySet()
 )
 
@@ -61,6 +73,7 @@ class PreferencesStore(private val context: Context) {
         val MIN_RR = doublePreferencesKey("min_rr")
         val NOTIFS = booleanPreferencesKey("notifications_enabled")
         val BG_MONITOR = booleanPreferencesKey("background_monitor_enabled")
+        val AUTO_AI_MONITOR = booleanPreferencesKey("auto_ai_monitor_enabled")
         val WATCHLIST = stringSetPreferencesKey("signal_watchlist")
         val GUEST_DRAWINGS = stringPreferencesKey("guest_drawings_json")
         val GUEST_TRADES = stringPreferencesKey("guest_trades_json")
@@ -77,6 +90,16 @@ class PreferencesStore(private val context: Context) {
         val OV_LIQ = booleanPreferencesKey("ov_liq")
         val OV_PD = booleanPreferencesKey("ov_pd")
         val OV_SESS = booleanPreferencesKey("ov_sess")
+        val OV_AI_ALL = booleanPreferencesKey("ov_ai_all")
+        val OV_AI_DTF = booleanPreferencesKey("ov_ai_dtf")
+        val OV_AI_ETF = booleanPreferencesKey("ov_ai_etf")
+        val OV_AI_CETF = booleanPreferencesKey("ov_ai_cetf")
+        val OV_AI_SWINGS = booleanPreferencesKey("ov_ai_swings")
+        val OV_AI_BOS = booleanPreferencesKey("ov_ai_bos")
+        val OV_AI_LIQ = booleanPreferencesKey("ov_ai_liq")
+        val OV_AI_OB = booleanPreferencesKey("ov_ai_ob")
+        val OV_AI_FVG = booleanPreferencesKey("ov_ai_fvg")
+        val OV_AI_PD = booleanPreferencesKey("ov_ai_pd")
 
         val EXT_BARS = intPreferencesKey("smc_ext_bars")
         val INT_BARS = intPreferencesKey("smc_int_bars")
@@ -107,6 +130,7 @@ class PreferencesStore(private val context: Context) {
             minRiskReward = minRrVal,
             notificationsEnabled = p[Keys.NOTIFS] ?: true,
             backgroundMonitorEnabled = p[Keys.BG_MONITOR] ?: true,
+            autoAiMonitorEnabled = p[Keys.AUTO_AI_MONITOR] ?: true,
             watchlistSymbols = p[Keys.WATCHLIST] ?: emptySet(),
             overlays = ChartOverlaySettings(
                 showVolume = p[Keys.OV_VOL] ?: true,
@@ -118,7 +142,17 @@ class PreferencesStore(private val context: Context) {
                 showBreakerBlocks = p[Keys.OV_BB] ?: true,
                 showLiquidity = p[Keys.OV_LIQ] ?: false,
                 showPremiumDiscount = p[Keys.OV_PD] ?: true,
-                showSessionLevels = p[Keys.OV_SESS] ?: false
+                showSessionLevels = p[Keys.OV_SESS] ?: false,
+                showAiAnnotations = p[Keys.OV_AI_ALL] ?: true,
+                showAiDtf = p[Keys.OV_AI_DTF] ?: true,
+                showAiEtf = p[Keys.OV_AI_ETF] ?: true,
+                showAiCetf = p[Keys.OV_AI_CETF] ?: true,
+                showAiSwings = p[Keys.OV_AI_SWINGS] ?: true,
+                showAiBosChoch = p[Keys.OV_AI_BOS] ?: true,
+                showAiLiquidity = p[Keys.OV_AI_LIQ] ?: true,
+                showAiOrderBlocks = p[Keys.OV_AI_OB] ?: true,
+                showAiFvgs = p[Keys.OV_AI_FVG] ?: true,
+                showAiPremiumDiscount = p[Keys.OV_AI_PD] ?: true
             ),
             smcConfig = SmcConfig(
                 externalLeftBars = ext,
@@ -183,6 +217,10 @@ class PreferencesStore(private val context: Context) {
         context.lkfxDataStore.edit { it[Keys.BG_MONITOR] = enabled }
     }
 
+    suspend fun setAutoAiMonitorEnabled(enabled: Boolean) {
+        context.lkfxDataStore.edit { it[Keys.AUTO_AI_MONITOR] = enabled }
+    }
+
     suspend fun toggleWatchlistSymbol(symbol: String): Boolean {
         val clean = symbol.trim().uppercase()
         var added = false
@@ -211,6 +249,16 @@ class PreferencesStore(private val context: Context) {
             it[Keys.OV_LIQ] = overlays.showLiquidity
             it[Keys.OV_PD] = overlays.showPremiumDiscount
             it[Keys.OV_SESS] = overlays.showSessionLevels
+            it[Keys.OV_AI_ALL] = overlays.showAiAnnotations
+            it[Keys.OV_AI_DTF] = overlays.showAiDtf
+            it[Keys.OV_AI_ETF] = overlays.showAiEtf
+            it[Keys.OV_AI_CETF] = overlays.showAiCetf
+            it[Keys.OV_AI_SWINGS] = overlays.showAiSwings
+            it[Keys.OV_AI_BOS] = overlays.showAiBosChoch
+            it[Keys.OV_AI_LIQ] = overlays.showAiLiquidity
+            it[Keys.OV_AI_OB] = overlays.showAiOrderBlocks
+            it[Keys.OV_AI_FVG] = overlays.showAiFvgs
+            it[Keys.OV_AI_PD] = overlays.showAiPremiumDiscount
         }
     }
 

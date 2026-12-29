@@ -10,15 +10,18 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.example.data.ai.GeminiSmcEngine
 import com.example.data.firebase.LkFxRepository
+import com.example.data.local.AiSignalStore
 import com.example.data.local.PreferencesStore
 import com.example.data.model.AssetClass
 import com.example.data.model.ProviderType
-import com.example.data.model.SetupStatus
 import com.example.data.model.SupportedInstruments
 import com.example.data.network.MarketDataService
+import com.example.domain.engine.AiSafetyValidator
 import com.example.domain.engine.MtfEngine
 import com.example.domain.engine.SessionEngine
 import com.example.domain.engine.SmcEngine
@@ -78,7 +81,8 @@ class MarketMonitorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent == null || intent.action == ACTION_STOP) {
+            _isRunning.value = false
             stopSelf()
             return START_NOT_STICKY
         }
@@ -90,7 +94,7 @@ class MarketMonitorService : Service() {
             activePairsCount = 0
         )
 
-        try {
+        val fgStarted = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -100,15 +104,45 @@ class MarketMonitorService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, initialNotif)
             }
-        } catch (e: Exception) {
-            // Fallback for edge cases
-            runCatching { startForeground(NOTIFICATION_ID, initialNotif) }
+            true
+        } catch (e: Throwable) {
+            Log.e(TAG, "Unable to promote MarketMonitorService to foreground", e)
+            false
         }
 
+        if (!fgStarted) {
+            _isRunning.value = false
+            _lastStatus.value = "Background monitor unavailable"
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        _isRunning.value = true
         startMonitoringLoop()
 
-        return START_STICKY
+        // START_NOT_STICKY prevents Android 12-16+ from crashing with
+        // ForegroundServiceStartNotAllowedException on silent background restarts.
+        return START_NOT_STICKY
     }
+
+    override fun onTimeout(startId: Int) {
+        handleForegroundTimeout("timeout")
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleForegroundTimeout("dataSync timeout ($fgsType)")
+    }
+
+    private fun handleForegroundTimeout(reason: String) {
+        Log.w(TAG, "MarketMonitorService stopped due to OS $reason")
+        monitorLoopJob?.cancel()
+        _isRunning.value = false
+        _lastStatus.value = "Sentinel paused (system limit)"
+        stopSelf()
+    }
+
+    private fun currentFirebaseUid(): String? =
+        runCatching { Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() } }.getOrNull()
 
     private fun startMonitoringLoop() {
         if (monitorLoopJob?.isActive == true) return
@@ -116,13 +150,14 @@ class MarketMonitorService : Service() {
         monitorLoopJob = serviceScope.launch {
             val prefsStore = PreferencesStore(applicationContext)
             val marketService = MarketDataService(applicationContext)
+            val geminiSmcEngine = GeminiSmcEngine()
             val dedupPrefs = applicationContext.getSharedPreferences(PREF_DEDUP, Context.MODE_PRIVATE)
             val notifManager = NotificationManagerCompat.from(this@MarketMonitorService)
 
             while (isActive) {
                 try {
                     // Acquire wake lock for cycle duration with safety timeout
-                    wakeLock?.acquire(12_000L)
+                    runCatching { wakeLock?.acquire(12_000L) }
 
                     val prefs = prefsStore.preferencesFlow.first()
                     if (!prefs.notificationsEnabled || !prefs.backgroundMonitorEnabled) {
@@ -136,13 +171,14 @@ class MarketMonitorService : Service() {
                     val guestTrades = prefsStore.guestTradesFlow.first().filter { it.status == "OPEN" }
 
                     // Also load cloud alerts and trades if logged in
-                    val cloudAlerts = if (Firebase.auth.currentUser != null) {
+                    val activeUid = currentFirebaseUid()
+                    val cloudAlerts = if (activeUid != null) {
                         runCatching {
                             LkFxRepository(applicationContext).observeAlerts().first().filter { it.status == "ACTIVE" }
                         }.getOrDefault(emptyList())
                     } else emptyList()
 
-                    val cloudTrades = if (Firebase.auth.currentUser != null) {
+                    val cloudTrades = if (activeUid != null) {
                         runCatching {
                             LkFxRepository(applicationContext).observeTrades().first().filter { it.status == "OPEN" }
                         }.getOrDefault(emptyList())
@@ -189,7 +225,7 @@ class MarketMonitorService : Service() {
                                 alert.id,
                                 mapOf("status" to "TRIGGERED", "lastTriggeredAtMs" to now, "triggerPrice" to eval.livePrice)
                             )
-                        } else if (Firebase.auth.currentUser != null && alert.id.isNotBlank()) {
+                        } else if (activeUid != null && alert.id.isNotBlank()) {
                             runCatching {
                                 LkFxRepository(applicationContext).updateAlert(
                                     alert.id,
@@ -241,14 +277,37 @@ class MarketMonitorService : Service() {
                         }
                     }
 
-                    // 4. Multi-Timeframe SMC / ICT Analysis across Watchlist
-                    val fxClosed = SessionEngine.isFxWeekendClosed(now)
-                    val cfg = prefs.mtfConfig.copy(minRiskReward = prefs.minRiskReward)
-                    val smcCfg = prefs.smcConfig
+                    // 4. Primary Gemini 3-TF AI SMC Monitoring (Strictly candle-close deduplicated)
+                    val userScopeId = activeUid ?: "guest"
+                    val aiStore = AiSignalStore(applicationContext, userScopeId)
 
-                    val semaphore = Semaphore(2)
-                    val confirmedPlans = if (watchedSymbols.isNotEmpty()) {
-                        coroutineScope {
+                    // 4a. Evaluate lifecycle transitions for existing approved AI signals against live quotes
+                    for (snap in aiStore.loadHistory()) {
+                        if (!snap.isApprovedAiSignal) continue
+                        val livePrice = quotes[snap.symbol]?.price ?: continue
+                        val nextStatus = AiSafetyValidator.evaluateLifecycleTransition(snap, livePrice, now) ?: continue
+                        aiStore.updateLifecycle(snap.id, nextStatus, livePrice, now)
+                        SignalNotificationHelper.notifyAiLifecycleUpdate(
+                            context = applicationContext,
+                            snapshot = snap,
+                            newStatus = nextStatus,
+                            livePrice = livePrice
+                        )
+                        delay(120L)
+                    }
+
+                    // 4b. Run Gemini 3-TF analysis ONLY when a DTF/ETF/CETF candle closes
+                    var aiStatusSummary = "AI Auto OFF"
+                    if (prefs.autoAiMonitorEnabled && watchedSymbols.isNotEmpty()) {
+                        val fxClosed = SessionEngine.isFxWeekendClosed(now)
+                        val cfg = prefs.mtfConfig.copy(minRiskReward = prefs.minRiskReward)
+                        val smcCfg = prefs.smcConfig
+                        var analyzedCount = 0
+                        var approvedCount = 0
+                        var errorCount = 0
+
+                        val semaphore = Semaphore(2)
+                        val outcomes = coroutineScope {
                             watchedSymbols.map { sym ->
                                 async {
                                     semaphore.withPermit {
@@ -261,10 +320,22 @@ class MarketMonitorService : Service() {
                                         val is24x7 = inst.assetClass == AssetClass.CRYPTO || inst.assetClass == AssetClass.DERIV
                                         if (fxClosed && !is24x7) return@withPermit null
 
-                                        val d = marketService.fetchCandles(inst, cfg.directionTf, 250).getOrNull() ?: return@withPermit null
-                                        val m = marketService.fetchCandles(inst, cfg.middleTf, 250).getOrNull() ?: return@withPermit null
-                                        val e = marketService.fetchCandles(inst, cfg.entryTf, 250).getOrNull() ?: return@withPermit null
+                                        val d = marketService.fetchCandles(inst, cfg.directionTf, 160).getOrNull() ?: return@withPermit null
+                                        val m = marketService.fetchCandles(inst, cfg.middleTf, 160).getOrNull() ?: return@withPermit null
+                                        val e = marketService.fetchCandles(inst, cfg.entryTf, 160).getOrNull() ?: return@withPermit null
 
+                                        val dClosed = d.filter { it.closed }.ifEmpty { d.dropLast(1) }
+                                        val mClosed = m.filter { it.closed }.ifEmpty { m.dropLast(1) }
+                                        val eClosed = e.filter { it.closed }.ifEmpty { e.dropLast(1) }
+                                        val candleFp = GeminiSmcEngine.buildCandleCloseFingerprint(inst.symbol, cfg, dClosed, mClosed, eClosed)
+                                        if (aiStore.getLastCandleFingerprint(inst.symbol) == candleFp) {
+                                            return@withPermit null
+                                        }
+
+                                        val newsWarning = TradeLifecycleEngine.findUpcomingNewsWarning(inst.symbol, calendarEvents, now)
+                                        if (newsWarning != null && isImminentNews(newsWarning)) return@withPermit null
+
+                                        // Legacy SmcEngine/MtfEngine is diagnostic comparison ONLY
                                         val dtfLevels = SessionEngine.computeSessionLevels(d, nowMs = now)
                                         val mtfLevels = SessionEngine.computeSessionLevels(m, nowMs = now)
                                         val sessionLevels = mtfLevels.copy(
@@ -273,53 +344,65 @@ class MarketMonitorService : Service() {
                                             previousWeekHigh = mtfLevels.previousWeekHigh ?: dtfLevels.previousWeekHigh,
                                             previousWeekLow = mtfLevels.previousWeekLow ?: dtfLevels.previousWeekLow
                                         )
+                                        val legacyDiag = runCatching {
+                                            MtfEngine.analyze(
+                                                symbol = inst.symbol,
+                                                config = cfg,
+                                                dtf = SmcEngine.analyze(inst.symbol, cfg.directionTf.code, d, smcCfg, now, sessionLevels),
+                                                mtf = SmcEngine.analyze(inst.symbol, cfg.middleTf.code, m, smcCfg, now, sessionLevels),
+                                                etf = SmcEngine.analyze(inst.symbol, cfg.entryTf.code, e, smcCfg, now, sessionLevels),
+                                                quote = quotes[inst.symbol]
+                                            )
+                                        }.getOrNull()
 
-                                        val res = MtfEngine.analyze(
+                                        val res = geminiSmcEngine.analyzeThreeTimeframes(
                                             symbol = inst.symbol,
                                             config = cfg,
-                                            dtf = SmcEngine.analyze(inst.symbol, cfg.directionTf.code, d, smcCfg, now, sessionLevels),
-                                            mtf = SmcEngine.analyze(inst.symbol, cfg.middleTf.code, m, smcCfg, now, sessionLevels),
-                                            etf = SmcEngine.analyze(inst.symbol, cfg.entryTf.code, e, smcCfg, now, sessionLevels),
-                                            quote = quotes[inst.symbol]
+                                            dtfCandles = d,
+                                            etfCandles = m,
+                                            cetfCandles = e,
+                                            quote = quotes[inst.symbol],
+                                            calendarEvents = calendarEvents,
+                                            recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
+                                            deterministicComparison = legacyDiag,
+                                            nowMs = now
                                         )
-
-                                        val plan = res.tradePlan ?: return@withPermit null
-                                        if (res.status != SetupStatus.CONFIRMED) return@withPermit null
-                                        if (plan.riskReward < cfg.minRiskReward) return@withPermit null
-                                        if (plan.spreadWarning?.contains("Wide live spread", ignoreCase = true) == true) return@withPermit null
-                                        val newsWarning = TradeLifecycleEngine.findUpcomingNewsWarning(inst.symbol, calendarEvents, now)
-                                        if (newsWarning != null && isImminentNews(newsWarning)) return@withPermit null
-
-                                        sym to plan
+                                        Triple(inst.symbol, candleFp, res)
                                     }
                                 }
                             }.awaitAll().filterNotNull()
                         }
-                    } else emptyList()
 
-                    for ((sym, plan) in confirmedPlans) {
-                        val fingerprint = "${plan.direction.name}_${FormatUtils.formatPrice(plan.entryMid, sym)}_${FormatUtils.formatPrice(plan.stopLoss, sym)}_${FormatUtils.formatPrice(plan.takeProfit1, sym)}"
-                        val lastFp = dedupPrefs.getString("fp_$sym", null)
-                        val lastAt = dedupPrefs.getLong("ts_$sym", 0L)
-                        if (lastFp == fingerprint || (now - lastAt) < 30 * 60_000L) {
-                            continue
+                        for ((sym, candleFp, res) in outcomes) {
+                            res.onSuccess { snapshot ->
+                                analyzedCount++
+                                aiStore.setLastCandleFingerprint(sym, candleFp)
+                                aiStore.saveSnapshot(snapshot)
+                                val plan = snapshot.signalPlan
+                                if (snapshot.isApprovedAiSignal && plan != null) {
+                                    approvedCount++
+                                    aiStore.addApprovedFingerprint(
+                                        AiSafetyValidator.buildSignalFingerprint(
+                                            sym, plan.direction, plan.entryMid, plan.stopLoss, plan.takeProfit1
+                                        )
+                                    )
+                                    SignalNotificationHelper.notifyAiTradeSignal(applicationContext, snapshot)
+                                    delay(150L)
+                                }
+                            }.onFailure {
+                                errorCount++
+                            }
                         }
-                        dedupPrefs.edit()
-                            .putString("fp_$sym", fingerprint)
-                            .putLong("ts_$sym", now)
-                            .apply()
 
-                        SignalNotificationHelper.notifyTradeSignal(
-                            context = applicationContext,
-                            symbol = sym,
-                            statusLabel = "Confirmed ${plan.direction.label} Signal",
-                            plan = plan
-                        )
-                        delay(150L)
+                        aiStatusSummary = when {
+                            errorCount > 0 -> "Gemini unavailable ($errorCount err)"
+                            analyzedCount > 0 -> "AI checked $analyzedCount ($approvedCount approved)"
+                            else -> "AI waiting next candle close"
+                        }
                     }
 
                     val timeStr = TimeUtils.formatTimeOnly(now, prefs.timezoneId)
-                    val statusText = "Active · Watching ${watchedSymbols.size} pairs & ${allActiveAlerts.size} alerts (Checked $timeStr)"
+                    val statusText = "$aiStatusSummary · ${watchedSymbols.size} pairs, ${allActiveAlerts.size} alerts ($timeStr)"
                     _lastStatus.value = statusText
                     _lastTimestamp.value = now
                     updateForegroundNotification(notifManager, statusText, totalTargetSymbols.size)
@@ -354,8 +437,12 @@ class MarketMonitorService : Service() {
     ) {
         if (!SignalNotificationHelper.hasNotificationPermission(this)) return
         val notif = SignalNotificationHelper.buildSentinelNotification(this, statusText, pairsCount)
-        runCatching {
+        try {
             mgr.notify(NOTIFICATION_ID, notif)
+        } catch (se: SecurityException) {
+            Log.w(TAG, "Notification permission revoked during update: ${se.message}")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to update sentinel notification: ${t.message}")
         }
     }
 
@@ -370,6 +457,7 @@ class MarketMonitorService : Service() {
     }
 
     companion object {
+        private const val TAG = "MarketMonitorService"
         const val NOTIFICATION_ID = 9182
         const val ACTION_START = "com.example.core.action.START_MONITOR"
         const val ACTION_STOP = "com.example.core.action.STOP_MONITOR"
@@ -392,8 +480,7 @@ class MarketMonitorService : Service() {
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (e: Exception) {
-                // In some background restrictions, startService is attempted
-                runCatching { context.startService(intent) }
+                Log.w(TAG, "Deferred starting MarketMonitorService: ${e.message}")
             }
         }
 
@@ -401,7 +488,7 @@ class MarketMonitorService : Service() {
             val intent = Intent(context, MarketMonitorService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.stopService(intent)
+            runCatching { context.stopService(intent) }
             _isRunning.value = false
         }
 

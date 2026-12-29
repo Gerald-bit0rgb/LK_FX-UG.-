@@ -1,0 +1,68 @@
+package com.example
+
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.os.Process
+import android.util.Log
+import com.example.core.CrashReportActivity
+import java.io.PrintWriter
+import java.io.StringWriter
+import kotlin.system.exitProcess
+
+/**
+ * Custom Application entry point that records uncaught exceptions and routes them to
+ * [CrashReportActivity] (with an anti-loop guard) so users can inspect or share exact errors.
+ */
+class LkFxApplication : Application() {
+
+    override fun onCreate() {
+        super.onCreate()
+        installCrashReporter()
+    }
+
+    private fun installCrashReporter() {
+        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val now = System.currentTimeMillis()
+                val prefs = getSharedPreferences(CrashReportActivity.PREFS_NAME, Context.MODE_PRIVATE)
+                val lastCrashMs = prefs.getLong(CrashReportActivity.KEY_LAST_CRASH_MS, 0L)
+
+                val sw = StringWriter()
+                throwable.printStackTrace(PrintWriter(sw))
+                val fullTrace = buildString {
+                    appendLine("Thread: ${thread.name}")
+                    appendLine("Error: ${throwable.javaClass.name}: ${throwable.message.orEmpty()}")
+                    appendLine()
+                    append(sw.toString().take(6_000))
+                }
+
+                Log.e(TAG, fullTrace)
+
+                prefs.edit()
+                    .putString(CrashReportActivity.KEY_LAST_TRACE, fullTrace)
+                    .putLong(CrashReportActivity.KEY_LAST_CRASH_MS, now)
+                    .commit()
+
+                // Anti-loop guard: if we already crashed < 2s ago, hand off to the OS handler.
+                if (now - lastCrashMs > 2_000L) {
+                    val intent = Intent(this, CrashReportActivity::class.java).apply {
+                        putExtra(CrashReportActivity.EXTRA_TRACE, fullTrace)
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                    }
+                    startActivity(intent)
+                    Process.killProcess(Process.myPid())
+                    exitProcess(10)
+                }
+            } catch (secondary: Throwable) {
+                Log.e(TAG, "Crash reporter failed", secondary)
+            }
+            defaultHandler?.uncaughtException(thread, throwable)
+        }
+    }
+
+    companion object {
+        private const val TAG = "LkFxApplication"
+    }
+}

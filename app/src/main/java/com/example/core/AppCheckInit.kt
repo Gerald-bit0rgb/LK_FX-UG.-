@@ -159,7 +159,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 )
             }
         }
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
         currentStatus = AppCheckStatus(
             mode = AppCheckMode.ERROR,
             detail = e.localizedMessage ?: "Failed to initialize Firebase App Check."

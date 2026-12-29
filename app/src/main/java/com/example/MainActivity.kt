@@ -68,6 +68,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -138,7 +140,7 @@ class MainActivity : ComponentActivity() {
         handleNotificationNavigation(intent)
 
         // Ensure all system notification channels are registered immediately in Android OS App Info
-        SignalNotificationHelper.ensureChannel(this)
+        runCatching { SignalNotificationHelper.ensureChannel(this) }
 
         // STEP 1: Configure Firebase App Check with launch intent before UI or ViewModels.
         configureAppCheck(this, intent)
@@ -174,17 +176,19 @@ private fun LkFxRootApp() {
     var guestMode by remember { mutableStateOf(false) }
     val pendingSym by MainActivity.pendingNavigationSymbol
 
-    // If app was opened by touching a notification, ensure we enter terminal directly
-    LaunchedEffect(pendingSym) {
-        if (pendingSym != null && Firebase.auth.currentUser == null) {
-            guestMode = true
-        }
-    }
     val firebaseReady = remember(context) {
         try {
             FirebaseApp.getApps(context).isNotEmpty()
         } catch (_: Exception) {
             false
+        }
+    }
+
+    // If app was opened by touching a notification, ensure we enter terminal directly
+    LaunchedEffect(pendingSym, firebaseReady) {
+        val signedIn = if (firebaseReady) runCatching { Firebase.auth.currentUser != null }.getOrDefault(false) else false
+        if (pendingSym != null && !signedIn) {
+            guestMode = true
         }
     }
 
@@ -204,24 +208,27 @@ private fun LkFxRootApp() {
         return
     }
 
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    var currentUser by remember {
+        mutableStateOf(runCatching { Firebase.auth.currentUser }.getOrNull())
+    }
     DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
-            if (auth.currentUser != null) guestMode = false
+        val auth = runCatching { Firebase.auth }.getOrNull()
+        val listener = FirebaseAuth.AuthStateListener { a ->
+            currentUser = a.currentUser
+            if (a.currentUser != null) guestMode = false
         }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+        auth?.addAuthStateListener(listener)
+        onDispose { auth?.removeAuthStateListener(listener) }
     }
 
+    val activeUser = currentUser
     when {
-        currentUser != null -> {
-            val user = currentUser!!
-            key(user.uid) {
+        activeUser != null -> {
+            key(activeUser.uid) {
                 AuthenticatedTerminal(
-                    uid = user.uid,
-                    userEmail = user.email,
-                    userDisplayName = user.displayName,
+                    uid = activeUser.uid,
+                    userEmail = activeUser.email,
+                    userDisplayName = activeUser.displayName,
                     onRequestSignIn = { guestMode = false }
                 )
             }
@@ -238,7 +245,7 @@ private fun LkFxRootApp() {
         }
         else -> {
             AuthScreen(
-                onAuthSuccess = { currentUser = Firebase.auth.currentUser },
+                onAuthSuccess = { currentUser = runCatching { Firebase.auth.currentUser }.getOrNull() },
                 onContinueWithoutAccount = { guestMode = true }
             )
         }
@@ -305,9 +312,12 @@ private fun AuthenticatedTerminal(
     onRequestSignIn: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val isGuest = uid == null
-    val credentialManager = remember(isGuest) { if (!isGuest) CredentialManager.create(context) else null }
+    val credentialManager = remember(isGuest) {
+        if (!isGuest) runCatching { CredentialManager.create(context) }.getOrNull() else null
+    }
 
     val tradingVm: TradingViewModel = viewModel(
         key = "trading_${uid ?: "guest"}",
@@ -385,6 +395,10 @@ private fun AuthenticatedTerminal(
     }
 
     // Migrate any locally created Guest records (trades, alerts, drawings, analyses) when signing into Google
+    LaunchedEffect(uid) {
+        tradingVm.setUserScope(uid)
+    }
+
     LaunchedEffect(uid, userVm) {
         if (uid != null && userVm != null) {
             userVm.migrateGuestRecords(
@@ -418,55 +432,70 @@ private fun AuthenticatedTerminal(
         if (prefs.notificationsEnabled && prefs.backgroundMonitorEnabled && hasTargets &&
             SignalNotificationHelper.hasNotificationPermission(context)
         ) {
-            MarketMonitorService.start(context)
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                MarketMonitorService.start(context)
+            }
         } else if (!prefs.notificationsEnabled || !prefs.backgroundMonitorEnabled || !hasTargets) {
             MarketMonitorService.stop(context)
         }
     }
 
-    // Dispatch device notifications + in-app alert banner whenever a watched pair triggers a BUY/SELL signal
+    // Primary approved AI SMC signal notifications (Gemini holds final decision authority)
     LaunchedEffect(tradingVm, userVm) {
         SignalNotificationHelper.ensureChannel(context)
-        tradingVm.signalEvents.collect { evt ->
-            SignalNotificationHelper.notifyTradeSignal(
-                context = context,
-                symbol = evt.symbol,
-                statusLabel = evt.status.label,
-                plan = evt.plan
-            )
-            val side = if (evt.plan.direction == MarketBias.BULLISH) "BUY" else "SELL"
-            val entry = FormatUtils.formatPrice(evt.plan.entryMid, evt.symbol)
-            val sl = FormatUtils.formatPrice(evt.plan.stopLoss, evt.symbol)
-            val tp1 = FormatUtils.formatPrice(evt.plan.takeProfit1, evt.symbol)
-            val tp2 = FormatUtils.formatPrice(evt.plan.takeProfit2, evt.symbol)
-            val summary = "$side Entry $entry · SL $sl · TP1 $tp1 · TP2 $tp2"
+        tradingVm.aiSignalEvents.collect { snap ->
+            if (!snap.isApprovedAiSignal) return@collect
+            val plan = snap.signalPlan ?: return@collect
+            SignalNotificationHelper.notifyAiTradeSignal(context = context, snapshot = snap)
+            val entry = FormatUtils.formatPrice(plan.entryMid, snap.symbol)
+            val sl = FormatUtils.formatPrice(plan.stopLoss, snap.symbol)
+            val tp1 = FormatUtils.formatPrice(plan.takeProfit1, snap.symbol)
+            val tp2 = FormatUtils.formatPrice(plan.takeProfit2, snap.symbol)
+            val summary = "${plan.direction.label} Entry $entry · SL $sl · TP1 $tp1 · TP2 $tp2"
             userVm?.logSignalNotification(
-                symbol = evt.symbol,
-                title = "${evt.symbol} $side Signal (${evt.status.label})",
-                message = summary
+                symbol = snap.symbol,
+                title = "LK_FX — NEW ${plan.direction.label} SIGNAL (${snap.symbol})",
+                message = "$summary · AI APPROVED"
             )
-            snackbarHostState.showSnackbar("${evt.symbol}: $summary")
+            snackbarHostState.showSnackbar("AI ${snap.symbol}: $summary")
         }
     }
 
-    // Dispatch trade lifecycle alerts (Entry Triggered, TP1 Hit -> Break-Even, TP2 Hit, SL Hit)
+    // AI signal lifecycle notifications (Entry, TP1, Breakeven, TP2, SL, Expired, Invalidated)
+    LaunchedEffect(tradingVm, userVm) {
+        SignalNotificationHelper.ensureChannel(context)
+        tradingVm.aiLifecycleEvents.collect { evt ->
+            SignalNotificationHelper.notifyAiLifecycleUpdate(
+                context = context,
+                snapshot = evt.snapshot,
+                newStatus = evt.newStatus,
+                livePrice = evt.livePrice
+            )
+            val liveStr = FormatUtils.formatPrice(evt.livePrice, evt.snapshot.symbol)
+            val msg = "${evt.newStatus.label} @ $liveStr"
+            userVm?.logSignalNotification(
+                symbol = evt.snapshot.symbol,
+                title = "${evt.snapshot.symbol} AI · ${evt.newStatus.label}",
+                message = msg
+            )
+            snackbarHostState.showSnackbar("AI ${evt.snapshot.symbol}: $msg")
+        }
+    }
+
+    // Legacy diagnostic engine events do NOT issue final trading signal notifications
+    LaunchedEffect(tradingVm) {
+        tradingVm.signalEvents.collect { evt ->
+            val side = if (evt.plan.direction == MarketBias.BULLISH) "BUY" else "SELL"
+            snackbarHostState.showSnackbar("Diagnostic ${evt.symbol} ($side) — awaiting Gemini AI approval")
+        }
+    }
+
+    // Dispatch trade lifecycle alerts for legacy diagnostic tracking only when needed
     LaunchedEffect(tradingVm, userVm) {
         SignalNotificationHelper.ensureChannel(context)
         tradingVm.lifecycleEvents.collect { evt ->
-            SignalNotificationHelper.notifyLifecycleEvent(
-                context = context,
-                symbol = evt.symbol,
-                milestoneLabel = evt.milestone.label,
-                livePrice = evt.livePrice,
-                plan = evt.plan
-            )
             val liveStr = FormatUtils.formatPrice(evt.livePrice, evt.symbol)
-            val msg = "${evt.milestone.label} @ $liveStr"
-            userVm?.logSignalNotification(
-                symbol = evt.symbol,
-                title = "${evt.symbol} · ${evt.milestone.label}",
-                message = msg
-            )
+            val msg = "Diagnostic ${evt.milestone.label} @ $liveStr"
             snackbarHostState.showSnackbar("${evt.symbol}: $msg")
         }
     }
@@ -699,7 +728,9 @@ private fun AuthenticatedTerminal(
                         selectedMoreTool = MoreTool.ANALYSES
                         currentTab = TerminalTab.MORE
                     },
-                    onSendToRiskCalc = openRiskCalc
+                    onSendToRiskCalc = openRiskCalc,
+                    onRunAiSmc = { force -> tradingVm.runAiSmcAnalysis(force = force) },
+                    onToggleAutoAiMonitor = { enabled -> tradingVm.updateAutoAiMonitorEnabled(enabled) }
                 )
                 TerminalTab.SIGNALS -> ScannerSignalsScreen(
                     state = marketState,

@@ -28,6 +28,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import com.example.core.FormatUtils
 import com.example.core.TimeUtils
 import com.example.data.local.ChartOverlaySettings
+import com.example.data.model.AiChartAnnotation
 import com.example.data.model.Candle
 import com.example.data.model.DrawingType
 import com.example.data.model.MarketBias
@@ -85,7 +86,9 @@ fun InteractiveCandlestickChart(
     magnetSnap: Boolean = false,
     resetSignal: Int = 0,
     defaultVisibleCount: Float = 72f,
-    timeframeCode: String = ""
+    timeframeCode: String = "",
+    aiAnnotations: List<AiChartAnnotation> = emptyList(),
+    onAnnotationTapped: ((AiChartAnnotation) -> Unit)? = null
 ) {
     LaunchedEffect(symbol, timeframeCode) {
         onCrosshairCandle(null)
@@ -126,7 +129,7 @@ fun InteractiveCandlestickChart(
                     }
                 }
             }
-            .pointerInput(candles, activeDrawingTool, visibleCount, scrollOffset, magnetSnap) {
+            .pointerInput(candles, activeDrawingTool, visibleCount, scrollOffset, magnetSnap, aiAnnotations, overlays) {
                 detectTapGestures { offset ->
                     if (candles.isEmpty()) return@detectTapGestures
                     val rightAxisW = 140f
@@ -144,6 +147,7 @@ fun InteractiveCandlestickChart(
                     val pad = ((maxP - minP) * 0.08).coerceAtLeast(maxP * 0.0005)
                     val lo = minP - pad
                     val hi = maxP + pad
+                    val span = (hi - lo).coerceAtLeast(1e-9)
 
                     val localIdx = ((offset.x / chartW) * slice.size).toInt().coerceIn(0, slice.lastIndex)
                     val absIdx = startIdx + localIdx
@@ -173,6 +177,33 @@ fun InteractiveCandlestickChart(
                             }
                         }
                     } else {
+                        val visibleAi = filterAiAnnotations(aiAnnotations, overlays)
+                        if (onAnnotationTapped != null && visibleAi.isNotEmpty()) {
+                            val tapPriceToY: (Double) -> Float = { p -> topPad + ((hi - p) / span * chartH).toFloat() }
+                            val tapTimeToX: (Long) -> Float = { ts ->
+                                val exactIdx = indexByTime[ts] ?: candles.indexOfFirst { it.openTimeMs >= ts }
+                                val fIdx = when {
+                                    exactIdx >= 0 -> exactIdx.toFloat()
+                                    ts < candles.first().openTimeMs -> (ts - candles.first().openTimeMs).toFloat() / candleStepMs.toFloat()
+                                    else -> candles.lastIndex + (ts - candles.last().openTimeMs).toFloat() / candleStepMs.toFloat()
+                                }
+                                ((fIdx - startIdx) + 0.5f) * (chartW / slice.size)
+                            }
+                            val hit = findTappedAiAnnotation(
+                                tapX = offset.x,
+                                tapY = offset.y,
+                                annotations = visibleAi,
+                                chartW = chartW,
+                                topPad = topPad,
+                                chartH = chartH,
+                                priceToY = tapPriceToY,
+                                timeToX = tapTimeToX
+                            )
+                            if (hit != null) {
+                                onAnnotationTapped(hit)
+                                return@detectTapGestures
+                            }
+                        }
                         crosshairIndex = if (crosshairIndex == absIdx) null else absIdx
                         onCrosshairCandle(crosshairIndex?.let { candles.getOrNull(it) })
                     }
@@ -600,6 +631,22 @@ fun InteractiveCandlestickChart(
                         )
                         labelPaint.color = TextSecondary.toArgb()
                     }
+                }
+
+                // Grounded AI-generated 3-TF SMC Annotations (DTF / ETF / CETF)
+                val visibleAiAnnotations = filterAiAnnotations(aiAnnotations, overlays)
+                if (visibleAiAnnotations.isNotEmpty()) {
+                    drawAiAnnotationsOverlay(
+                        symbol = symbol,
+                        annotations = visibleAiAnnotations,
+                        chartW = chartW,
+                        topPad = topPad,
+                        chartH = chartH,
+                        priceToY = ::priceToY,
+                        timeToX = ::timeToX,
+                        dashEffect = dashEffect,
+                        labelPaint = labelPaint
+                    )
                 }
 
                 // User Saved Drawings (always visually distinct from candle green/red)

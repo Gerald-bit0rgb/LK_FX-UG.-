@@ -215,15 +215,24 @@ class AiOrchestrator {
             val report = parseReportJson(jsonStr, "Google Gemini", usedModel, latency, mtf)
             AiProviderRunResult(AiProviderSlot.GEMINI, true, report = report, latencyMs = latency)
         } catch (e: TimeoutCancellationException) {
-            Log.w(TAG, "Gemini analysis timed out; using local fallback report", e)
-            val fallbackReport = generateLocalFallbackReport(mtf, quote)
-            AiProviderRunResult(AiProviderSlot.GEMINI, true, report = fallbackReport, latencyMs = System.currentTimeMillis() - start)
+            Log.e(TAG, "Gemini analysis timed out", e)
+            AiProviderRunResult(
+                slot = AiProviderSlot.GEMINI,
+                success = false,
+                error = "Gemini timed out. Analysis is NOT AI approved.",
+                latencyMs = System.currentTimeMillis() - start
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "Gemini analysis failed (${e.message}); using local deterministic fallback report", e)
-            val fallbackReport = generateLocalFallbackReport(mtf, quote)
-            AiProviderRunResult(AiProviderSlot.GEMINI, true, report = fallbackReport, latencyMs = System.currentTimeMillis() - start)
+            val errMsg = formatGeminiError(e)
+            Log.e(TAG, "Gemini analysis failed: $errMsg", e)
+            AiProviderRunResult(
+                slot = AiProviderSlot.GEMINI,
+                success = false,
+                error = "Gemini unavailable (not AI approved): $errMsg",
+                latencyMs = System.currentTimeMillis() - start
+            )
         }
     }
 

@@ -13,6 +13,9 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.data.model.AiDecision
+import com.example.data.model.AiSignalLifecycleStatus
+import com.example.data.model.AiSmcAnalysisSnapshot
 import com.example.data.model.MarketBias
 import com.example.data.model.TradePlan
 
@@ -88,60 +91,73 @@ object SignalNotificationHelper {
         runCatching { context.startActivity(intent) }
     }
 
+    private fun safeNotify(context: Context, id: Int, notification: android.app.Notification) {
+        if (!hasNotificationPermission(context)) return
+        try {
+            NotificationManagerCompat.from(context).notify(id, notification)
+        } catch (_: SecurityException) {
+            // Permission revoked concurrently
+        } catch (_: Throwable) {
+            // OEM notification service quirk
+        }
+    }
+
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            // Clean up old channels so stale names like "Trade Signals & Price Alerts" do not linger in App Info
-            for (oldId in LEGACY_CHANNELS) {
-                runCatching { mgr.deleteNotificationChannel(oldId) }
-            }
-
-            if (mgr.getNotificationChannel(CHANNEL_CONFIRMED) == null) {
-                val c = NotificationChannel(CHANNEL_CONFIRMED, CHANNEL_CONFIRMED_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
-                    description = CHANNEL_CONFIRMED_DESC
-                    enableVibration(true)
+            runCatching {
+                val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                // Clean up old channels so stale names like "Trade Signals & Price Alerts" do not linger in App Info
+                for (oldId in LEGACY_CHANNELS) {
+                    runCatching { mgr.deleteNotificationChannel(oldId) }
                 }
-                mgr.createNotificationChannel(c)
-            }
 
-            if (mgr.getNotificationChannel(CHANNEL_DEVELOPING) == null) {
-                val c = NotificationChannel(CHANNEL_DEVELOPING, CHANNEL_DEVELOPING_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
-                    description = CHANNEL_DEVELOPING_DESC
-                    enableVibration(true)
+                if (mgr.getNotificationChannel(CHANNEL_CONFIRMED) == null) {
+                    val c = NotificationChannel(CHANNEL_CONFIRMED, CHANNEL_CONFIRMED_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
+                        description = CHANNEL_CONFIRMED_DESC
+                        enableVibration(true)
+                    }
+                    mgr.createNotificationChannel(c)
                 }
-                mgr.createNotificationChannel(c)
-            }
 
-            if (mgr.getNotificationChannel(CHANNEL_SL_MOVEMENT) == null) {
-                val c = NotificationChannel(CHANNEL_SL_MOVEMENT, CHANNEL_SL_MOVEMENT_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
-                    description = CHANNEL_SL_MOVEMENT_DESC
-                    enableVibration(true)
+                if (mgr.getNotificationChannel(CHANNEL_DEVELOPING) == null) {
+                    val c = NotificationChannel(CHANNEL_DEVELOPING, CHANNEL_DEVELOPING_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
+                        description = CHANNEL_DEVELOPING_DESC
+                        enableVibration(true)
+                    }
+                    mgr.createNotificationChannel(c)
                 }
-                mgr.createNotificationChannel(c)
-            }
 
-            if (mgr.getNotificationChannel(CHANNEL_ALERTS) == null) {
-                val c = NotificationChannel(CHANNEL_ALERTS, CHANNEL_ALERTS_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
-                    description = CHANNEL_ALERTS_DESC
-                    enableVibration(true)
+                if (mgr.getNotificationChannel(CHANNEL_SL_MOVEMENT) == null) {
+                    val c = NotificationChannel(CHANNEL_SL_MOVEMENT, CHANNEL_SL_MOVEMENT_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
+                        description = CHANNEL_SL_MOVEMENT_DESC
+                        enableVibration(true)
+                    }
+                    mgr.createNotificationChannel(c)
                 }
-                mgr.createNotificationChannel(c)
-            }
 
-            if (mgr.getNotificationChannel(CHANNEL_LIFECYCLE) == null) {
-                val c = NotificationChannel(CHANNEL_LIFECYCLE, CHANNEL_LIFECYCLE_NAME, NotificationManager.IMPORTANCE_DEFAULT).apply {
-                    description = CHANNEL_LIFECYCLE_DESC
-                    enableVibration(true)
+                if (mgr.getNotificationChannel(CHANNEL_ALERTS) == null) {
+                    val c = NotificationChannel(CHANNEL_ALERTS, CHANNEL_ALERTS_NAME, NotificationManager.IMPORTANCE_HIGH).apply {
+                        description = CHANNEL_ALERTS_DESC
+                        enableVibration(true)
+                    }
+                    mgr.createNotificationChannel(c)
                 }
-                mgr.createNotificationChannel(c)
-            }
 
-            if (mgr.getNotificationChannel(CHANNEL_SENTINEL) == null) {
-                val c = NotificationChannel(CHANNEL_SENTINEL, CHANNEL_SENTINEL_NAME, NotificationManager.IMPORTANCE_LOW).apply {
-                    description = CHANNEL_SENTINEL_DESC
-                    setShowBadge(false)
+                if (mgr.getNotificationChannel(CHANNEL_LIFECYCLE) == null) {
+                    val c = NotificationChannel(CHANNEL_LIFECYCLE, CHANNEL_LIFECYCLE_NAME, NotificationManager.IMPORTANCE_DEFAULT).apply {
+                        description = CHANNEL_LIFECYCLE_DESC
+                        enableVibration(true)
+                    }
+                    mgr.createNotificationChannel(c)
                 }
-                mgr.createNotificationChannel(c)
+
+                if (mgr.getNotificationChannel(CHANNEL_SENTINEL) == null) {
+                    val c = NotificationChannel(CHANNEL_SENTINEL, CHANNEL_SENTINEL_NAME, NotificationManager.IMPORTANCE_LOW).apply {
+                        description = CHANNEL_SENTINEL_DESC
+                        setShowBadge(false)
+                    }
+                    mgr.createNotificationChannel(c)
+                }
             }
         }
     }
@@ -165,7 +181,7 @@ object SignalNotificationHelper {
         )
 
         return NotificationCompat.Builder(context, CHANNEL_SENTINEL)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_lkfx)
             .setContentTitle("LK_FX Sentinel · Active")
             .setContentText(statusText)
             .setStyle(NotificationCompat.BigTextStyle().bigText("$statusText\nBackground monitoring active for $activePairsCount instrument(s)."))
@@ -212,7 +228,7 @@ object SignalNotificationHelper {
         }
 
         val notification = NotificationCompat.Builder(context, targetChannel)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_lkfx)
             .setContentTitle(title)
             .setContentText(summary)
             .setStyle(NotificationCompat.BigTextStyle().bigText(expanded))
@@ -221,12 +237,7 @@ object SignalNotificationHelper {
             .setContentIntent(pending)
             .build()
 
-        runCatching {
-            NotificationManagerCompat.from(context).notify(
-                ("sig_$symbol").hashCode(),
-                notification
-            )
-        }
+        safeNotify(context, ("sig_$symbol").hashCode(), notification)
     }
 
     fun notifyPriceAlert(
@@ -242,7 +253,7 @@ object SignalNotificationHelper {
 
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ALERTS)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_lkfx)
             .setContentTitle(title)
             .setContentText(message)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -250,12 +261,7 @@ object SignalNotificationHelper {
             .setContentIntent(pending)
             .build()
 
-        runCatching {
-            NotificationManagerCompat.from(context).notify(
-                ("alert_${symbol}_${title.hashCode()}").hashCode(),
-                notification
-            )
-        }
+        safeNotify(context, ("alert_${symbol}_${title.hashCode()}").hashCode(), notification)
     }
 
     fun notifyLifecycleEvent(
@@ -289,7 +295,7 @@ object SignalNotificationHelper {
         }
 
         val notification = NotificationCompat.Builder(context, targetChannel)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_lkfx)
             .setContentTitle(title)
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
@@ -298,12 +304,7 @@ object SignalNotificationHelper {
             .setContentIntent(pending)
             .build()
 
-        runCatching {
-            NotificationManagerCompat.from(context).notify(
-                ("life_${symbol}_${milestoneLabel.hashCode()}").hashCode(),
-                notification
-            )
-        }
+        safeNotify(context, ("life_${symbol}_${milestoneLabel.hashCode()}").hashCode(), notification)
     }
 
     fun notifyOpenTradeMilestone(
@@ -337,7 +338,7 @@ object SignalNotificationHelper {
         }
 
         val notification = NotificationCompat.Builder(context, targetChannel)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_lkfx)
             .setContentTitle(title)
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
@@ -346,11 +347,103 @@ object SignalNotificationHelper {
             .setContentIntent(pending)
             .build()
 
-        runCatching {
-            NotificationManagerCompat.from(context).notify(
-                ("trade_${tradeId}_${milestoneLabel.hashCode()}").hashCode(),
-                notification
-            )
+        safeNotify(context, ("trade_${tradeId}_${milestoneLabel.hashCode()}").hashCode(), notification)
+    }
+
+    /**
+     * Dispatches a notification ONLY for approved Gemini-powered 3-TF SMC signals.
+     * Tap opens the chart for that symbol with AI drawings displayed.
+     */
+    fun notifyAiTradeSignal(
+        context: Context,
+        snapshot: AiSmcAnalysisSnapshot
+    ) {
+        if (!snapshot.isApprovedAiSignal) return
+        if (!hasNotificationPermission(context)) return
+        val plan = snapshot.signalPlan ?: return
+        ensureChannel(context)
+
+        val isBuy = plan.direction == AiDecision.BUY
+        val dirText = if (isBuy) "BUY" else "SELL"
+        val sym = snapshot.symbol
+        val entry = FormatUtils.formatPrice(plan.entryMid, sym)
+        val sl = FormatUtils.formatPrice(plan.stopLoss, sym)
+        val tp1 = FormatUtils.formatPrice(plan.takeProfit1, sym)
+        val tp2 = FormatUtils.formatPrice(plan.takeProfit2, sym)
+        val rr2 = FormatUtils.formatRatio(plan.calculatedRrTp2)
+
+        val title = "LK_FX — NEW $dirText SIGNAL"
+        val shortBody = "$sym $dirText · Entry $entry · SL $sl · TP1 $tp1 · TP2 $tp2 · R:R $rr2"
+        val expanded = buildString {
+            appendLine("Symbol: $sym")
+            appendLine("Direction: $dirText")
+            appendLine("Entry: $entry")
+            appendLine("SL: $sl")
+            appendLine("TP1: $tp1")
+            appendLine("TP2: $tp2")
+            appendLine("R:R: $rr2")
+            appendLine("DTF (${snapshot.dtf.timeframe}): ${snapshot.dtf.bias.label}")
+            appendLine("ETF (${snapshot.etf.timeframe}): ${snapshot.etf.bias.label}")
+            appendLine("CETF (${snapshot.cetf.timeframe}): ${snapshot.cetf.bias.label}")
+            appendLine("AI STATUS: APPROVED")
+            append("Reason: ${snapshot.summaryExplanation.take(180)}")
         }
+
+        val pending = buildTapIntent(context, sym, ("ai_sig_${snapshot.id}").hashCode())
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_CONFIRMED)
+            .setSmallIcon(R.drawable.ic_stat_lkfx)
+            .setContentTitle(title)
+            .setContentText(shortBody)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(expanded))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+
+        safeNotify(context, ("ai_sig_${snapshot.id}").hashCode(), notification)
+    }
+
+    fun notifyAiLifecycleUpdate(
+        context: Context,
+        snapshot: AiSmcAnalysisSnapshot,
+        newStatus: AiSignalLifecycleStatus,
+        livePrice: Double
+    ) {
+        if (!snapshot.isApprovedAiSignal) return
+        if (!hasNotificationPermission(context)) return
+        val plan = snapshot.signalPlan ?: return
+        ensureChannel(context)
+
+        val sym = snapshot.symbol
+        val dir = plan.direction.label
+        val liveStr = FormatUtils.formatPrice(livePrice, sym)
+        val entryStr = FormatUtils.formatPrice(plan.entryMid, sym)
+        val slStr = FormatUtils.formatPrice(plan.stopLoss, sym)
+        val tp1Str = FormatUtils.formatPrice(plan.takeProfit1, sym)
+        val tp2Str = FormatUtils.formatPrice(plan.takeProfit2, sym)
+
+        val title = "LK_FX · $sym $dir — ${newStatus.label}"
+        val body = "Live: $liveStr | Entry: $entryStr | SL: $slStr | TP1: $tp1Str | TP2: $tp2Str"
+        val pending = buildTapIntent(context, sym, ("ai_life_${snapshot.id}_${newStatus.name}").hashCode())
+
+        val targetChannel = when (newStatus) {
+            AiSignalLifecycleStatus.SL_REACHED,
+            AiSignalLifecycleStatus.BREAKEVEN,
+            AiSignalLifecycleStatus.INVALIDATED -> CHANNEL_SL_MOVEMENT
+            else -> CHANNEL_LIFECYCLE
+        }
+
+        val notification = NotificationCompat.Builder(context, targetChannel)
+            .setSmallIcon(R.drawable.ic_stat_lkfx)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+
+        safeNotify(context, ("ai_life_${snapshot.id}_${newStatus.name}").hashCode(), notification)
     }
 }

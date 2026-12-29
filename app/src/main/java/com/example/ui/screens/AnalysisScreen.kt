@@ -110,10 +110,12 @@ fun AnalysisScreen(
     onAddAlert: (PriceAlert) -> Unit = {},
     onLogSignalToJournal: (JournalTrade) -> Unit = {},
     onOpenSavedAnalyses: () -> Unit = {},
-    onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit = { _, _, _, _, _ -> }
+    onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit = { _, _, _, _, _ -> },
+    onRunAiSmc: (force: Boolean) -> Unit = {},
+    onToggleAutoAiMonitor: (Boolean) -> Unit = {}
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("MTF Engine", "AI Reports", "Chart Q&A")
+    val tabs = listOf("AI SMC", "AI Reports", "Chart Q&A")
 
     Column(modifier = Modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = selectedTab, containerColor = ObsidianSurface) {
@@ -139,7 +141,9 @@ fun AnalysisScreen(
                 onAddAlert = onAddAlert,
                 onLogSignalToJournal = onLogSignalToJournal,
                 onOpenSavedAnalyses = onOpenSavedAnalyses,
-                onSendToRiskCalc = onSendToRiskCalc
+                onSendToRiskCalc = onSendToRiskCalc,
+                onRunAiSmc = onRunAiSmc,
+                onToggleAutoAiMonitor = onToggleAutoAiMonitor
             )
             1 -> AiReportsTab(state, onRunAi, onArchiveAnalysis, onOpenSavedAnalyses)
             2 -> ChartChatTab(state, onSendChat)
@@ -159,7 +163,9 @@ private fun MtfTab(
     onAddAlert: (PriceAlert) -> Unit,
     onLogSignalToJournal: (JournalTrade) -> Unit,
     onOpenSavedAnalyses: () -> Unit,
-    onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit
+    onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit,
+    onRunAiSmc: (force: Boolean) -> Unit,
+    onToggleAutoAiMonitor: (Boolean) -> Unit
 ) {
     var showAlertDialog by remember { mutableStateOf(false) }
     LazyColumn(
@@ -171,26 +177,50 @@ private fun MtfTab(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 com.example.ui.components.SignalTimeframeSelectorCard(
                     config = state.mtfConfig,
-                    title = "Multi-Timeframe Hierarchy (${state.selectedSymbol})",
+                    title = "3-Timeframe Hierarchy: DTF → ETF → CETF (${state.selectedSymbol})",
                     onUpdate = onUpdateMtfConfig
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    Button(
-                        onClick = onRunMtf,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("run_mtf_button"),
-                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary, contentColor = TextOnEmerald)
-                    ) {
-                        Text("Run Deterministic Analysis", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    OutlinedButton(
-                        onClick = onOpenSavedAnalyses,
-                        modifier = Modifier.height(48.dp).testTag("open_saved_analyses_button")
-                    ) {
-                        Icon(Icons.Outlined.Bookmarks, contentDescription = "View saved analyses", tint = VioletAi)
-                    }
+            }
+        }
+        item {
+            com.example.ui.components.AiSmcPrimaryCard(
+                symbol = state.selectedSymbol,
+                snapshot = state.aiSmcSnapshotsBySymbol[state.selectedSymbol.uppercase()] ?: state.aiSmcSnapshot,
+                running = state.aiSmcRunning,
+                error = state.aiSmcError,
+                tzId = tzId,
+                onRunAiSmc = onRunAiSmc
+            )
+        }
+        item {
+            com.example.ui.components.AutoMonitorStatusCard(
+                status = state.autoMonitorStatus,
+                tzId = tzId,
+                onToggleEnabled = onToggleAutoAiMonitor
+            )
+        }
+        item {
+            com.example.ui.components.AiSignalHistoryCard(
+                history = state.aiSmcHistory,
+                tzId = tzId
+            )
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = onRunMtf,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("run_mtf_button")
+                ) {
+                    Text("Run Diagnostic Comparison", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = onOpenSavedAnalyses,
+                    modifier = Modifier.height(48.dp).testTag("open_saved_analyses_button")
+                ) {
+                    Icon(Icons.Outlined.Bookmarks, contentDescription = "View saved analyses", tint = VioletAi)
                 }
             }
         }

@@ -176,22 +176,24 @@ class WatchlistSignalWorker(
             hasWatchlist: Boolean,
             hasActiveAlerts: Boolean = false
         ) {
-            val wm = WorkManager.getInstance(context.applicationContext)
-            if (!enabled || (!hasWatchlist && !hasActiveAlerts)) {
-                wm.cancelUniqueWork(UNIQUE_WORK_NAME)
-                return
+            runCatching {
+                val wm = WorkManager.getInstance(context.applicationContext)
+                if (!enabled || (!hasWatchlist && !hasActiveAlerts)) {
+                    wm.cancelUniqueWork(UNIQUE_WORK_NAME)
+                    return@runCatching
+                }
+                val constraints = Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+                val request = PeriodicWorkRequestBuilder<WatchlistSignalWorker>(15, TimeUnit.MINUTES)
+                    .setConstraints(constraints)
+                    .build()
+                wm.enqueueUniquePeriodicWork(
+                    UNIQUE_WORK_NAME,
+                    ExistingPeriodicWorkPolicy.KEEP,
+                    request
+                )
             }
-            val constraints = Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.CONNECTED)
-                .build()
-            val request = PeriodicWorkRequestBuilder<WatchlistSignalWorker>(15, TimeUnit.MINUTES)
-                .setConstraints(constraints)
-                .build()
-            wm.enqueueUniquePeriodicWork(
-                UNIQUE_WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
-                request
-            )
         }
     }
 }

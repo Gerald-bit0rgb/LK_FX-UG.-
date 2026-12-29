@@ -98,20 +98,22 @@ fun AuthScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember { CredentialManager.create(context) }
+    val credentialManager = remember { runCatching { CredentialManager.create(context) }.getOrNull() }
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var contentVisible by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         contentVisible = true
-        attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            scope = scope,
-            onAuthSuccess = onAuthSuccess,
-            onUnauthenticated = {}
-        )
+        if (credentialManager != null) {
+            attemptAutoSignIn(
+                context = context,
+                credentialManager = credentialManager,
+                scope = scope,
+                onAuthSuccess = onAuthSuccess,
+                onUnauthenticated = {}
+            )
+        }
     }
 
     Box(
@@ -407,10 +409,15 @@ fun AuthScreen(
                 Button(
                     onClick = {
                         errorMessage = null
+                        val cm = credentialManager
+                        if (cm == null) {
+                            errorMessage = "Google Sign-In is unavailable on this device. You can continue without an account."
+                            return@Button
+                        }
                         isLoading = true
                         onGoogleSignInClicked(
                             context = context,
-                            credentialManager = credentialManager,
+                            credentialManager = cm,
                             scope = scope,
                             onAuthSuccess = {
                                 isLoading = false

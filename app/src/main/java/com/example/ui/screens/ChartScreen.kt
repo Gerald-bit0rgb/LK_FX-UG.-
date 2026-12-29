@@ -72,6 +72,7 @@ import com.example.core.FormatUtils
 import com.example.core.TimeUtils
 import com.example.core.TradeCopyHelper
 import com.example.data.local.ChartOverlaySettings
+import com.example.data.model.AiChartAnnotation
 import com.example.data.model.Candle
 import com.example.data.model.DrawingType
 import com.example.data.model.FeedStatus
@@ -153,6 +154,13 @@ fun ChartScreen(
     var hoveredEntryCandle by remember { mutableStateOf<Candle?>(null) }
     var viewMode by remember { mutableStateOf(DualChartViewMode.DUAL) }
     var signalExpanded by remember { mutableStateOf(false) }
+    var selectedAnnotation by remember { mutableStateOf<AiChartAnnotation?>(null) }
+
+    val aiAnnotationsForSymbol = remember(state.aiSmcSnapshotsBySymbol, state.aiSmcSnapshot, state.selectedSymbol) {
+        val snap = state.aiSmcSnapshotsBySymbol[state.selectedSymbol.uppercase()]
+            ?: state.aiSmcSnapshot?.takeIf { it.symbol.equals(state.selectedSymbol, ignoreCase = true) }
+        snap?.allAnnotations.orEmpty()
+    }
 
     val isWatched = state.selectedSymbol in watchlistSymbols
     val mtfMatch = state.mtfResult?.takeIf { it.symbol.equals(state.selectedSymbol, ignoreCase = true) }
@@ -302,15 +310,26 @@ fun ChartScreen(
                         Icon(Icons.Outlined.Layers, contentDescription = "SMC Overlay Layers", tint = CyanInfo)
                     }
                     DropdownMenu(expanded = layersOpen, onDismissRequest = { layersOpen = false }) {
+                        OverlayToggleItem("AI Drawings (Master)", overlays.showAiAnnotations) { onUpdateOverlays(overlays.copy(showAiAnnotations = it)) }
+                        OverlayToggleItem("AI DTF (${state.mtfConfig.directionTf.code})", overlays.showAiDtf) { onUpdateOverlays(overlays.copy(showAiDtf = it)) }
+                        OverlayToggleItem("AI ETF (${state.mtfConfig.middleTf.code})", overlays.showAiEtf) { onUpdateOverlays(overlays.copy(showAiEtf = it)) }
+                        OverlayToggleItem("AI CETF (${state.mtfConfig.entryTf.code})", overlays.showAiCetf) { onUpdateOverlays(overlays.copy(showAiCetf = it)) }
+                        OverlayToggleItem("AI Swings (HH/HL/LH/LL)", overlays.showAiSwings) { onUpdateOverlays(overlays.copy(showAiSwings = it)) }
+                        OverlayToggleItem("AI BOS / CHOCH / MSS", overlays.showAiBosChoch) { onUpdateOverlays(overlays.copy(showAiBosChoch = it)) }
+                        OverlayToggleItem("AI Liquidity (BSL/SSL/Sweeps)", overlays.showAiLiquidity) { onUpdateOverlays(overlays.copy(showAiLiquidity = it)) }
+                        OverlayToggleItem("AI Order Blocks", overlays.showAiOrderBlocks) { onUpdateOverlays(overlays.copy(showAiOrderBlocks = it)) }
+                        OverlayToggleItem("AI Fair Value Gaps", overlays.showAiFvgs) { onUpdateOverlays(overlays.copy(showAiFvgs = it)) }
+                        OverlayToggleItem("AI Premium / Discount / EQ", overlays.showAiPremiumDiscount) { onUpdateOverlays(overlays.copy(showAiPremiumDiscount = it)) }
+                        HorizontalDivider(color = ObsidianBorder)
                         OverlayToggleItem("Volume", overlays.showVolume) { onUpdateOverlays(overlays.copy(showVolume = it)) }
-                        OverlayToggleItem("Structure (HH/HL/LH/LL & BOS/CHOCH)", overlays.showStructure) { onUpdateOverlays(overlays.copy(showStructure = it)) }
-                        OverlayToggleItem("Swing Points (H/L)", overlays.showSwings) { onUpdateOverlays(overlays.copy(showSwings = it)) }
-                        OverlayToggleItem("Fair Value Gaps (FVG / IFVG)", overlays.showFvg) { onUpdateOverlays(overlays.copy(showFvg = it)) }
-                        OverlayToggleItem("Order Blocks (OB)", overlays.showOrderBlocks) { onUpdateOverlays(overlays.copy(showOrderBlocks = it)) }
+                        OverlayToggleItem("Diagnostic Structure", overlays.showStructure) { onUpdateOverlays(overlays.copy(showStructure = it)) }
+                        OverlayToggleItem("Diagnostic Swings", overlays.showSwings) { onUpdateOverlays(overlays.copy(showSwings = it)) }
+                        OverlayToggleItem("Diagnostic FVGs", overlays.showFvg) { onUpdateOverlays(overlays.copy(showFvg = it)) }
+                        OverlayToggleItem("Diagnostic Order Blocks", overlays.showOrderBlocks) { onUpdateOverlays(overlays.copy(showOrderBlocks = it)) }
                         OverlayToggleItem("Rejection Blocks (RB)", overlays.showRejectionBlocks) { onUpdateOverlays(overlays.copy(showRejectionBlocks = it)) }
                         OverlayToggleItem("Breaker Blocks (BB)", overlays.showBreakerBlocks) { onUpdateOverlays(overlays.copy(showBreakerBlocks = it)) }
-                        OverlayToggleItem("Liquidity (EQH/EQL/PDH/Session)", overlays.showLiquidity) { onUpdateOverlays(overlays.copy(showLiquidity = it)) }
-                        OverlayToggleItem("Premium / Discount", overlays.showPremiumDiscount) { onUpdateOverlays(overlays.copy(showPremiumDiscount = it)) }
+                        OverlayToggleItem("Diagnostic Liquidity", overlays.showLiquidity) { onUpdateOverlays(overlays.copy(showLiquidity = it)) }
+                        OverlayToggleItem("Diagnostic P/D", overlays.showPremiumDiscount) { onUpdateOverlays(overlays.copy(showPremiumDiscount = it)) }
                         OverlayToggleItem("Session H/L, PDH/PDL & PWH/PWL", overlays.showSessionLevels) { onUpdateOverlays(overlays.copy(showSessionLevels = it)) }
                     }
                 }
@@ -578,6 +597,8 @@ fun ChartScreen(
                     onDrawingCreated = { type, p1, t1, p2, t2 ->
                         handleSaveDrawing(state.directionTimeframe, type, p1, t1, p2, t2)
                     },
+                    aiAnnotations = aiAnnotationsForSymbol,
+                    onAnnotationTapped = { selectedAnnotation = it },
                     modifier = paneMod.testTag("direction_chart_pane")
                 )
             }
@@ -621,6 +642,8 @@ fun ChartScreen(
                     onDrawingCreated = { type, p1, t1, p2, t2 ->
                         handleSaveDrawing(state.selectedTimeframe, type, p1, t1, p2, t2)
                     },
+                    aiAnnotations = aiAnnotationsForSymbol,
+                    onAnnotationTapped = { selectedAnnotation = it },
                     modifier = paneMod.testTag("entry_chart_pane")
                 )
             }
@@ -759,6 +782,29 @@ fun ChartScreen(
             }
         )
     }
+
+    selectedAnnotation?.let { ann ->
+        AlertDialog(
+            onDismissRequest = { selectedAnnotation = null },
+            title = { Text("[${ann.timeframeRole.shortLabel} ${ann.timeframe}] ${ann.label}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Type: ${ann.annotationType.label}", style = MaterialTheme.typography.bodySmall)
+                    Text("Direction: ${ann.direction.label}", style = MaterialTheme.typography.bodySmall)
+                    Text("Price / Range: ${ann.displayPriceRange}", style = MaterialTheme.typography.bodySmall, color = GoldAccent)
+                    Text("Status: ${ann.status.label}", style = MaterialTheme.typography.bodySmall)
+                    Text("Confidence: ${ann.confidence}", style = MaterialTheme.typography.bodySmall)
+                    if (ann.explanation.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(ann.explanation, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { selectedAnnotation = null }) { Text("Close") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -792,6 +838,8 @@ private fun LiveChartPane(
     onToggleFocus: () -> Unit,
     onCrosshairCandle: (Candle?) -> Unit,
     onDrawingCreated: (type: DrawingType, p1: Double, t1: Long, p2: Double?, t2: Long?) -> Unit,
+    aiAnnotations: List<AiChartAnnotation> = emptyList(),
+    onAnnotationTapped: ((AiChartAnnotation) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var tfMenuOpen by remember { mutableStateOf(false) }
@@ -923,6 +971,8 @@ private fun LiveChartPane(
                     resetSignal = resetSignal,
                     defaultVisibleCount = defaultVisibleCount,
                     timeframeCode = selectedTf.code,
+                    aiAnnotations = aiAnnotations,
+                    onAnnotationTapped = onAnnotationTapped,
                     modifier = Modifier.fillMaxSize()
                 )
             }
