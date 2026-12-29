@@ -31,12 +31,13 @@ class LkFxApplication : Application() {
 
                 val sw = StringWriter()
                 throwable.printStackTrace(PrintWriter(sw))
-                val fullTrace = buildString {
+                val rawTrace = buildString {
                     appendLine("Thread: ${thread.name}")
                     appendLine("Error: ${throwable.javaClass.name}: ${throwable.message.orEmpty()}")
                     appendLine()
                     append(sw.toString().take(6_000))
                 }
+                val fullTrace = com.example.data.ai.SecretRedactor.sanitize(rawTrace)
 
                 Log.e(TAG, fullTrace)
 

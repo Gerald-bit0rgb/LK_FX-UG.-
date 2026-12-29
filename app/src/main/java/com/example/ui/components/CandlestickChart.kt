@@ -138,7 +138,7 @@ fun InteractiveCandlestickChart(
                     val volReserve = if (overlays.showVolume) size.height * 0.14f else 0f
                     val chartH = (size.height - topPad - volReserve - 28f).coerceAtLeast(80f)
 
-                    val vis = visibleCount.toInt().coerceIn(10, candles.size)
+                    val vis = visibleCount.toInt().coerceIn(1, candles.size)
                     val endIdx = (candles.size - scrollOffset.toInt()).coerceIn(vis, candles.size)
                     val startIdx = (endIdx - vis).coerceAtLeast(0)
                     val slice = candles.subList(startIdx, endIdx)
@@ -232,7 +232,7 @@ fun InteractiveCandlestickChart(
             val volHeight = if (overlays.showVolume) size.height * 0.14f else 0f
             val chartH = (size.height - topPad - bottomPad - volHeight).coerceAtLeast(80f)
 
-            val vis = visibleCount.toInt().coerceIn(10, candles.size)
+            val vis = visibleCount.toInt().coerceIn(1, candles.size)
             val endIdx = (candles.size - scrollOffset.toInt()).coerceIn(vis, candles.size)
             val startIdx = (endIdx - vis).coerceAtLeast(0)
             val slice = candles.subList(startIdx, endIdx)
@@ -474,7 +474,7 @@ fun InteractiveCandlestickChart(
                             } else {
                                 (y + 22f).coerceAtMost(topPad + chartH - 4f)
                             }
-                            val textX = (x - 12f).coerceIn(4f, chartW - 56f)
+                            val textX = (x - 12f).coerceIn(4f, (chartW - 56f).coerceAtLeast(4f))
                             drawContext.canvas.nativeCanvas.drawText(lbl, textX, textY, labelPaint)
                             if (overlays.showSwings && overlays.showStructure) {
                                 val priceY = if (sw.type == SwingType.HIGH) {
@@ -607,7 +607,7 @@ fun InteractiveCandlestickChart(
                         labelPaint.getTextBounds(tag, 0, tag.length, textBounds)
                         val tw = textBounds.width().toFloat()
                         val th = textBounds.height().toFloat()
-                        val tx = ((x1 + x2) / 2f - tw / 2f).coerceIn(8f, chartW - tw - 16f)
+                        val tx = ((x1 + x2) / 2f - tw / 2f).coerceIn(8f, (chartW - tw - 16f).coerceAtLeast(8f))
                         val ty = (y - 8f).coerceAtLeast(topPad + th + 4f)
 
                         drawRoundRect(
@@ -706,7 +706,7 @@ fun InteractiveCandlestickChart(
                             val y1 = priceToY(d.price1)
                             val y2 = priceToY(p2)
                             if (maxOf(x1, x2) < 0f && minOf(x1, x2) < 0f && maxOf(y1, y2) < topPad) return@forEach
-                            val fibStartX = minOf(x1, x2).coerceIn(0f, chartW - 48f)
+                            val fibStartX = minOf(x1, x2).coerceIn(0f, (chartW - 48f).coerceAtLeast(0f))
                             // Diagonal anchor leg showing swing origin -> impulse end
                             if (x1 in -chartW..(chartW * 2f) || x2 in -chartW..(chartW * 2f)) {
                                 drawLine(GoldAccent.copy(alpha = 0.55f), Offset(x1, y1), Offset(x2, y2), strokeWidth = 1.4f, pathEffect = dashEffect)
@@ -780,7 +780,7 @@ fun InteractiveCandlestickChart(
                                 strokeWidth = 2.2f,
                                 pathEffect = dashEffect
                             )
-                            val pillTop = (y - pillH - 2f).coerceIn(topPad, topPad + chartH - pillH)
+                            val pillTop = (y - pillH - 2f).coerceIn(topPad, (topPad + chartH - pillH).coerceAtLeast(topPad))
                             drawContext.canvas.nativeCanvas.drawRoundRect(
                                 8f,
                                 pillTop,
@@ -851,7 +851,7 @@ fun InteractiveCandlestickChart(
             for (slot in 0..timeSlots) {
                 val localIdx = ((slice.lastIndex * slot) / timeSlots).coerceIn(0, slice.lastIndex)
                 val ts = slice[localIdx].openTimeMs
-                val x = ((localIdx + 0.5f) * candleStep).coerceIn(6f, chartW - 68f)
+                val x = ((localIdx + 0.5f) * candleStep).coerceIn(6f, (chartW - 68f).coerceAtLeast(6f))
                 val txt = if (isDailyOrHigher) TimeUtils.formatShortDate(ts, tzId) else TimeUtils.formatTimeOnly(ts, tzId)
                 drawContext.canvas.nativeCanvas.drawText(txt, x, axisY, labelPaint)
             }

@@ -55,6 +55,9 @@ import com.example.core.SignalNotificationHelper
 import com.example.core.TimeUtils
 import com.example.core.getAppCheckStatus
 import com.example.core.verifyAppCheckToken
+import com.example.data.ai.CustomGeminiUiState
+import com.example.data.ai.GeminiJobRole
+import com.example.data.ai.GeminiKeyStore
 import com.example.data.local.AppPreferences
 import com.example.data.model.AiConnectionStatus
 import com.example.data.model.AiProviderConfig
@@ -80,8 +83,16 @@ import com.example.ui.theme.TextTertiary
 fun AiProvidersScreen(
     configs: List<AiProviderConfig>,
     sessionKeys: Map<AiProviderSlot, String>,
+    chartAnalysisKeyState: CustomGeminiUiState = CustomGeminiUiState(GeminiJobRole.CHART_ANALYSIS),
+    chartDrawingsKeyState: CustomGeminiUiState = CustomGeminiUiState(GeminiJobRole.CHART_DRAWINGS),
+    onSaveTestCustomGeminiKey: (role: GeminiJobRole, apiKey: String, modelId: String) -> Unit = { _, _, _ -> },
+    onTestCustomGeminiKey: (role: GeminiJobRole, candidateKey: String, modelId: String) -> Unit = { _, _, _ -> },
+    onClearCustomGeminiKey: (role: GeminiJobRole) -> Unit = {},
     onSaveTauric: (slot: AiProviderSlot, url: String, model: String, sessionKey: String, enabled: Boolean) -> Unit
 ) {
+    val geminiWatchlistCfg = configs.firstOrNull { it.slot == AiProviderSlot.GEMINI }
+    val tauricConfigs = configs.filter { it.slot != AiProviderSlot.GEMINI }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -89,12 +100,12 @@ fun AiProvidersScreen(
     ) {
         item {
             SectionHeader(
-                "AI Provider Orchestration",
-                "Gemini runs via Firebase AI Logic (no API key needed). Tauric keys remain strictly in memory for the current session."
+                "3-Gemini AI Architecture",
+                "Watchlist Scanner uses keyless Firebase AI Logic. Open Chart Analysis (Key #1) and Chart Drawings (Key #2) use separate keys encrypted on-device with Android Keystore."
             )
         }
-        items(configs, key = { it.slot.id }) { cfg ->
-            if (cfg.slot == AiProviderSlot.GEMINI) {
+        if (geminiWatchlistCfg != null) {
+            item(key = geminiWatchlistCfg.slot.id) {
                 val appCheckStatus = remember { getAppCheckStatus() }
                 val isHealthy = appCheckStatus.mode == AppCheckMode.DEBUG_HARNESS || appCheckStatus.mode == AppCheckMode.RECAPTCHA
                 val pillColor = if (isHealthy) BullishGreen else AmberWarn
@@ -102,20 +113,28 @@ fun AiProvidersScreen(
                 var appCheckDiag by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
                 var checkingAppCheck by remember { mutableStateOf(false) }
                 TerminalCard(borderColor = if (isHealthy) EmeraldPrimary.copy(alpha = 0.45f) else AmberWarn.copy(alpha = 0.45f)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = EmeraldPrimary)
+                            Icon(Icons.Outlined.AutoAwesome, contentDescription = "Watchlist Scanner Gemini", tint = EmeraldPrimary)
                             Spacer(Modifier.width(8.dp))
                             Column {
-                                Text(cfg.slot.displayName, style = MaterialTheme.typography.titleMedium)
-                                Text("gemini-4-hydrogen (fallback: gemini-3.5-flash-lite)", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                                Text("Watchlist Scanner — Gemini", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "Keyless · Firebase AI Logic (Watchlist Pairs Only)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary
+                                )
                             }
                         }
                         StatusPill(appCheckStatus.mode.label, pillColor, pillBg, showDot = true)
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "${appCheckStatus.detail} Zero client-side API keys required.",
+                        "${appCheckStatus.detail} Used exclusively for automatic background watchlist scanning. Zero API key required.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -142,8 +161,176 @@ fun AiProvidersScreen(
                         )
                     }
                 }
-            } else {
-                TauricConfigCard(cfg, sessionKeys[cfg.slot].orEmpty(), onSaveTauric)
+            }
+        }
+        item(key = "custom_gemini_chart_analysis") {
+            CustomGeminiKeyCard(
+                keyState = chartAnalysisKeyState,
+                onTestAndSave = { apiKey, modelId ->
+                    onSaveTestCustomGeminiKey(GeminiJobRole.CHART_ANALYSIS, apiKey, modelId)
+                },
+                onTestOnly = { candidateKey, modelId ->
+                    onTestCustomGeminiKey(GeminiJobRole.CHART_ANALYSIS, candidateKey, modelId)
+                },
+                onClear = {
+                    onClearCustomGeminiKey(GeminiJobRole.CHART_ANALYSIS)
+                }
+            )
+        }
+        item(key = "custom_gemini_chart_drawings") {
+            CustomGeminiKeyCard(
+                keyState = chartDrawingsKeyState,
+                onTestAndSave = { apiKey, modelId ->
+                    onSaveTestCustomGeminiKey(GeminiJobRole.CHART_DRAWINGS, apiKey, modelId)
+                },
+                onTestOnly = { candidateKey, modelId ->
+                    onTestCustomGeminiKey(GeminiJobRole.CHART_DRAWINGS, candidateKey, modelId)
+                },
+                onClear = {
+                    onClearCustomGeminiKey(GeminiJobRole.CHART_DRAWINGS)
+                }
+            )
+        }
+        if (tauricConfigs.isNotEmpty()) {
+            item {
+                SectionHeader(
+                    "Optional Comparison Providers",
+                    "Tauric keys remain strictly in memory for the current session and are never persisted."
+                )
+            }
+        }
+        items(tauricConfigs, key = { it.slot.id }) { cfg ->
+            TauricConfigCard(cfg, sessionKeys[cfg.slot].orEmpty(), onSaveTauric)
+        }
+    }
+}
+
+@Composable
+private fun CustomGeminiKeyCard(
+    keyState: CustomGeminiUiState,
+    onTestAndSave: (apiKey: String, modelId: String) -> Unit,
+    onTestOnly: (candidateKey: String, modelId: String) -> Unit,
+    onClear: () -> Unit
+) {
+    var keyInput by remember(keyState.role) { mutableStateOf("") }
+    var selectedModel by remember(keyState.role, keyState.modelId) { mutableStateOf(keyState.modelId) }
+
+    val (pillText, pillColor, pillBg) = when {
+        keyState.testing -> Triple("TESTING", CyanInfo, CyanContainer)
+        keyState.lastTestOk == true -> Triple("CONNECTED", BullishGreen, BullishGreenMuted)
+        keyState.lastTestOk == false && !keyState.errorMessage.isNullOrBlank() -> Triple("ERROR", BearishRed, AmberContainer)
+        keyState.configured -> Triple("CONFIGURED", CyanInfo, CyanContainer)
+        else -> Triple("NOT SET", AmberWarn, AmberContainer)
+    }
+
+    TerminalCard(
+        borderColor = when {
+            keyState.configured && keyState.lastTestOk != false -> EmeraldPrimary.copy(alpha = 0.45f)
+            keyState.lastTestOk == false -> BearishRed.copy(alpha = 0.45f)
+            else -> ObsidianSurfaceVariant
+        }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(keyState.role.displayName, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Key: ${keyState.maskedKey} · Model: $selectedModel",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextTertiary
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            StatusPill(pillText, pillColor, pillBg, showDot = keyState.configured && !keyState.testing)
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            keyState.role.jobDescription,
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary
+        )
+        Spacer(Modifier.height(8.dp))
+        Text("Model:", style = MaterialTheme.typography.labelSmall, color = TextTertiary)
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            GeminiKeyStore.SUPPORTED_MODEL_OPTIONS.forEach { model ->
+                FilterChip(
+                    selected = selectedModel == model,
+                    onClick = { selectedModel = model },
+                    label = { Text(model, style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.height(48.dp).testTag("gemini_model_chip_${keyState.role.id}_$model")
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = keyInput,
+            onValueChange = { keyInput = it },
+            label = {
+                Text(
+                    if (keyState.configured) "Replace Gemini API Key (leave blank to keep saved)"
+                    else "Gemini API Key (AIza…)"
+                )
+            },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("gemini_key_input_${keyState.role.id}")
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Encrypted on-device via Android Keystore (AES-256-GCM). Sent only in the x-goog-api-key header — never logged or exposed.",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextTertiary
+        )
+        keyState.errorMessage?.let { err ->
+            Spacer(Modifier.height(6.dp))
+            Text(err, style = MaterialTheme.typography.bodySmall, color = BearishRed)
+        }
+        keyState.statusMessage?.let { msg ->
+            Spacer(Modifier.height(6.dp))
+            Text(msg, style = MaterialTheme.typography.bodySmall, color = BullishGreen)
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = {
+                    val toSubmit = keyInput
+                    onTestAndSave(toSubmit, selectedModel)
+                    keyInput = ""
+                },
+                enabled = !keyState.testing,
+                colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary, contentColor = TextOnEmerald),
+                modifier = Modifier.weight(1f).height(48.dp).testTag("gemini_test_save_${keyState.role.id}")
+            ) {
+                Text(if (keyState.testing) "Testing…" else "Test & Save")
+            }
+            OutlinedButton(
+                onClick = { onTestOnly(keyInput, selectedModel) },
+                enabled = !keyState.testing,
+                modifier = Modifier.height(48.dp).testTag("gemini_test_only_${keyState.role.id}")
+            ) {
+                Text("Test")
+            }
+            if (keyState.configured) {
+                OutlinedButton(
+                    onClick = {
+                        keyInput = ""
+                        onClear()
+                    },
+                    enabled = !keyState.testing,
+                    modifier = Modifier.height(48.dp).testTag("gemini_clear_${keyState.role.id}")
+                ) {
+                    Text("Clear", color = BearishRed)
+                }
             }
         }
     }

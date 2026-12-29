@@ -68,6 +68,60 @@ class AiSignalStore(context: Context, userScopeId: String = "guest") {
         prefs.edit().putString(KEY_HISTORY, JSONArray(updated.map(::encodeSnapshot)).toString()).apply()
     }
 
+    fun loadLatestOpenChartBySymbol(): Map<String, AiSmcAnalysisSnapshot> {
+        val raw = prefs.getString(KEY_OPEN_CHART_LATEST, null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { sym ->
+                    val item = obj.optJSONObject(sym) ?: return@forEach
+                    val snap = decodeSnapshot(item)
+                    if (snap.isOpenChartKey1Snapshot) {
+                        put(sym.uppercase(), snap)
+                    }
+                }
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveOpenChartSnapshot(snapshot: AiSmcAnalysisSnapshot) {
+        val map = loadLatestOpenChartBySymbol().toMutableMap()
+        map[snapshot.symbol.uppercase()] = snapshot
+        val root = JSONObject()
+        map.forEach { (sym, snap) -> root.put(sym, encodeSnapshot(snap)) }
+        prefs.edit().putString(KEY_OPEN_CHART_LATEST, root.toString()).apply()
+    }
+
+    fun stripOpenChartAnnotations() {
+        val current = loadLatestOpenChartBySymbol()
+        if (current.isEmpty()) return
+        val root = JSONObject()
+        current.forEach { (sym, snap) ->
+            val stripped = snap.copy(
+                dtf = snap.dtf.copy(annotations = emptyList()),
+                etf = snap.etf.copy(annotations = emptyList()),
+                cetf = snap.cetf.copy(annotations = emptyList()),
+                providerLabel = "Custom Gemini Key #1",
+                drawingsGeneratedByKey2 = false
+            )
+            root.put(sym, encodeSnapshot(stripped))
+        }
+        prefs.edit().putString(KEY_OPEN_CHART_LATEST, root.toString()).apply()
+    }
+
+    fun clearOpenChartSnapshots() {
+        val ed = prefs.edit().remove(KEY_OPEN_CHART_LATEST)
+        prefs.all.keys.filter { it.startsWith("open_fp_") }.forEach { ed.remove(it) }
+        ed.apply()
+    }
+
+    fun getLastOpenChartCandleFingerprint(symbol: String): String? =
+        prefs.getString("open_fp_${symbol.uppercase()}", null)
+
+    fun setLastOpenChartCandleFingerprint(symbol: String, fingerprint: String) {
+        prefs.edit().putString("open_fp_${symbol.uppercase()}", fingerprint).apply()
+    }
+
     fun getLastCandleFingerprint(symbol: String): String? =
         prefs.getString("fp_${symbol.uppercase()}", null)
 
@@ -76,13 +130,44 @@ class AiSignalStore(context: Context, userScopeId: String = "guest") {
     }
 
     fun getRecentApprovedFingerprints(): Set<String> =
-        prefs.getStringSet(KEY_APPROVED_FPS, emptySet()).orEmpty()
+        prefs.getStringSet(KEY_APPROVED_FPS, emptySet())?.toSet().orEmpty()
 
-    fun addApprovedFingerprint(fp: String) {
+    fun addApprovedFingerprint(fp: String): Boolean {
         val set = getRecentApprovedFingerprints().toMutableSet()
-        set.add(fp)
+        val added = set.add(fp)
         val capped = if (set.size > 120) set.toList().takeLast(120).toSet() else set
-        prefs.edit().putStringSet(KEY_APPROVED_FPS, capped).apply()
+        prefs.edit().putStringSet(KEY_APPROVED_FPS, capped).commit()
+        return added
+    }
+
+    fun hasSentSignalNotification(fp: String): Boolean {
+        if (fp.isBlank()) return false
+        return prefs.getStringSet(KEY_SENT_SIGNAL_NOTIFS, emptySet())?.contains(fp) == true
+    }
+
+    fun markSignalNotificationSent(fp: String): Boolean {
+        if (fp.isBlank()) return false
+        val current = prefs.getStringSet(KEY_SENT_SIGNAL_NOTIFS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        val added = current.add(fp)
+        if (!added) return false
+        val capped = if (current.size > 160) current.toList().takeLast(160).toSet() else current
+        prefs.edit().putStringSet(KEY_SENT_SIGNAL_NOTIFS, capped).commit()
+        return true
+    }
+
+    fun hasSentLifecycleNotification(snapshotId: String, status: AiSignalLifecycleStatus): Boolean {
+        val key = "${snapshotId}_${status.name}"
+        return prefs.getStringSet(KEY_SENT_LIFECYCLE_NOTIFS, emptySet())?.contains(key) == true
+    }
+
+    fun markLifecycleNotificationSent(snapshotId: String, status: AiSignalLifecycleStatus): Boolean {
+        val key = "${snapshotId}_${status.name}"
+        val current = prefs.getStringSet(KEY_SENT_LIFECYCLE_NOTIFS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        val added = current.add(key)
+        if (!added) return false
+        val capped = if (current.size > 300) current.toList().takeLast(300).toSet() else current
+        prefs.edit().putStringSet(KEY_SENT_LIFECYCLE_NOTIFS, capped).commit()
+        return true
     }
 
     private fun encodeSnapshot(s: AiSmcAnalysisSnapshot): JSONObject = JSONObject().apply {
@@ -110,12 +195,15 @@ class AiSignalStore(context: Context, userScopeId: String = "guest") {
         put("lifecycleStatus", s.lifecycleStatus.name)
         s.lastOutcomePrice?.let { put("lastOutcomePrice", it) }
         s.lastOutcomeAtMs?.let { put("lastOutcomeAtMs", it) }
+        put("drawingsGeneratedByKey2", s.drawingsGeneratedByKey2)
     }
 
     private fun decodeSnapshot(o: JSONObject): AiSmcAnalysisSnapshot {
         val dtf = decodeTfAnalysis(o.getJSONObject("dtf"))
         val etf = decodeTfAnalysis(o.getJSONObject("etf"))
         val cetf = decodeTfAnalysis(o.getJSONObject("cetf"))
+        val providerLabel = o.optString("providerLabel", "Google Gemini")
+        val isKey1 = providerLabel.startsWith("Custom Gemini Key #1")
         return AiSmcAnalysisSnapshot(
             id = o.optString("id"),
             symbol = o.optString("symbol"),
@@ -123,7 +211,7 @@ class AiSignalStore(context: Context, userScopeId: String = "guest") {
             expiresAtMs = o.optLong("expiresAtMs"),
             candleFingerprint = o.optString("candleFingerprint"),
             isAiGenerated = o.optBoolean("isAiGenerated", false),
-            providerLabel = o.optString("providerLabel", "Google Gemini"),
+            providerLabel = providerLabel,
             modelName = o.optString("modelName", "unknown"),
             dtf = dtf,
             etf = etf,
@@ -135,14 +223,15 @@ class AiSignalStore(context: Context, userScopeId: String = "guest") {
             conflictingEvidence = jsonStringList(o.optJSONArray("conflictingEvidence")),
             missingConfirmations = jsonStringList(o.optJSONArray("missingConfirmations")),
             invalidatingConditions = jsonStringList(o.optJSONArray("invalidatingConditions")),
-            signalPlan = o.optJSONObject("signalPlan")?.let(::decodeSignalPlan),
+            signalPlan = if (isKey1) null else o.optJSONObject("signalPlan")?.let(::decodeSignalPlan),
             safetyValidation = decodeSafety(o.optJSONObject("safetyValidation")),
             comparison = o.optJSONObject("comparison")?.let(::decodeComparison),
             lifecycleStatus = runCatching {
                 AiSignalLifecycleStatus.valueOf(o.optString("lifecycleStatus", AiSignalLifecycleStatus.WAITING_FOR_ENTRY.name))
             }.getOrDefault(AiSignalLifecycleStatus.WAITING_FOR_ENTRY),
             lastOutcomePrice = if (o.has("lastOutcomePrice") && !o.isNull("lastOutcomePrice")) o.optDouble("lastOutcomePrice") else null,
-            lastOutcomeAtMs = if (o.has("lastOutcomeAtMs") && !o.isNull("lastOutcomeAtMs")) o.optLong("lastOutcomeAtMs") else null
+            lastOutcomeAtMs = if (o.has("lastOutcomeAtMs") && !o.isNull("lastOutcomeAtMs")) o.optLong("lastOutcomeAtMs") else null,
+            drawingsGeneratedByKey2 = o.optBoolean("drawingsGeneratedByKey2", false)
         )
     }
 
@@ -303,7 +392,10 @@ class AiSignalStore(context: Context, userScopeId: String = "guest") {
 
     companion object {
         private const val KEY_HISTORY = "ai_smc_signal_history_v1"
+        private const val KEY_OPEN_CHART_LATEST = "ai_open_chart_latest_v1"
         private const val KEY_APPROVED_FPS = "ai_smc_approved_fps_v1"
+        private const val KEY_SENT_SIGNAL_NOTIFS = "ai_smc_sent_sig_notifs_v1"
+        private const val KEY_SENT_LIFECYCLE_NOTIFS = "ai_smc_sent_life_notifs_v1"
         private const val MAX_HISTORY = 40
     }
 }

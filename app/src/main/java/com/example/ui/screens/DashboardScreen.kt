@@ -59,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.FormatUtils
 import com.example.core.TimeUtils
+import com.example.data.model.AiDecision
 import com.example.data.model.AssetClass
 import com.example.data.model.FeedStatus
 import com.example.data.model.MarketBias
@@ -72,14 +73,16 @@ import com.example.ui.components.CopyablePriceCell
 import com.example.ui.components.FeedStatusBadge
 import com.example.ui.components.MetricCell
 import com.example.ui.components.SectionHeader
-import com.example.ui.components.SetupStatusBadge
 import com.example.ui.components.SignalQuickActionRow
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TerminalCard
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.BearishRed
+import com.example.ui.theme.BearishRedMuted
 import com.example.ui.theme.BullishGreen
+import com.example.ui.theme.BullishGreenMuted
+import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.CyanInfo
 import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldPrimary
@@ -132,16 +135,25 @@ fun DashboardScreen(
             catOk && qOk
         }
     }
-    val confirmedWatchSetups = remember(state.watchlistSignals, watchlistSymbols) {
+    val openChartAiSnap = remember(state.openChartSnapshotsBySymbol, state.aiSmcSnapshot, state.selectedSymbol) {
+        state.openChartSnapshotsBySymbol[state.selectedSymbol.uppercase()]
+            ?: state.aiSmcSnapshot?.takeIf {
+                it.symbol.equals(state.selectedSymbol, ignoreCase = true) && it.isOpenChartKey1Snapshot
+            }
+    }
+    val watchlistAiForSelected = remember(state.aiSmcSnapshotsBySymbol, state.selectedSymbol) {
+        state.aiSmcSnapshotsBySymbol[state.selectedSymbol.uppercase()]
+    }
+    val approvedWatchAiSetups = remember(state.aiSmcSnapshotsBySymbol, watchlistSymbols) {
         watchlistSymbols.sorted().mapNotNull { sym ->
-            val res = state.watchlistSignals[sym]
-            if (res?.tradePlan != null && res.status.name == "CONFIRMED") sym to res else null
+            val snap = state.aiSmcSnapshotsBySymbol[sym.uppercase()]
+            if (snap != null && snap.isApprovedAiSignal && snap.toTradePlanOrNull() != null) sym to snap else null
         }
     }
-    val developingWatchSetups = remember(state.watchlistSignals, watchlistSymbols) {
+    val monitoringWatchAiSetups = remember(state.aiSmcSnapshotsBySymbol, watchlistSymbols) {
         watchlistSymbols.sorted().mapNotNull { sym ->
-            val res = state.watchlistSignals[sym]
-            if (res?.tradePlan != null && res.status.name == "DEVELOPING") sym to res else null
+            val snap = state.aiSmcSnapshotsBySymbol[sym.uppercase()]
+            if (snap != null && !snap.isApprovedAiSignal) sym to snap else null
         }
     }
 
@@ -381,15 +393,24 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        "Market Structure (${state.selectedTimeframe.code})",
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Market Structure Telemetry (${state.selectedTimeframe.code})",
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            if (openChartAiSnap != null) "AI DTF: ${openChartAiSnap.dtf.bias.label} · Chart AI verdict below"
+                            else "Raw candle structure · Open Chart AI holds signal authority",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextTertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Spacer(Modifier.width(8.dp))
-                    smc?.let { BiasBadge(it.bias) }
+                    (openChartAiSnap?.dtf?.bias ?: smc?.bias)?.let { BiasBadge(it) }
                 }
                 Spacer(Modifier.height(10.dp))
                 if (smc == null) {
@@ -438,8 +459,18 @@ fun DashboardScreen(
             }
         }
 
-        // AI & MTF Overview Card
+        // Authoritative Gemini AI Signal Overview Card (synced with ChartScreen)
         item {
+            val primaryAiSnap = openChartAiSnap ?: watchlistAiForSelected
+            val isKey1Source = openChartAiSnap != null
+            val aiDecision = primaryAiSnap?.decision
+            val (decColor, decBg) = when (aiDecision) {
+                AiDecision.BUY -> BullishGreen to BullishGreenMuted
+                AiDecision.SELL -> BearishRed to BearishRedMuted
+                AiDecision.WAIT -> AmberWarn to AmberContainer
+                AiDecision.NO_TRADE -> CyanInfo to CyanContainer
+                null -> VioletAi to CyanContainer
+            }
             TerminalCard(onClick = onOpenAnalysis) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -449,28 +480,46 @@ fun DashboardScreen(
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                         Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = VioletAi, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("MTF & Gemini AI Status", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Column {
+                            Text(
+                                if (isKey1Source) "Open Chart AI (Key #1)" else if (primaryAiSnap != null) "Watchlist AI (Keyless)" else "Gemini AI Signal Status",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "Hierarchy ${state.mtfConfig.directionTf.code}→${state.mtfConfig.middleTf.code}→${state.mtfConfig.entryTf.code}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextTertiary
+                            )
+                        }
                     }
-                    if (mtf != null) {
+                    if (aiDecision != null) {
                         Spacer(Modifier.width(8.dp))
-                        SetupStatusBadge(mtf.status)
+                        StatusPill(text = aiDecision.label, color = decColor, backgroundColor = decBg, showDot = true)
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                val latestAi = state.aiResults.firstOrNull { it.success }?.report
                 Text(
                     text = when {
-                        latestAi != null -> "${latestAi.providerName}: ${latestAi.marketDirection} — ${latestAi.explanation.take(140)}..."
-                        mtf != null -> "Hierarchy ${mtf.config.directionTf.code}→${mtf.config.middleTf.code}→${mtf.config.entryTf.code}. ${mtf.missingConditions.size} condition(s) missing. Tap to run Gemini analysis."
-                        else -> "Gemini AI ready via Firebase AI Logic (no API key needed)."
+                        primaryAiSnap != null ->
+                            "DTF ${primaryAiSnap.dtf.bias.label} · ETF ${primaryAiSnap.etf.bias.label} · CETF ${primaryAiSnap.cetf.bias.label} — ${primaryAiSnap.summaryExplanation.ifBlank { primaryAiSnap.decision.label }}"
+                        state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true) && !state.aiSmcError.isNullOrBlank() ->
+                            "Open Chart AI (Key #1): ${state.aiSmcError}"
+                        else ->
+                            "Open Chart (${state.selectedSymbol}) to run Key #1 AI, or scan watchlist with Keyless Gemini."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
-                val activeSignalPlan = if (mtf != null && mtf.symbol.equals(state.selectedSymbol, ignoreCase = true)) {
-                    mtf.tradePlan
-                } else {
-                    state.chartSignalPlan
+                val activeSignalPlan = if (isKey1Source) null else primaryAiSnap?.toTradePlanOrNull()
+                if (isKey1Source) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Key #1 SMC Analysis only (no Entry/SL/TP). Confirmed Entry/SL/TP signals come exclusively from Watchlist AI.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CyanInfo
+                    )
                 }
                 activeSignalPlan?.let { plan ->
                     Spacer(Modifier.height(10.dp))
@@ -596,13 +645,13 @@ fun DashboardScreen(
             }
         }
 
-        if (confirmedWatchSetups.isNotEmpty()) {
+        if (approvedWatchAiSetups.isNotEmpty()) {
             item(key = "home_watchlist_confirmed") {
                 TerminalCard(borderColor = EmeraldPrimary.copy(alpha = 0.65f)) {
-                    Text("Confirmed Watchlist Signals (${confirmedWatchSetups.size})", style = MaterialTheme.typography.titleSmall, color = EmeraldPrimary)
+                    Text("AI Watchlist Signals (${approvedWatchAiSetups.size})", style = MaterialTheme.typography.titleSmall, color = EmeraldPrimary)
                     Spacer(Modifier.height(6.dp))
-                    confirmedWatchSetups.take(4).forEach { (sym, res) ->
-                        val plan = res.tradePlan ?: return@forEach
+                    approvedWatchAiSetups.take(4).forEach { (sym, snap) ->
+                        val plan = snap.toTradePlanOrNull() ?: return@forEach
                         val isLong = plan.direction == MarketBias.BULLISH
                         Row(
                             modifier = Modifier
@@ -616,12 +665,12 @@ fun DashboardScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                "$sym · ${if (isLong) "BUY" else "SELL"} (${res.status.label})",
+                                "$sym · ${if (isLong) "BUY" else "SELL"} (${snap.lifecycleStatus.label})",
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                                 color = if (isLong) BullishGreen else BearishRed
                             )
                             Text(
-                                "E:${FormatUtils.formatPrice(plan.entryMid, sym)} TP:${FormatUtils.formatPrice(plan.takeProfit1, sym)}",
+                                "E:${FormatUtils.formatPrice(plan.entryMid, sym)} TP1:${FormatUtils.formatPrice(plan.takeProfit1, sym)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextSecondary
                             )
@@ -631,14 +680,12 @@ fun DashboardScreen(
             }
         }
 
-        if (developingWatchSetups.isNotEmpty()) {
+        if (monitoringWatchAiSetups.isNotEmpty()) {
             item(key = "home_watchlist_developing") {
                 TerminalCard(borderColor = AmberWarn.copy(alpha = 0.45f)) {
-                    Text("Developing Watchlist Watch (${developingWatchSetups.size})", style = MaterialTheme.typography.titleSmall, color = AmberWarn)
+                    Text("Watchlist AI Monitoring (${monitoringWatchAiSetups.size})", style = MaterialTheme.typography.titleSmall, color = AmberWarn)
                     Spacer(Modifier.height(6.dp))
-                    developingWatchSetups.take(3).forEach { (sym, res) ->
-                        val plan = res.tradePlan ?: return@forEach
-                        val isLong = plan.direction == MarketBias.BULLISH
+                    monitoringWatchAiSetups.take(3).forEach { (sym, snap) ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -651,12 +698,12 @@ fun DashboardScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                "$sym · ${if (isLong) "BUY" else "SELL"} (Watch)",
+                                "$sym · ${snap.decision.label}",
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                color = AmberWarn
+                                color = if (snap.decision == AiDecision.WAIT) AmberWarn else CyanInfo
                             )
                             Text(
-                                "E:${FormatUtils.formatPrice(plan.entryMid, sym)} TP:${FormatUtils.formatPrice(plan.takeProfit1, sym)}",
+                                "DTF:${snap.dtf.bias.label} ETF:${snap.etf.bias.label} CETF:${snap.cetf.bias.label}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextSecondary
                             )

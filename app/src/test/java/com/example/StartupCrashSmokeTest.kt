@@ -44,8 +44,12 @@ class StartupCrashSmokeTest {
         val store = AiSignalStore(ctx, "user_123")
         assertNotNull(store.loadHistory())
         val vm = TradingViewModel(PreferencesStore(ctx), ctx)
-        vm.setUserScope("user_123")
-        assertNotNull(vm)
+        try {
+            vm.setUserScope("user_123")
+            assertNotNull(vm)
+        } finally {
+            vm.clearForTest()
+        }
     }
 
     @Test

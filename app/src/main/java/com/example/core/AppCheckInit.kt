@@ -69,20 +69,23 @@ fun verifyAppCheckToken(onResult: (ok: Boolean, message: String) -> Unit) {
     }
 }
 
-suspend fun diagnoseAppCheckFailure(): String? = kotlinx.coroutines.withTimeoutOrNull(4_000L) {
-    kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-        verifyAppCheckToken { ok, message ->
-            if (cont.isActive) {
-                cont.resumeWith(
-                    Result.success(
-                        if (ok) "$message Server rejected token (check reCAPTCHA Enterprise key / App Check project binding)."
-                        else message
-                    )
-                )
+suspend fun diagnoseAppCheckFailure(isLikelyServerAuthRejection: Boolean = false): String? =
+    kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+        kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+            verifyAppCheckToken { ok, message ->
+                if (cont.isActive) {
+                    val formatted = when {
+                        ok && isLikelyServerAuthRejection ->
+                            "$message Server rejected token (check reCAPTCHA Enterprise key / App Check project binding)."
+                        ok ->
+                            "$message Client App Check token is valid — failure was a transport/response error, not App Check rejection."
+                        else -> message
+                    }
+                    cont.resumeWith(Result.success(formatted))
+                }
             }
         }
     }
-}
 
 internal fun extractDummyTokenError(rawToken: String?): String? {
     if (rawToken.isNullOrBlank()) return "Empty App Check token."

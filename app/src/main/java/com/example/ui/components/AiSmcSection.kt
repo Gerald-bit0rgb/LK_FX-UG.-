@@ -5,6 +5,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -51,6 +53,7 @@ import com.example.data.model.AiSmcAnalysisSnapshot
 import com.example.data.model.AiTimeframeAnalysis
 import com.example.data.model.AutoMonitorStatus
 import com.example.data.model.MarketBias
+import com.example.data.model.WatchlistPairScanState
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.BearishRed
@@ -76,6 +79,8 @@ fun AiSmcPrimaryCard(
     running: Boolean,
     error: String?,
     tzId: String,
+    drawingsError: String? = null,
+    omittedAnnotationsCount: Int = 0,
     onRunAiSmc: (force: Boolean) -> Unit
 ) {
     val activeSnap = snapshot?.takeIf { it.symbol.equals(symbol, ignoreCase = true) }
@@ -87,15 +92,15 @@ fun AiSmcPrimaryCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Outlined.AutoAwesome, contentDescription = "Primary AI SMC Engine", tint = VioletAi)
+                Icon(Icons.Outlined.AutoAwesome, contentDescription = "Open Chart Analysis (Key #1) & Drawings (Key #2)", tint = VioletAi)
                 Column {
                     Text(
-                        "Gemini 3-TF SMC Engine (Primary)",
+                        "Open Chart AI (Key #1 + Key #2)",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
                     )
                     Text(
                         if (activeSnap != null) "${activeSnap.modelName} · ${TimeUtils.formatTimeOnly(activeSnap.generatedAtMs, tzId)}"
-                        else "DTF → ETF → CETF · Closed Candles",
+                        else "DTF → ETF → CETF · Key #1 Analysis · Key #2 Drawings",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextTertiary
                     )
@@ -140,16 +145,39 @@ fun AiSmcPrimaryCard(
                 verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Outlined.ErrorOutline, contentDescription = "Gemini Unavailable", tint = BearishRed)
+                Icon(Icons.Outlined.ErrorOutline, contentDescription = "Gemini Key #1 Unavailable", tint = BearishRed)
                 Column {
                     Text(
-                        "Gemini unavailable — signal NOT AI approved",
+                        "Open Chart AI unavailable — signal NOT AI approved",
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                         color = BearishRed
                     )
                     Text(error, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                 }
             }
+        }
+
+        if (!drawingsError.isNullOrBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(AmberContainer, RoundedCornerShape(8.dp))
+                    .border(1.dp, AmberWarn.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                    .padding(10.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Outlined.WarningAmber, contentDescription = "Chart Drawings Warning", tint = AmberWarn)
+                Text(drawingsError, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            }
+        } else if (omittedAnnotationsCount > 0) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Key #2 omitted $omittedAnnotationsCount annotation(s) that could not be mapped to actual candle coordinates.",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextTertiary
+            )
         }
 
         if (activeSnap != null) {
@@ -164,64 +192,43 @@ fun AiSmcPrimaryCard(
 
             Spacer(Modifier.height(10.dp))
 
-            // Safety Validation Badge + Checks Summary
-            val approved = activeSnap.safetyValidation.approved && activeSnap.isAiGenerated
-            val valColor = if (approved) BullishGreen else AmberWarn
-            val valBg = if (approved) BullishGreenMuted else AmberContainer
+            // Open Chart AI Scope Summary (Key #1 SMC Analysis + Key #2 Chart Drawings; never issues Entry/SL/TP)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(valBg.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
-                    .border(1.dp, valColor.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                    .background(CyanContainer.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                    .border(1.dp, CyanInfo.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
                     .padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Icon(
-                        if (approved) Icons.Outlined.Shield else Icons.Outlined.WarningAmber,
+                        Icons.Outlined.Shield,
                         contentDescription = null,
-                        tint = valColor,
+                        tint = CyanInfo,
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = if (approved) "SAFETY VALIDATION: APPROVED (${activeSnap.lifecycleStatus.label})"
-                        else "SAFETY VALIDATION: REJECTED / NO SIGNAL",
+                        text = "OPEN CHART SMC SCOPE (KEY #1 + KEY #2)",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = valColor
+                        color = CyanInfo
                     )
                 }
-                activeSnap.safetyValidation.rejectionReasons.forEach { reason ->
-                    Text("• $reason", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-                }
                 Text(
-                    "${activeSnap.allAnnotations.size} grounded chart annotation(s) ready on DTF / ETF / CETF.",
+                    "• Key #1 analyzes DTF/ETF/CETF structure, liquidity, sweeps, OBs & FVGs without Entry/SL/TP.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+                Text(
+                    "• Key #2 plots ${activeSnap.allAnnotations.size} grounded SMC annotation(s) without Entry/SL/TP chart lines.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+                Text(
+                    "• Confirmed BUY/SELL Entry, SL, TP1 & TP2 signals are issued exclusively by Watchlist AI below.",
                     style = MaterialTheme.typography.labelSmall,
                     color = CyanInfo
                 )
-            }
-
-            // Proposed AI Trade Plan (Entry, SL, TP1, TP2 + independently calculated R:R)
-            activeSnap.signalPlan?.let { plan ->
-                Spacer(Modifier.height(10.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MetricCell("Entry", FormatUtils.formatPrice(plan.entryMid, symbol), GoldAccent, Modifier.weight(1f))
-                    MetricCell("SL", FormatUtils.formatPrice(plan.stopLoss, symbol), BearishRed, Modifier.weight(1f))
-                }
-                Spacer(Modifier.height(6.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MetricCell(
-                        "TP1 (${FormatUtils.formatRatio(plan.calculatedRrTp1)})",
-                        FormatUtils.formatPrice(plan.takeProfit1, symbol),
-                        CyanInfo,
-                        Modifier.weight(1f)
-                    )
-                    MetricCell(
-                        "TP2 (${FormatUtils.formatRatio(plan.calculatedRrTp2)})",
-                        FormatUtils.formatPrice(plan.takeProfit2, symbol),
-                        BullishGreen,
-                        Modifier.weight(1f)
-                    )
-                }
             }
 
             if (activeSnap.summaryExplanation.isNotBlank()) {
@@ -285,11 +292,13 @@ private fun EvidenceBulletBlock(title: String, items: List<String>, accent: andr
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AutoMonitorStatusCard(
     status: AutoMonitorStatus,
     tzId: String,
-    onToggleEnabled: (Boolean) -> Unit
+    onToggleEnabled: (Boolean) -> Unit,
+    onScanWatchlistNow: () -> Unit = {}
 ) {
     TerminalCard {
         Row(
@@ -299,11 +308,11 @@ fun AutoMonitorStatusCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "Auto AI Candle-Close Monitor",
+                    "Watchlist AI Scanner (Keyless Firebase AI)",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
                 )
                 Text(
-                    "Runs on closed DTF/ETF/CETF candles only (never per tick).",
+                    "Scans every active watchlist pair on closed DTF/ETF/CETF candles without needing an API key.",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextTertiary
                 )
@@ -317,7 +326,12 @@ fun AutoMonitorStatusCard(
         Spacer(Modifier.height(8.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MetricCell("Market Data", status.marketDataStatus, CyanInfo, Modifier.weight(1f))
-            MetricCell("Gemini Engine", status.geminiStatus, if ("Unavailable" in status.geminiStatus) BearishRed else VioletAi, Modifier.weight(1f))
+            MetricCell(
+                "Watchlist AI",
+                status.geminiStatus,
+                if ("Unavailable" in status.geminiStatus || "Paused" in status.geminiStatus) BearishRed else VioletAi,
+                Modifier.weight(1f)
+            )
         }
         Spacer(Modifier.height(6.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -325,10 +339,63 @@ fun AutoMonitorStatusCard(
             MetricCell("Approved", status.approvedSignalsCount.toString(), BullishGreen, Modifier.weight(1f))
             MetricCell("Rejected", status.rejectedSetupsCount.toString(), BearishRed, Modifier.weight(1f))
         }
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = onScanWatchlistNow,
+            enabled = !status.scanningNow,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("scan_watchlist_ai_button"),
+            colors = ButtonDefaults.buttonColors(containerColor = VioletContainer, contentColor = VioletAi)
+        ) {
+            if (status.scanningNow) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VioletAi)
+                Spacer(Modifier.width(8.dp))
+                Text("Scanning ${status.monitoredSymbols.size} Watchlist Pairs…")
+            } else {
+                Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Scan Watchlist Now (${status.monitoredSymbols.size} pairs)")
+            }
+        }
+        if (status.cooldownRemainingSec > 0L) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Cooldown active (${status.cooldownRemainingSec}s) before next auto-retry. Tap Scan Watchlist Now to retry.",
+                style = MaterialTheme.typography.labelSmall,
+                color = AmberWarn
+            )
+        }
+        if (status.pairStatuses.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                status.monitoredSymbols.forEach { sym ->
+                    val ps = status.pairStatuses[sym]
+                    val (pillColor, pillBg) = when (ps?.state) {
+                        WatchlistPairScanState.APPROVED -> BullishGreen to BullishGreenMuted
+                        WatchlistPairScanState.ANALYZED -> CyanInfo to CyanContainer
+                        WatchlistPairScanState.SCANNING -> VioletAi to VioletContainer
+                        WatchlistPairScanState.ERROR, WatchlistPairScanState.COOLDOWN -> BearishRed to BearishRedMuted
+                        WatchlistPairScanState.SKIPPED -> AmberWarn to AmberContainer
+                        else -> TextSecondary to ObsidianSurfaceVariant
+                    }
+                    val suffix = when {
+                        ps?.decision != null -> ps.decision.label
+                        ps != null -> ps.state.label
+                        else -> "Queued"
+                    }
+                    StatusPill(text = "$sym · $suffix", color = pillColor, backgroundColor = pillBg)
+                }
+            }
+        }
         Spacer(Modifier.height(6.dp))
         val lastRunStr = if (status.lastAnalysisTimeMs > 0L) TimeUtils.formatDateTime(status.lastAnalysisTimeMs, tzId) else "Waiting candle close"
         Text(
-            "Last AI Run: $lastRunStr · Monitoring: ${status.monitoredSymbols.joinToString(", ").ifBlank { "Selected symbol" }}",
+            "Last AI Run: $lastRunStr · Runs across screen lock & app switch (force-stop requires backend FCM).",
             style = MaterialTheme.typography.labelSmall,
             color = TextSecondary
         )

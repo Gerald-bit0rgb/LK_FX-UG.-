@@ -441,12 +441,12 @@ private fun AuthenticatedTerminal(
     }
 
     // Primary approved AI SMC signal notifications (Gemini holds final decision authority)
-    LaunchedEffect(tradingVm, userVm) {
+    LaunchedEffect(tradingVm, userVm, prefs.timezoneId) {
         SignalNotificationHelper.ensureChannel(context)
         tradingVm.aiSignalEvents.collect { snap ->
             if (!snap.isApprovedAiSignal) return@collect
             val plan = snap.signalPlan ?: return@collect
-            SignalNotificationHelper.notifyAiTradeSignal(context = context, snapshot = snap)
+            SignalNotificationHelper.notifyAiTradeSignal(context = context, snapshot = snap, tzId = prefs.timezoneId)
             val entry = FormatUtils.formatPrice(plan.entryMid, snap.symbol)
             val sl = FormatUtils.formatPrice(plan.stopLoss, snap.symbol)
             val tp1 = FormatUtils.formatPrice(plan.takeProfit1, snap.symbol)
@@ -462,14 +462,15 @@ private fun AuthenticatedTerminal(
     }
 
     // AI signal lifecycle notifications (Entry, TP1, Breakeven, TP2, SL, Expired, Invalidated)
-    LaunchedEffect(tradingVm, userVm) {
+    LaunchedEffect(tradingVm, userVm, prefs.timezoneId) {
         SignalNotificationHelper.ensureChannel(context)
         tradingVm.aiLifecycleEvents.collect { evt ->
             SignalNotificationHelper.notifyAiLifecycleUpdate(
                 context = context,
                 snapshot = evt.snapshot,
                 newStatus = evt.newStatus,
-                livePrice = evt.livePrice
+                livePrice = evt.livePrice,
+                tzId = prefs.timezoneId
             )
             val liveStr = FormatUtils.formatPrice(evt.livePrice, evt.snapshot.symbol)
             val msg = "${evt.newStatus.label} @ $liveStr"
@@ -560,11 +561,14 @@ private fun AuthenticatedTerminal(
     var selectedMoreTool by remember { mutableStateOf<MoreTool?>(null) }
     var riskCalcPrefill by remember { mutableStateOf<RiskCalcPrefill?>(null) }
 
-    // When a notification is touched, automatically navigate to Charts and load that pair
+    // When a notification is touched, automatically navigate to Charts, load that pair, and show AI annotations
     val pendingNavSymbol by MainActivity.pendingNavigationSymbol
     LaunchedEffect(pendingNavSymbol) {
         pendingNavSymbol?.let { sym ->
             tradingVm.selectInstrument(sym)
+            if (!prefs.overlays.showAiAnnotations) {
+                tradingVm.updateOverlays(prefs.overlays.copy(showAiAnnotations = true))
+            }
             currentTab = TerminalTab.CHARTS
             selectedMoreTool = null
             MainActivity.pendingNavigationSymbol.value = null
@@ -681,7 +685,9 @@ private fun AuthenticatedTerminal(
                         selectedMoreTool = MoreTool.JOURNAL
                         currentTab = TerminalTab.MORE
                     },
-                    onSendToRiskCalc = openRiskCalc
+                    onSendToRiskCalc = openRiskCalc,
+                    onChartOpened = { sym -> tradingVm.onChartOpened(sym) },
+                    onRunOpenChartAi = { sym, force -> tradingVm.runOpenChartAiAnalysis(sym, force = force) }
                 )
                 TerminalTab.ANALYSIS -> AnalysisScreen(
                     state = marketState,
@@ -730,7 +736,8 @@ private fun AuthenticatedTerminal(
                     },
                     onSendToRiskCalc = openRiskCalc,
                     onRunAiSmc = { force -> tradingVm.runAiSmcAnalysis(force = force) },
-                    onToggleAutoAiMonitor = { enabled -> tradingVm.updateAutoAiMonitorEnabled(enabled) }
+                    onToggleAutoAiMonitor = { enabled -> tradingVm.updateAutoAiMonitorEnabled(enabled) },
+                    onScanWatchlistAi = { force -> tradingVm.runWatchlistAiScan(force = force) }
                 )
                 TerminalTab.SIGNALS -> ScannerSignalsScreen(
                     state = marketState,
@@ -738,7 +745,7 @@ private fun AuthenticatedTerminal(
                     defaultBalance = prefs.accountBalance,
                     defaultRiskPct = prefs.riskPercent,
                     onRunScan = { tradingVm.runMarketScanner() },
-                    onCheckWatchlist = { tradingVm.checkWatchlistSignals(silent = false) },
+                    onCheckWatchlist = { tradingVm.runWatchlistAiScan(force = true) },
                     onToggleWatchlist = handleToggleWatchlist,
                     onInspectSymbol = {
                         tradingVm.selectInstrument(it)
@@ -826,6 +833,9 @@ private fun AuthenticatedTerminal(
                     onRefreshCalendar = { tradingVm.fetchEconomicCalendar(forceRefresh = true) },
                     riskPrefill = riskCalcPrefill,
                     onSaveTauric = { s, u, m, k, e -> tradingVm.saveTauricProvider(s, u, m, k, e) },
+                    onSaveTestCustomGeminiKey = { role, key, model -> tradingVm.saveAndTestCustomGeminiKey(role, key, model) },
+                    onTestCustomGeminiKey = { role, key, model -> tradingVm.testCustomGeminiKey(role, key, model) },
+                    onClearCustomGeminiKey = { role -> tradingVm.clearCustomGeminiKey(role) },
                     onSaveOandaCredentials = { tok, acct, env -> tradingVm.saveAndTestOandaCredentials(tok, acct, env) },
                     onClearOandaCredentials = { tradingVm.clearOandaCredentials() },
                     onTimezoneChange = { tradingVm.updateTimezone(it) },

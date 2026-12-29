@@ -18,6 +18,7 @@ import com.example.data.model.SavedDrawing
 import com.example.data.model.SmcConfig
 import com.example.data.model.Timeframe
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
@@ -28,15 +29,15 @@ private val Context.lkfxDataStore by preferencesDataStore(name = "lkfx_prefs")
 data class ChartOverlaySettings(
     val showVolume: Boolean = true,
     val showSwings: Boolean = false,
-    val showStructure: Boolean = true,
-    val showFvg: Boolean = true,
-    val showOrderBlocks: Boolean = true,
-    val showRejectionBlocks: Boolean = true,
-    val showBreakerBlocks: Boolean = true,
+    val showStructure: Boolean = false,
+    val showFvg: Boolean = false,
+    val showOrderBlocks: Boolean = false,
+    val showRejectionBlocks: Boolean = false,
+    val showBreakerBlocks: Boolean = false,
     val showLiquidity: Boolean = false,
-    val showPremiumDiscount: Boolean = true,
+    val showPremiumDiscount: Boolean = false,
     val showSessionLevels: Boolean = false,
-    // AI-powered three-timeframe chart annotation visibility controls
+    // AI-powered three-timeframe chart annotation visibility controls (requires Key #2)
     val showAiAnnotations: Boolean = true,
     val showAiDtf: Boolean = true,
     val showAiEtf: Boolean = true,
@@ -100,6 +101,7 @@ class PreferencesStore(private val context: Context) {
         val OV_AI_OB = booleanPreferencesKey("ov_ai_ob")
         val OV_AI_FVG = booleanPreferencesKey("ov_ai_fvg")
         val OV_AI_PD = booleanPreferencesKey("ov_ai_pd")
+        val OV_AI_ONLY_MIGRATED = booleanPreferencesKey("ov_ai_only_migrated_v1")
 
         val EXT_BARS = intPreferencesKey("smc_ext_bars")
         val INT_BARS = intPreferencesKey("smc_int_bars")
@@ -135,13 +137,13 @@ class PreferencesStore(private val context: Context) {
             overlays = ChartOverlaySettings(
                 showVolume = p[Keys.OV_VOL] ?: true,
                 showSwings = p[Keys.OV_SWINGS] ?: false,
-                showStructure = p[Keys.OV_STRUCT] ?: true,
-                showFvg = p[Keys.OV_FVG] ?: true,
-                showOrderBlocks = p[Keys.OV_OB] ?: true,
-                showRejectionBlocks = p[Keys.OV_RB] ?: true,
-                showBreakerBlocks = p[Keys.OV_BB] ?: true,
+                showStructure = p[Keys.OV_STRUCT] ?: false,
+                showFvg = p[Keys.OV_FVG] ?: false,
+                showOrderBlocks = p[Keys.OV_OB] ?: false,
+                showRejectionBlocks = p[Keys.OV_RB] ?: false,
+                showBreakerBlocks = p[Keys.OV_BB] ?: false,
                 showLiquidity = p[Keys.OV_LIQ] ?: false,
-                showPremiumDiscount = p[Keys.OV_PD] ?: true,
+                showPremiumDiscount = p[Keys.OV_PD] ?: false,
                 showSessionLevels = p[Keys.OV_SESS] ?: false,
                 showAiAnnotations = p[Keys.OV_AI_ALL] ?: true,
                 showAiDtf = p[Keys.OV_AI_DTF] ?: true,
@@ -237,8 +239,40 @@ class PreferencesStore(private val context: Context) {
         return added
     }
 
+    suspend fun ensureAiOnlyChartOverlayDefaults() {
+        val current = context.lkfxDataStore.data.first()
+        if (current[Keys.OV_AI_ONLY_MIGRATED] == true) return
+        val hasLegacyDiagnosticEnabled = listOf(
+            Keys.OV_SWINGS,
+            Keys.OV_STRUCT,
+            Keys.OV_FVG,
+            Keys.OV_OB,
+            Keys.OV_RB,
+            Keys.OV_BB,
+            Keys.OV_LIQ,
+            Keys.OV_PD,
+            Keys.OV_SESS
+        ).any { current[it] == true }
+        if (!hasLegacyDiagnosticEnabled) return
+        context.lkfxDataStore.edit { prefs ->
+            if (prefs[Keys.OV_AI_ONLY_MIGRATED] != true) {
+                prefs[Keys.OV_SWINGS] = false
+                prefs[Keys.OV_STRUCT] = false
+                prefs[Keys.OV_FVG] = false
+                prefs[Keys.OV_OB] = false
+                prefs[Keys.OV_RB] = false
+                prefs[Keys.OV_BB] = false
+                prefs[Keys.OV_LIQ] = false
+                prefs[Keys.OV_PD] = false
+                prefs[Keys.OV_SESS] = false
+                prefs[Keys.OV_AI_ONLY_MIGRATED] = true
+            }
+        }
+    }
+
     suspend fun updateOverlays(overlays: ChartOverlaySettings) {
         context.lkfxDataStore.edit {
+            it[Keys.OV_AI_ONLY_MIGRATED] = true
             it[Keys.OV_VOL] = overlays.showVolume
             it[Keys.OV_SWINGS] = overlays.showSwings
             it[Keys.OV_STRUCT] = overlays.showStructure

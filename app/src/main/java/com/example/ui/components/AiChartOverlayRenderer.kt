@@ -79,7 +79,7 @@ fun DrawScope.drawAiAnnotationsOverlay(
     dashEffect: PathEffect,
     labelPaint: Paint
 ) {
-    if (annotations.isEmpty()) return
+    if (annotations.isEmpty() || chartW <= 16f || chartH <= 16f) return
 
     val pillBgPaint = Paint().apply {
         color = android.graphics.Color.parseColor("#D80B1118")
@@ -124,8 +124,10 @@ fun DrawScope.drawAiAnnotationsOverlay(
     }.forEach { ann ->
         val lo = ann.effectiveLow ?: return@forEach
         val hi = ann.effectiveHigh ?: return@forEach
-        val yTop = priceToY(hi).coerceIn(topPad, topPad + chartH)
-        val yBot = priceToY(lo).coerceIn(topPad, topPad + chartH)
+        val rawTop = priceToY(hi).coerceIn(topPad, topPad + chartH)
+        val rawBot = priceToY(lo).coerceIn(topPad, topPad + chartH)
+        val yTop = minOf(rawTop, rawBot)
+        val yBot = maxOf(rawTop, rawBot)
         val h = yBot - yTop
         if (h < 2f) return@forEach
         val isPremium = ann.annotationType == AiAnnotationType.PREMIUM_ZONE
@@ -146,11 +148,14 @@ fun DrawScope.drawAiAnnotationsOverlay(
         val hi = ann.effectiveHigh ?: return@forEach
         val rawX1 = timeToX(ann.startTimestampMs)
         if (rawX1 >= chartW) return@forEach
-        val x1 = rawX1.coerceAtLeast(0f)
+        val x1 = rawX1.coerceIn(0f, (chartW - 1f).coerceAtLeast(0f))
         val rawX2 = ann.endTimestampMs?.let { timeToX(it) } ?: chartW
-        val x2 = rawX2.coerceIn(x1 + 18f, chartW)
-        val rawYTop = priceToY(hi)
-        val rawYBot = priceToY(lo)
+        val x2 = rawX2.coerceAtLeast(x1 + 18f).coerceAtMost(chartW)
+        if (x2 <= x1) return@forEach
+        val rawY1 = priceToY(hi)
+        val rawY2 = priceToY(lo)
+        val rawYTop = minOf(rawY1, rawY2)
+        val rawYBot = maxOf(rawY1, rawY2)
         if (rawYBot < topPad || rawYTop > topPad + chartH) return@forEach
 
         val yTop = rawYTop.coerceAtLeast(topPad)
@@ -201,8 +206,10 @@ fun DrawScope.drawAiAnnotationsOverlay(
         val p = ann.price ?: ann.effectiveLow ?: return@forEach
         val y = priceToY(p)
         if (y !in topPad..(topPad + chartH)) return@forEach
-        val rawX1 = timeToX(ann.startTimestampMs).coerceIn(0f, chartW - 24f)
-        val rawX2 = ann.endTimestampMs?.let { timeToX(it).coerceIn(rawX1 + 20f, chartW) } ?: chartW
+        val rawX1 = timeToX(ann.startTimestampMs).coerceIn(0f, (chartW - 24f).coerceAtLeast(0f))
+        val rawX2 = (ann.endTimestampMs?.let { timeToX(it) } ?: chartW)
+            .coerceAtLeast((rawX1 + 20f).coerceAtMost(chartW))
+            .coerceAtMost(chartW)
         val inactive = ann.status != AiAnnotationStatus.ACTIVE
         val alpha = if (inactive) 0.45f else 0.9f
 
@@ -297,14 +304,16 @@ fun findTappedAiAnnotation(
                 ann.annotationType == AiAnnotationType.DISCOUNT_ZONE -> {
                 val lo = ann.effectiveLow ?: continue
                 val hi = ann.effectiveHigh ?: continue
-                val yTop = priceToY(hi).coerceIn(topPad, topPad + chartH)
-                val yBot = priceToY(lo).coerceIn(topPad, topPad + chartH)
+                val rY1 = priceToY(hi).coerceIn(topPad, topPad + chartH)
+                val rY2 = priceToY(lo).coerceIn(topPad, topPad + chartH)
+                val yTop = minOf(rY1, rY2)
+                val yBot = maxOf(rY1, rY2)
                 val x1 = if (ann.annotationType == AiAnnotationType.PREMIUM_ZONE || ann.annotationType == AiAnnotationType.DISCOUNT_ZONE) {
                     0f
-                } else timeToX(ann.startTimestampMs).coerceAtLeast(0f)
+                } else timeToX(ann.startTimestampMs).coerceIn(0f, chartW)
                 val x2 = if (ann.annotationType == AiAnnotationType.PREMIUM_ZONE || ann.annotationType == AiAnnotationType.DISCOUNT_ZONE) {
                     chartW
-                } else (ann.endTimestampMs?.let { timeToX(it) } ?: chartW).coerceAtMost(chartW)
+                } else (ann.endTimestampMs?.let { timeToX(it) } ?: chartW).coerceIn(x1, chartW)
                 if (tapX in x1..x2 && tapY in (yTop - 8f)..(yBot + 8f)) return ann
             }
             ann.annotationType.isHorizontalLine -> {

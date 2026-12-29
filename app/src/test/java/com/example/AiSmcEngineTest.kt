@@ -409,4 +409,163 @@ class AiSmcEngineTest {
         assertEquals(fp1, fp1Again)
         assertNotEquals(fp1, fp2)
     }
+
+    /**
+     * Generates a realistic multi-swing wave series where SmcEngine confirms genuine HH/HL (bullish)
+     * or LH/LL (bearish) external structure and BOS breaks on closed candles.
+     */
+    private fun makeStructuredWaveCandles(
+        stepMs: Long,
+        bullish: Boolean,
+        basePrice: Double = 50_000.0,
+        endTimeMs: Long = openWeekdayMs - 60_000L
+    ): List<Candle> {
+        val count = 84
+        val start = endTimeMs - (count * stepMs)
+        // Repeat a 14-bar impulse-pullback cycle 6 times so 5-left/5-right external pivots & BOS form cleanly
+        val upWave = listOf(0.0, 220.0, 480.0, 760.0, 1050.0, 1300.0, 1080.0, 860.0, 680.0, 790.0, 960.0, 1180.0, 1420.0, 1650.0)
+        val stepShift = 950.0
+        return (0 until count).map { idx ->
+            val cycle = idx / upWave.size
+            val inCycle = idx % upWave.size
+            val rawOffset = cycle * stepShift + upWave[inCycle]
+            val mid = if (bullish) basePrice + rawOffset else basePrice + 8_000.0 - rawOffset
+            val prevMid = if (idx == 0) mid else {
+                val pCycle = (idx - 1) / upWave.size
+                val pIn = (idx - 1) % upWave.size
+                val pRaw = pCycle * stepShift + upWave[pIn]
+                if (bullish) basePrice + pRaw else basePrice + 8_000.0 - pRaw
+            }
+            val o = prevMid
+            val c = mid
+            val h = maxOf(o, c) + 95.0
+            val l = minOf(o, c) - 95.0
+            Candle(
+                openTimeMs = start + idx * stepMs,
+                closeTimeMs = start + (idx + 1) * stepMs - 1L,
+                open = o,
+                high = h,
+                low = l,
+                close = c,
+                volume = 2500.0,
+                closed = true
+            )
+        }
+    }
+
+    @Test
+    fun `validator blocks counter-trend BUY when DTF closed candles are BEARISH even if AI claims BULLISH`() {
+        val bearDtf = makeStructuredWaveCandles(stepMs = 4 * 3_600_000L, bullish = false)
+        val bearEtf = makeStructuredWaveCandles(stepMs = 15 * 60_000L, bullish = false)
+        val bullCetf = makeStructuredWaveCandles(stepMs = 60_000L, bullish = true)
+        val dtfSmc = com.example.domain.engine.SmcEngine.analyze("BTCUSDT", "H4", bearDtf, nowMs = openWeekdayMs)
+        assertEquals("Precondition: fixture DTF must be BEARISH", MarketBias.BEARISH, dtfSmc.bias)
+
+        val currentPrice = bullCetf.last().close
+        val json = makeSampleJson(
+            decision = "BUY",
+            dtfBias = "BULLISH",
+            etfBias = "BULLISH",
+            cetfBias = "BULLISH",
+            entryMid = currentPrice,
+            sl = currentPrice - 400.0,
+            tp1 = currentPrice + 600.0,
+            tp2 = currentPrice + 1000.0,
+            startTs = bullCetf[40].openTimeMs
+        ).replace("\"EURUSD\"", "\"BTCUSDT\"")
+
+        val cfg = MtfConfig(Timeframe.H4, Timeframe.M15, Timeframe.M1, minRiskReward = 2.0)
+        val snap = GeminiSmcEngine().parseAndValidateResponse(
+            jsonText = json,
+            symbol = "BTCUSDT",
+            config = cfg,
+            modelName = "gemini-4-hydrogen",
+            candleFingerprint = "fp_btc_counter",
+            dtfCandles = bearDtf,
+            etfCandles = bearEtf,
+            cetfCandles = bullCetf,
+            quote = MarketQuote("BTCUSDT", price = currentPrice, bid = currentPrice - 1.0, ask = currentPrice + 1.0, spread = 2.0, providerName = "Test", feedStatus = FeedStatus.LIVE),
+            recentApprovedFingerprints = emptySet(),
+            deterministicComparison = null,
+            nowMs = openWeekdayMs
+        )
+
+        assertFalse("Counter-trend BUY against BEARISH DTF MUST NOT be approved", snap.isApprovedAiSignal)
+        assertEquals(AiSignalLifecycleStatus.REJECTED, snap.lifecycleStatus)
+        assertTrue(
+            "Expected DTF structure block reason, got: ${snap.safetyValidation.rejectionReasons}",
+            snap.safetyValidation.rejectionReasons.any { it.contains("SMC DTF Structure") && it.contains("Bearish") }
+        )
+    }
+
+    @Test
+    fun `validator enforces CETF alignment and P-D discipline on structured 3-TF histories`() {
+        val bullDtf = makeStructuredWaveCandles(stepMs = 4 * 3_600_000L, bullish = true)
+        val bullEtf = makeStructuredWaveCandles(stepMs = 15 * 60_000L, bullish = true)
+        val bearCetf = makeStructuredWaveCandles(stepMs = 60_000L, bullish = false)
+        val bullDtfSmc = com.example.domain.engine.SmcEngine.analyze("BTCUSDT", "H4", bullDtf, nowMs = openWeekdayMs)
+        assertEquals("Precondition: fixture DTF must be BULLISH", MarketBias.BULLISH, bullDtfSmc.bias)
+
+        val pd = bullDtfSmc.premiumDiscount!!
+        val discountEntry = (pd.swingLow + pd.equilibrium) / 2.0
+        val cfg = MtfConfig(Timeframe.H4, Timeframe.M15, Timeframe.M1, minRiskReward = 2.0)
+
+        // Opposite CETF (BEARISH) against BULLISH DTF must be rejected
+        val conflictingCetf = AiSafetyValidator.validate(
+            symbol = "BTCUSDT",
+            config = cfg,
+            dtfCandles = bullDtf,
+            etfCandles = bullEtf,
+            cetfCandles = bearCetf,
+            decision = AiDecision.BUY,
+            dtfBias = MarketBias.BULLISH,
+            etfBias = MarketBias.BULLISH,
+            cetfBias = MarketBias.BULLISH,
+            entryLow = discountEntry - 20.0,
+            entryHigh = discountEntry + 20.0,
+            entryMid = discountEntry,
+            stopLoss = discountEntry - 300.0,
+            takeProfit1 = discountEntry + 450.0,
+            takeProfit2 = discountEntry + 750.0,
+            annotations = emptyList(),
+            quote = MarketQuote("BTCUSDT", price = discountEntry, bid = discountEntry - 1.0, ask = discountEntry + 1.0, spread = 2.0, providerName = "Test", feedStatus = FeedStatus.LIVE),
+            isAiGenerated = true,
+            minRiskReward = 2.0,
+            nowMs = openWeekdayMs
+        )
+        assertFalse(conflictingCetf.approved)
+        assertTrue(
+            "Expected CETF alignment rejection, got: ${conflictingCetf.rejectionReasons}",
+            conflictingCetf.rejectionReasons.any { it.contains("SMC ETF/CETF Alignment") }
+        )
+
+        // Aligned BULLISH DTF + BULLISH ETF + BULLISH CETF with Discount entry is approved
+        val bullCetf = makeStructuredWaveCandles(stepMs = 60_000L, bullish = true)
+        val alignedBuy = AiSafetyValidator.validate(
+            symbol = "BTCUSDT",
+            config = cfg,
+            dtfCandles = bullDtf,
+            etfCandles = bullEtf,
+            cetfCandles = bullCetf,
+            decision = AiDecision.BUY,
+            dtfBias = MarketBias.BULLISH,
+            etfBias = MarketBias.BULLISH,
+            cetfBias = MarketBias.BULLISH,
+            entryLow = discountEntry - 20.0,
+            entryHigh = discountEntry + 20.0,
+            entryMid = discountEntry,
+            stopLoss = discountEntry - 300.0,
+            takeProfit1 = discountEntry + 450.0,
+            takeProfit2 = discountEntry + 750.0,
+            annotations = emptyList(),
+            quote = MarketQuote("BTCUSDT", price = discountEntry, bid = discountEntry - 1.0, ask = discountEntry + 1.0, spread = 2.0, providerName = "Test", feedStatus = FeedStatus.LIVE),
+            isAiGenerated = true,
+            minRiskReward = 2.0,
+            nowMs = openWeekdayMs
+        )
+        assertTrue(
+            "Expected aligned BUY in Discount to be approved, got: ${alignedBuy.rejectionReasons}",
+            alignedBuy.approved
+        )
+    }
 }

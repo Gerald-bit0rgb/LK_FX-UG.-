@@ -152,7 +152,7 @@ object AiSafetyValidator {
             )
         }
 
-        // 7. Three-timeframe directional consistency check
+        // 7. Three-timeframe directional consistency check (AI labels + independent closed-candle SMC verification)
         val expectedBias = if (decision == AiDecision.BUY) MarketBias.BULLISH else MarketBias.BEARISH
         val dtfAligned = dtfBias == expectedBias
         val etfAligned = etfBias == expectedBias
@@ -163,6 +163,88 @@ object AiSafetyValidator {
             detail = "DTF=${dtfBias.label}, ETF=${etfBias.label}, CETF=${cetfBias.label} (expected ${expectedBias.label}).",
             blocking = true
         )
+
+        // 7b. Independent Closed-Candle SMC Structure Guard (DTF Direction, ETF/CETF Alignment, P/D Zone)
+        val dtfClosed = dtfCandles.filter { it.closed }.ifEmpty { dtfCandles.dropLast(1) }
+        val etfClosed = etfCandles.filter { it.closed }.ifEmpty { etfCandles.dropLast(1) }
+        val cetfClosed = cetfCandles.filter { it.closed }.ifEmpty { cetfCandles.dropLast(1) }
+
+        val dtfSmc = SmcEngine.analyze(symbol, config.directionTf.code, dtfClosed, nowMs = nowMs)
+        val etfSmc = SmcEngine.analyze(symbol, config.middleTf.code, etfClosed, nowMs = nowMs)
+        val cetfSmc = SmcEngine.analyze(symbol, config.entryTf.code, cetfClosed, nowMs = nowMs)
+
+        val dtfBiasOpposite = (decision == AiDecision.BUY && dtfSmc.bias == MarketBias.BEARISH) ||
+            (decision == AiDecision.SELL && dtfSmc.bias == MarketBias.BULLISH)
+        val hasFullDtfHistory = dtfClosed.size >= 40
+        val dtfStructurePassed = if (hasFullDtfHistory) {
+            dtfSmc.bias == expectedBias
+        } else {
+            !dtfBiasOpposite
+        }
+        checks += SafetyCheckItem(
+            name = "SMC DTF Structure (${config.directionTf.code})",
+            passed = dtfStructurePassed,
+            detail = when {
+                dtfBiasOpposite -> "BLOCKED: DTF (${config.directionTf.code}) closed candles are ${dtfSmc.bias.label} (${dtfSmc.swingSequenceSummary}) — counter-trend ${decision.label} violates SMC."
+                hasFullDtfHistory && dtfSmc.bias != expectedBias -> "DTF (${config.directionTf.code}) is ${dtfSmc.bias.label} (${dtfSmc.swingSequenceSummary}); requires confirmed ${expectedBias.label} structure."
+                else -> "DTF (${config.directionTf.code}) ${dtfSmc.bias.label} (${dtfSmc.swingSequenceSummary})."
+            },
+            blocking = true
+        )
+
+        val hasFullLtfHistory = hasFullDtfHistory && etfClosed.size >= 40 && cetfClosed.size >= 40
+        val mtfEval = if (hasFullLtfHistory && (dtfSmc.bias == MarketBias.BULLISH || dtfSmc.bias == MarketBias.BEARISH)) {
+            MtfEngine.analyze(symbol, config, dtfSmc, etfSmc, cetfSmc, nowMs = nowMs, quote = quote)
+        } else null
+
+        if (mtfEval != null) {
+            val etfRoleCheck = mtfEval.validationChecks.firstOrNull { it.title.startsWith("ETF alignment") }
+            val cetfRoleCheck = mtfEval.validationChecks.firstOrNull { it.title.startsWith("CETF CHOCH/MSS") }
+            val etfRoleOk = etfRoleCheck?.passed != false
+            val cetfOpposite = cetfRoleCheck?.detail.orEmpty().contains("opposite", ignoreCase = true)
+            val cetfRoleOk = if (config.requireEtfConfirmation) {
+                cetfRoleCheck?.passed != false
+            } else {
+                !cetfOpposite
+            }
+            val tfAlignPassed = etfRoleOk && cetfRoleOk
+            val alignDetail = when {
+                !etfRoleOk -> etfRoleCheck?.detail ?: "ETF (${config.middleTf.code}) not aligned with DTF."
+                !cetfRoleOk -> cetfRoleCheck?.detail ?: "CETF (${config.entryTf.code}) awaiting ${expectedBias.label} CHOCH/MSS confirmation."
+                else -> "ETF (${config.middleTf.code}) & CETF (${config.entryTf.code}) aligned with ${dtfSmc.bias.label} DTF."
+            }
+            checks += SafetyCheckItem(
+                name = "SMC ETF/CETF Alignment (${config.middleTf.code}/${config.entryTf.code})",
+                passed = tfAlignPassed,
+                detail = alignDetail,
+                blocking = true
+            )
+
+            if (config.requirePdAlignment) {
+                val pd = dtfSmc.premiumDiscount ?: etfSmc.premiumDiscount
+                val proposedEntry = entryMid ?: if (entryLow != null && entryHigh != null) (entryLow + entryHigh) / 2.0 else null
+                val entryPct = if (pd != null && proposedEntry != null && pd.swingHigh > pd.swingLow) {
+                    ((proposedEntry - pd.swingLow) / (pd.swingHigh - pd.swingLow) * 100.0).coerceIn(0.0, 100.0)
+                } else null
+                val pdOk = when {
+                    pd == null -> false
+                    decision == AiDecision.BUY -> (entryPct != null && entryPct <= 50.0) || pd.rangePercent <= 50.0
+                    else -> (entryPct != null && entryPct >= 50.0) || pd.rangePercent >= 50.0
+                }
+                checks += SafetyCheckItem(
+                    name = "SMC Premium/Discount (${config.directionTf.code})",
+                    passed = pdOk,
+                    detail = if (pd != null) {
+                        val shownPct = (entryPct ?: pd.rangePercent).toInt()
+                        if (pdOk) "Entry/price aligned with ${expectedBias.label} P/D ($shownPct%)."
+                        else "Entry/price ($shownPct%) violates ${decision.label} P/D rule (BUY <= 50% Discount, SELL >= 50% Premium)."
+                    } else {
+                        "No confirmed dealing range for Premium/Discount verification."
+                    },
+                    blocking = true
+                )
+            }
+        }
 
         // 8. Price Presence, Finite Check, Precision & Ordering
         val eMid = entryMid ?: if (entryLow != null && entryHigh != null) (entryLow + entryHigh) / 2.0 else null

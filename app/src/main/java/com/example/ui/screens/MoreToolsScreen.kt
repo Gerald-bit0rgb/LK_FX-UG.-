@@ -62,7 +62,7 @@ enum class MoreTool(val title: String, val subtitle: String, val icon: ImageVect
     SESSIONS("Trading Sessions & Killzones", "DST-accurate sessions, ICT killzones & OHLC levels", Icons.Outlined.Schedule, GoldAccent),
     CALENDAR("Economic Calendar & News", "High-impact macro schedule & verified ECB RSS headlines", Icons.Outlined.CalendarMonth, CyanInfo),
     ALERTS("Price Alerts & Notifications", "Active crossing alerts & notification centre", Icons.Outlined.NotificationsActive, GoldAccent),
-    AI_PROVIDERS("AI Providers", "Gemini AI Logic & Tauric AI slots 1–3", Icons.Outlined.AutoAwesome, VioletAi),
+    AI_PROVIDERS("AI Providers", "3-Gemini setup: Watchlist, Chart Analysis & Drawings", Icons.Outlined.AutoAwesome, VioletAi),
     SETTINGS("Settings & Account", "Timezone, SMC engine rules, profile & account", Icons.Outlined.Settings, TextSecondary)
 }
 
@@ -97,6 +97,9 @@ fun MoreToolsHubScreen(
     onRefreshCalendar: () -> Unit = {},
     riskPrefill: RiskCalcPrefill? = null,
     onSaveTauric: (AiProviderSlot, String, String, String, Boolean) -> Unit,
+    onSaveTestCustomGeminiKey: (com.example.data.ai.GeminiJobRole, String, String) -> Unit = { _, _, _ -> },
+    onTestCustomGeminiKey: (com.example.data.ai.GeminiJobRole, String, String) -> Unit = { _, _, _ -> },
+    onClearCustomGeminiKey: (com.example.data.ai.GeminiJobRole) -> Unit = {},
     onSaveOandaCredentials: (String, String, String) -> Unit = { _, _, _ -> },
     onClearOandaCredentials: () -> Unit = {},
     onTimezoneChange: (String) -> Unit,
@@ -168,7 +171,16 @@ fun MoreToolsHubScreen(
                     onDeleteNotif = onDeleteNotif,
                     onClearReadNotifs = onClearReadNotifs
                 )
-                MoreTool.AI_PROVIDERS -> AiProvidersScreen(aiConfigs, marketState.sessionApiKeys, onSaveTauric)
+                MoreTool.AI_PROVIDERS -> AiProvidersScreen(
+                    configs = aiConfigs,
+                    sessionKeys = marketState.sessionApiKeys,
+                    chartAnalysisKeyState = marketState.chartAnalysisKeyState,
+                    chartDrawingsKeyState = marketState.chartDrawingsKeyState,
+                    onSaveTestCustomGeminiKey = onSaveTestCustomGeminiKey,
+                    onTestCustomGeminiKey = onTestCustomGeminiKey,
+                    onClearCustomGeminiKey = onClearCustomGeminiKey,
+                    onSaveTauric = onSaveTauric
+                )
                 MoreTool.SETTINGS -> SettingsProfileScreen(
                     userEmail = userEmail,
                     userDisplayName = userDisplayName,

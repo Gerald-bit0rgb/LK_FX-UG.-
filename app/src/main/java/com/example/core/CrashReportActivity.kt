@@ -28,9 +28,10 @@ class CrashReportActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val trace = intent?.getStringExtra(EXTRA_TRACE)
+        val rawTrace = intent?.getStringExtra(EXTRA_TRACE)
             ?: getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LAST_TRACE, null)
             ?: "No crash details recorded."
+        val trace = com.example.data.ai.SecretRedactor.sanitize(rawTrace)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

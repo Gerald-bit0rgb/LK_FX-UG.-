@@ -245,14 +245,60 @@ data class AiSmcAnalysisSnapshot(
         AiSignalLifecycleStatus.REJECTED
     },
     val lastOutcomePrice: Double? = null,
-    val lastOutcomeAtMs: Long? = null
+    val lastOutcomeAtMs: Long? = null,
+    val drawingsGeneratedByKey2: Boolean = false
 ) {
     val allAnnotations: List<AiChartAnnotation>
         get() = dtf.annotations + etf.annotations + cetf.annotations
 
     val isApprovedAiSignal: Boolean
-        get() = isAiGenerated && decision.isActionable && signalPlan != null && safetyValidation.approved
+        get() = isAiGenerated && !isOpenChartKey1Snapshot && decision.isActionable && signalPlan != null && safetyValidation.approved
+
+    val isOpenChartKey1Snapshot: Boolean
+        get() = providerLabel.startsWith("Custom Gemini Key #1")
+
+    fun toTradePlanOrNull(): TradePlan? {
+        if (isOpenChartKey1Snapshot) return null
+        val p = signalPlan?.takeIf { isApprovedAiSignal } ?: return null
+        return TradePlan(
+            symbol = symbol,
+            direction = if (p.direction == AiDecision.BUY) MarketBias.BULLISH else MarketBias.BEARISH,
+            entryZoneLow = p.entryLow,
+            entryZoneHigh = p.entryHigh,
+            entryMid = p.entryMid,
+            stopLoss = p.stopLoss,
+            takeProfit = p.takeProfit2,
+            takeProfit1 = p.takeProfit1,
+            takeProfit2 = p.takeProfit2,
+            riskReward = p.calculatedRrTp2,
+            riskRewardTp1 = p.calculatedRrTp1,
+            riskRewardTp2 = p.calculatedRrTp2,
+            invalidationLevel = p.stopLoss,
+            timeframe = "${dtf.timeframe}/${etf.timeframe}/${cetf.timeframe}",
+            evidence = p.supportingEvidence,
+            invalidationReason = p.invalidationCondition
+        )
+    }
 }
+
+enum class WatchlistPairScanState(val label: String) {
+    IDLE("Idle"),
+    SCANNING("Scanning"),
+    WAITING_CLOSE("Await Close"),
+    ANALYZED("Analyzed"),
+    APPROVED("Approved"),
+    SKIPPED("Skipped"),
+    ERROR("Error"),
+    COOLDOWN("Cooldown")
+}
+
+data class WatchlistPairAiStatus(
+    val symbol: String,
+    val state: WatchlistPairScanState = WatchlistPairScanState.IDLE,
+    val decision: AiDecision? = null,
+    val detail: String = "",
+    val updatedAtMs: Long = 0L
+)
 
 data class AutoMonitorStatus(
     val enabled: Boolean = true,
@@ -263,5 +309,9 @@ data class AutoMonitorStatus(
     val detectedSetupsCount: Int = 0,
     val approvedSignalsCount: Int = 0,
     val rejectedSetupsCount: Int = 0,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val scanningNow: Boolean = false,
+    val pairStatuses: Map<String, WatchlistPairAiStatus> = emptyMap(),
+    val cooldownRemainingSec: Long = 0L,
+    val lastCompletedScanMs: Long = 0L
 )

@@ -23,6 +23,7 @@ import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.UnknownException
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
@@ -58,6 +59,10 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "rate limit",
     "too many requests",
     "deadline exceeded",
+    "jsondecodingexception",
+    "serializationexception",
+    "json input:",
+    "unexpected eof"
 )
 
 private const val SYSTEM_TRADING_RULES = """
@@ -162,16 +167,39 @@ class AiOrchestrator {
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
+        val causeLower = AiCircuitBreaker.extractCauseChainText(e).lowercase()
+        val isAppCheckOrAuth = "app check" in causeLower ||
+            "too many attempts" in causeLower ||
+            "unverified" in causeLower ||
+            "attestation" in causeLower ||
+            NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(causeLower)
+        if (isAppCheckOrAuth) return false
         if (e is RequestTimeoutException || e is QuotaExceededException) return true
         if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { it in message }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(causeLower) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { it in causeLower }
         }
-        return false
+        if (e is UnknownException || AiCircuitBreaker.hasCause(e) { it is java.io.IOException }) {
+            return true
+        }
+        return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(causeLower) ||
+            TRANSIENT_SERVER_ERROR_PHRASES.any { it in causeLower }
+    }
+
+    private fun shouldFallbackToUnary(e: Exception): Boolean {
+        val causeLower = AiCircuitBreaker.extractCauseChainText(e).lowercase()
+        val isAppCheckOrAuth = "app check" in causeLower ||
+            "too many attempts" in causeLower ||
+            "unverified" in causeLower ||
+            "attestation" in causeLower ||
+            NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(causeLower)
+        if (isAppCheckOrAuth) return false
+        return e is UnknownException ||
+            "jsondecodingexception" in causeLower ||
+            "serializationexception" in causeLower ||
+            "json input:" in causeLower ||
+            "unexpected eof" in causeLower ||
+            AiCircuitBreaker.hasCause(e) { it is java.io.IOException }
     }
 
     private suspend fun <T> runWithFallback(
@@ -202,11 +230,23 @@ class AiOrchestrator {
         val prompt = buildEvidencePrompt(mtf, quote, calendarEvents)
         return try {
             val (jsonStr, usedModel) = runWithFallback(primaryAnalysisModel, fallbackAnalysisModel) { model, name ->
-                val buffer = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    buffer.append(chunk.text.orEmpty())
+                val streamed = try {
+                    val buffer = StringBuilder()
+                    model.generateContentStream(prompt).collect { chunk ->
+                        buffer.append(chunk.text.orEmpty())
+                    }
+                    buffer.toString()
+                } catch (e: TimeoutCancellationException) {
+                    throw e
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (!shouldFallbackToUnary(e)) throw e
+                    Log.w(TAG, "AiOrchestrator stream decoding/transport error on $name; retrying unary generateContent")
+                    ""
                 }
-                buffer.toString() to name
+                val resolved = streamed.ifBlank { model.generateContent(prompt).text.orEmpty() }
+                resolved to name
             }
             if (jsonStr.isBlank()) {
                 return AiProviderRunResult(AiProviderSlot.GEMINI, false, error = "Gemini returned an empty response.", latencyMs = System.currentTimeMillis() - start)
@@ -215,7 +255,7 @@ class AiOrchestrator {
             val report = parseReportJson(jsonStr, "Google Gemini", usedModel, latency, mtf)
             AiProviderRunResult(AiProviderSlot.GEMINI, true, report = report, latencyMs = latency)
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Gemini analysis timed out", e)
+            Log.w(TAG, "Gemini analysis timed out")
             AiProviderRunResult(
                 slot = AiProviderSlot.GEMINI,
                 success = false,
@@ -226,7 +266,7 @@ class AiOrchestrator {
             throw e
         } catch (e: Exception) {
             val errMsg = formatGeminiError(e)
-            Log.e(TAG, "Gemini analysis failed: $errMsg", e)
+            Log.w(TAG, "Gemini analysis unavailable: $errMsg")
             AiProviderRunResult(
                 slot = AiProviderSlot.GEMINI,
                 success = false,
@@ -270,11 +310,27 @@ class AiOrchestrator {
 
     private suspend fun formatGeminiError(e: Exception): String {
         val raw = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Gemini analysis failed."
-        if ("app check" !in raw.lowercase()) return raw
+        val chain = AiCircuitBreaker.extractCauseChainText(e)
+        val combinedLower = "$raw $chain".lowercase()
+        val base = if (e is UnknownException && chain.isNotBlank()) "$raw ($chain)" else raw
+        val isServerAuthRejection = "app check" in combinedLower ||
+            "too many attempts" in combinedLower ||
+            "unverified" in combinedLower ||
+            "attestation" in combinedLower ||
+            NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combinedLower)
+        val isStreamJsonDecode = "jsondecodingexception" in combinedLower ||
+            "serializationexception" in combinedLower ||
+            "json input:" in combinedLower ||
+            "unexpected eof" in combinedLower
+        if (isStreamJsonDecode && !isServerAuthRejection) {
+            return "$base — Firebase AI stream transport returned an empty/truncated JSON response (not an App Check rejection)."
+        }
+        val checkAppCheck = isServerAuthRejection || e is UnknownException
+        if (!checkAppCheck) return base
         val status = getAppCheckStatus()
-        val diag = runCatching { diagnoseAppCheckFailure() }.getOrNull()
+        val diag = runCatching { diagnoseAppCheckFailure(isLikelyServerAuthRejection = isServerAuthRejection) }.getOrNull()
         return buildString {
-            appendLine(raw)
+            appendLine(base)
             append("Provider: ${status.mode.label} — ${status.detail}")
             if (!diag.isNullOrBlank()) {
                 append("\nDiagnosis: $diag")

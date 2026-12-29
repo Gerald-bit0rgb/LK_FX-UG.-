@@ -55,14 +55,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.FormatUtils
 import com.example.core.SignalNotificationHelper
+import com.example.data.model.AiDecision
 import com.example.data.model.JournalTrade
 import com.example.data.model.MarketBias
-import com.example.data.model.MtfAnalysisResult
+import com.example.data.model.MarketQuote
 import com.example.data.model.ProviderType
 import com.example.data.model.SetupStatus
 import com.example.data.model.SupportedInstruments
 import com.example.data.model.TradePlan
-import com.example.data.model.MarketQuote
 import com.example.data.network.EconomicEvent
 import com.example.domain.engine.TradeLifecycleEngine
 import com.example.ui.components.BiasBadge
@@ -74,11 +74,13 @@ import com.example.ui.components.SetupStatusBadge
 import com.example.ui.components.SignalQuickActionRow
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TerminalCard
+import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.BearishRed
 import com.example.ui.theme.BearishRedMuted
 import com.example.ui.theme.BullishGreen
 import com.example.ui.theme.BullishGreenMuted
+import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.CyanInfo
 import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.EmeraldPrimary
@@ -128,11 +130,11 @@ fun ScannerSignalsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Signal Watchlist Manager
+        // Signal Watchlist Manager (Keyless Watchlist Gemini AI)
         item(key = "signal_watchlist_header") {
             SectionHeader(
-                title = "Signal Watchlist (${watchedList.size})",
-                subtitle = "Get BUY/SELL notifications with Entry, SL, TP1 & TP2 when watched pairs trigger",
+                title = "AI Signal Watchlist (${watchedList.size})",
+                subtitle = "Keyless Gemini AI scans watched pairs across DTF→ETF→CETF and sends BUY/SELL + Entry/SL/TP1/TP2 notifications",
                 trailing = {
                     OutlinedButton(
                         onClick = { showAddPairDialog = true },
@@ -192,24 +194,27 @@ fun ScannerSignalsScreen(
             }
         } else {
             item(key = "watchlist_check_now") {
+                val busy = state.watchlistChecking || state.autoMonitorStatus.scanningNow
                 OutlinedButton(
                     onClick = onCheckWatchlist,
-                    enabled = !state.watchlistChecking,
+                    enabled = !busy,
                     modifier = Modifier.fillMaxWidth().height(48.dp).testTag("check_watchlist_button")
                 ) {
                     Icon(Icons.Outlined.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text(if (state.watchlistChecking) "Checking Watchlist Signals..." else "Check Watchlist Signals Now")
+                    Text(if (busy) "Scanning Watchlist with Gemini AI..." else "Scan Watchlist Signals Now (Keyless AI)")
                 }
             }
             items(watchedList, key = { "watch_$it" }) { sym ->
                 val inst = SupportedInstruments.bySymbol(sym)
                 val q = state.quotes[sym]
-                val mtf = state.watchlistSignals[sym]
-                val plan = mtf?.tradePlan
-                val border = when (plan?.direction) {
-                    MarketBias.BULLISH -> BullishGreen.copy(alpha = 0.55f)
-                    MarketBias.BEARISH -> BearishRed.copy(alpha = 0.55f)
+                val aiSnap = state.aiSmcSnapshotsBySymbol[sym.uppercase()]
+                val pairScan = state.autoMonitorStatus.pairStatuses[sym.uppercase()]
+                    ?: state.autoMonitorStatus.pairStatuses[sym]
+                val plan = aiSnap?.toTradePlanOrNull()
+                val border = when {
+                    plan?.direction == MarketBias.BULLISH -> BullishGreen.copy(alpha = 0.55f)
+                    plan?.direction == MarketBias.BEARISH -> BearishRed.copy(alpha = 0.55f)
                     else -> ObsidianBorder
                 }
                 TerminalCard(borderColor = border, onClick = { onInspectSymbol(sym) }) {
@@ -232,25 +237,40 @@ fun ScannerSignalsScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (mtf != null) {
-                            SetupStatusBadge(mtf.status)
+                        if (aiSnap != null) {
+                            val (decFg, decBg) = when {
+                                aiSnap.isApprovedAiSignal && aiSnap.decision == AiDecision.BUY -> BullishGreen to BullishGreenMuted
+                                aiSnap.isApprovedAiSignal && aiSnap.decision == AiDecision.SELL -> BearishRed to BearishRedMuted
+                                aiSnap.decision == AiDecision.WAIT -> AmberWarn to AmberContainer
+                                else -> CyanInfo to CyanContainer
+                            }
+                            StatusPill(text = aiSnap.decision.label, color = decFg, backgroundColor = decBg, showDot = aiSnap.isApprovedAiSignal)
+                        } else if (pairScan != null) {
+                            StatusPill(text = pairScan.state.label, color = AmberWarn, backgroundColor = AmberContainer)
                         }
                         IconButton(onClick = { onToggleWatchlist(sym) }) {
                             Icon(Icons.Outlined.Close, contentDescription = "Remove $sym from watchlist", tint = TextTertiary)
                         }
                     }
-                    if (mtf != null) {
+                    if (aiSnap != null) {
                         Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            BiasBadge(mtf.directionAnalysis.bias)
+                            BiasBadge(aiSnap.dtf.bias)
                             if (plan != null) SignalDirectionPill(plan.direction)
+                            Text(
+                                "ETF: ${aiSnap.etf.bias.label} · CETF: ${aiSnap.cetf.bias.label}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
                         }
                         if (plan != null) {
                             Spacer(Modifier.height(10.dp))
                             SignalPlanGrid(
                                 symbol = sym,
                                 plan = plan,
-                                mtf = mtf,
+                                strategyLabel = "LK_FX Watchlist AI ${aiSnap.dtf.timeframe}/${aiSnap.etf.timeframe}/${aiSnap.cetf.timeframe}",
+                                entryReason = aiSnap.summaryExplanation,
+                                signalId = "${sym}_ai_${aiSnap.id}",
                                 quotes = state.quotes,
                                 calendarEvents = state.calendarEvents,
                                 defaultBalance = defaultBalance,
@@ -258,17 +278,25 @@ fun ScannerSignalsScreen(
                                 onLogSignalToJournal = onLogSignalToJournal,
                                 onSendToRiskCalc = onSendToRiskCalc
                             )
-                        } else if (mtf.missingConditions.isNotEmpty()) {
+                        } else {
                             Spacer(Modifier.height(6.dp))
+                            val reason = aiSnap.safetyValidation.rejectionReasons.firstOrNull()
+                                ?: aiSnap.missingConfirmations.firstOrNull()
+                                ?: aiSnap.summaryExplanation
                             Text(
-                                "Watching: ${mtf.missingConditions.first()}",
+                                "AI: ${reason.ifBlank { "Awaiting aligned DTF/ETF/CETF confirmation." }}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
                         }
                     } else {
                         Spacer(Modifier.height(4.dp))
-                        Text("Tap Check Watchlist Signals Now or wait for live monitor.", style = MaterialTheme.typography.bodySmall, color = TextTertiary)
+                        Text(
+                            pairScan?.detail?.takeIf { it.isNotBlank() }
+                                ?: "Tap Scan Watchlist Signals Now or wait for live Keyless AI monitor.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextTertiary
+                        )
                     }
                 }
             }
@@ -278,8 +306,8 @@ fun ScannerSignalsScreen(
             HorizontalDivider(color = ObsidianBorder)
             Spacer(Modifier.height(4.dp))
             SectionHeader(
-                title = "Market Scanner & Signals",
-                subtitle = "DTF→ETF→CETF (${state.mtfConfig.directionTf.code}→${state.mtfConfig.middleTf.code}→${state.mtfConfig.entryTf.code}) · strict HH/HL & CHOCH alignment"
+                title = "Diagnostic Market Screener (Reference Only)",
+                subtitle = "DTF→ETF→CETF (${state.mtfConfig.directionTf.code}→${state.mtfConfig.middleTf.code}→${state.mtfConfig.entryTf.code}) technical pre-filter · AI holds final signal authority"
             )
             Spacer(Modifier.height(10.dp))
             com.example.ui.components.SignalTimeframeSelectorCard(
@@ -302,83 +330,92 @@ fun ScannerSignalsScreen(
             }
         }
 
-        // Active Chart Signal Card for the currently selected symbol
-        state.mtfResult?.let { activeMtf ->
-            item(key = "active_chart_signal") {
-                val activePlan = activeMtf.tradePlan
-                val border = when (activePlan?.direction) {
-                    MarketBias.BULLISH -> BullishGreen.copy(alpha = 0.55f)
-                    MarketBias.BEARISH -> BearishRed.copy(alpha = 0.55f)
-                    else -> ObsidianBorder
-                }
-                TerminalCard(
-                    borderColor = border,
-                    onClick = { onInspectSymbol(activeMtf.symbol) }
+        // Active Open Chart AI Card (Key #1 SMC Analysis Only — never issues Entry/SL/TP)
+        val activeOpenAiSnap = state.openChartSnapshotsBySymbol[state.selectedSymbol.uppercase()]
+            ?: state.aiSmcSnapshot?.takeIf {
+                it.symbol.equals(state.selectedSymbol, ignoreCase = true) && it.isOpenChartKey1Snapshot
+            }
+        item(key = "active_chart_signal") {
+            val border = when (activeOpenAiSnap?.decision) {
+                AiDecision.BUY -> BullishGreen.copy(alpha = 0.55f)
+                AiDecision.SELL -> BearishRed.copy(alpha = 0.55f)
+                else -> ObsidianBorder
+            }
+            TerminalCard(
+                borderColor = border,
+                onClick = { onInspectSymbol(state.selectedSymbol) }
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "ACTIVE CHART SIGNAL · ${activeMtf.symbol}",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = EmeraldPrimary
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                "Live Price: ${FormatUtils.formatPrice(state.selectedQuote?.price, activeMtf.symbol)} · ${activeMtf.config.directionTf.code}→${activeMtf.config.middleTf.code}→${activeMtf.config.entryTf.code}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextTertiary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        IconButton(onClick = { onToggleWatchlist(activeMtf.symbol) }) {
-                            Icon(
-                                imageVector = if (activeMtf.symbol in watchlistSymbols) Icons.Filled.Star else Icons.Outlined.StarOutline,
-                                contentDescription = "Toggle watchlist",
-                                tint = if (activeMtf.symbol in watchlistSymbols) GoldAccent else TextSecondary
-                            )
-                        }
-                        SetupStatusBadge(activeMtf.status)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "OPEN CHART AI (KEY #1 · SMC ONLY) · ${state.selectedSymbol}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = EmeraldPrimary
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "Live Price: ${FormatUtils.formatPrice(state.selectedQuote?.price, state.selectedSymbol)} · ${state.mtfConfig.directionTf.code}→${state.mtfConfig.middleTf.code}→${state.mtfConfig.entryTf.code}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextTertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
+                    IconButton(onClick = { onToggleWatchlist(state.selectedSymbol) }) {
+                        Icon(
+                            imageVector = if (state.selectedSymbol in watchlistSymbols) Icons.Filled.Star else Icons.Outlined.StarOutline,
+                            contentDescription = "Toggle watchlist",
+                            tint = if (state.selectedSymbol in watchlistSymbols) GoldAccent else TextSecondary
+                        )
+                    }
+                    if (activeOpenAiSnap != null) {
+                        val (fg, bg) = when (activeOpenAiSnap.decision) {
+                            AiDecision.BUY -> BullishGreen to BullishGreenMuted
+                            AiDecision.SELL -> BearishRed to BearishRedMuted
+                            AiDecision.WAIT -> AmberWarn to AmberContainer
+                            AiDecision.NO_TRADE -> CyanInfo to CyanContainer
+                        }
+                        StatusPill(text = activeOpenAiSnap.decision.label, color = fg, backgroundColor = bg, showDot = false)
+                    }
+                }
+                if (activeOpenAiSnap != null) {
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        BiasBadge(activeMtf.directionAnalysis.bias)
-                        if (activePlan != null) {
-                            SignalDirectionPill(activePlan.direction)
-                        }
+                        BiasBadge(activeOpenAiSnap.dtf.bias)
                         Text(
-                            "MTF: ${activeMtf.middleAnalysis.bias.label} · ETF: ${activeMtf.entryAnalysis.bias.label}",
+                            "ETF: ${activeOpenAiSnap.etf.bias.label} · CETF: ${activeOpenAiSnap.cetf.bias.label}",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    if (activePlan != null) {
-                        Spacer(Modifier.height(10.dp))
-                        SignalPlanGrid(
-                            symbol = activeMtf.symbol,
-                            plan = activePlan,
-                            mtf = activeMtf,
-                            quotes = state.quotes,
-                            calendarEvents = state.calendarEvents,
-                            defaultBalance = defaultBalance,
-                            defaultRiskPct = defaultRiskPct,
-                            onLogSignalToJournal = onLogSignalToJournal,
-                            onSendToRiskCalc = onSendToRiskCalc
-                        )
-                    } else if (activeMtf.missingConditions.isNotEmpty()) {
+                    if (activeOpenAiSnap.summaryExplanation.isNotBlank()) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "No active Entry/SL/TP1/TP2 yet: ${activeMtf.missingConditions.first()}",
+                            activeOpenAiSnap.summaryExplanation,
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Entry/SL/TP1/TP2 levels are never issued by Key #1 — confirmed trade levels come exclusively from Watchlist AI above.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CyanInfo
+                    )
+                } else {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        state.aiSmcError?.takeIf { state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true) }
+                            ?: "Open ${state.selectedSymbol} on the Charts tab to run Open Chart AI (Key #1).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
                 }
             }
         }
@@ -510,7 +547,9 @@ fun ScannerSignalsScreen(
                         SignalPlanGrid(
                             symbol = row.instrument.symbol,
                             plan = plan,
-                            mtf = mtf,
+                            strategyLabel = "Diagnostic MTF ${mtf.config.directionTf.code}/${mtf.config.middleTf.code}/${mtf.config.entryTf.code}",
+                            entryReason = mtf.directionAnalysis.summaryExplanation,
+                            signalId = "${row.instrument.symbol}_${mtf.generatedAtMs}",
                             quotes = state.quotes,
                             calendarEvents = state.calendarEvents,
                             defaultBalance = defaultBalance,
@@ -633,7 +672,9 @@ private fun SignalDirectionPill(direction: MarketBias) {
 private fun SignalPlanGrid(
     symbol: String,
     plan: TradePlan,
-    mtf: MtfAnalysisResult,
+    strategyLabel: String,
+    entryReason: String,
+    signalId: String,
     quotes: Map<String, MarketQuote>,
     calendarEvents: List<EconomicEvent>,
     defaultBalance: Double,
@@ -721,10 +762,10 @@ private fun SignalPlanGrid(
                     riskPercent = defaultRiskPct,
                     plannedRr = plan.riskRewardTp2,
                     timeframe = plan.timeframe,
-                    strategy = "LK_FX MTF ${mtf.config.directionTf.code}/${mtf.config.middleTf.code}/${mtf.config.entryTf.code}",
+                    strategy = strategyLabel,
                     setupNotes = "TP1: ${FormatUtils.formatPrice(plan.takeProfit1, symbol)} (${FormatUtils.formatRatio(plan.riskRewardTp1)}) | TP2: ${FormatUtils.formatPrice(plan.takeProfit2, symbol)} (${FormatUtils.formatRatio(plan.riskRewardTp2)}) | ${plan.evidence.joinToString("; ")}",
-                    entryReason = mtf.directionAnalysis.summaryExplanation,
-                    signalId = "${symbol}_${mtf.generatedAtMs}"
+                    entryReason = entryReason,
+                    signalId = signalId
                 )
             )
         },

@@ -21,7 +21,9 @@ import com.example.data.model.MtfConfig
 import com.example.data.model.TimeframeRole
 import com.example.data.network.EconomicEvent
 import com.example.domain.engine.AiSafetyValidator
+import com.example.domain.engine.MtfEngine
 import com.example.domain.engine.SessionEngine
+import com.example.domain.engine.SmcEngine
 import com.example.domain.engine.TradeLifecycleEngine
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
@@ -31,6 +33,7 @@ import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.UnknownException
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
@@ -46,13 +49,15 @@ import java.util.UUID
 private const val TAG = "GeminiSmcEngine"
 private const val PRIMARY_TIMEOUT_MS = 28_000L
 private const val FALLBACK_TIMEOUT_MS = 32_000L
-private const val CANDLES_PER_TF_FOR_AI = 45
+private const val CANDLES_PER_TF_DTF = 80
+private const val CANDLES_PER_TF_LOWER = 60
 
 private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
 private val TRANSIENT_PHRASES = listOf(
     "unavailable", "overloaded", "high demand", "resource exhausted",
-    "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded"
+    "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded",
+    "jsondecodingexception", "serializationexception", "json input:", "unexpected eof"
 )
 
 private const val PRIMARY_SMC_SYSTEM_INSTRUCTION = """
@@ -66,8 +71,11 @@ PRESERVE THE EXISTING LK_FX STRATEGY:
 - NEVER introduce a fourth, middle, or dealer timeframe.
 - Use confirmed market structure (closed candles), NOT merely the latest candle color.
 - DTF establishes direction -> ETF identifies the setup and POI -> CETF provides MANDATORY entry confirmation -> YOU make the final decision: BUY, SELL, WAIT, or NO_TRADE.
-- Strictly aligned: BUY requires DTF=BULLISH, ETF=BULLISH setup, CETF=BULLISH confirmation (never force counter-trend entries). SELL requires DTF=BEARISH, ETF=BEARISH setup, CETF=BEARISH confirmation.
-- If timeframes conflict, confirmation is missing, or structure is unclear/ranging, return WAIT or NO_TRADE and omit trade_plan prices (set to 0 or null).
+- Strictly aligned (ZERO COUNTER-TREND EXCEPTIONS):
+  * BUY requires DTF=BULLISH (HH/HL), ETF=BULLISH setup, CETF=BULLISH CHOCH/MSS/BOS confirmation.
+  * SELL requires DTF=BEARISH (LH/LL), ETF=BEARISH setup, CETF=BEARISH CHOCH/MSS/BOS confirmation.
+  * A DTF Discount zone or CETF counter-trend bounce does NOT flip a BEARISH DTF into BUY! A DTF Premium zone or CETF pullback does NOT flip a BULLISH DTF into SELL!
+- If timeframes conflict (e.g. DTF=BEARISH while CETF=BULLISH), confirmation is missing, or structure is unclear/ranging, return WAIT or NO_TRADE and omit trade_plan prices (set to 0 or null).
 - Respect Premium/Discount methodology (buy in Discount <= 50%, sell in Premium >= 50%).
 - Entry must sit at a valid identified OB/FVG/POI. Stop Loss must sit beyond the protected invalidation swing/level with buffer. TP1 and TP2 must target real resting liquidity / opposite swing structure achieving R:R >= minimum R:R.
 
@@ -188,13 +196,63 @@ class GeminiSmcEngine {
     }
 
     private fun isTransientFailure(e: Exception): Boolean {
+        val causeLower = AiCircuitBreaker.extractCauseChainText(e).lowercase()
+        val isAppCheckOrAuth = "app check" in causeLower ||
+            "too many attempts" in causeLower ||
+            "unverified" in causeLower ||
+            "attestation" in causeLower ||
+            NON_TRANSIENT_HTTP_REGEX.containsMatchIn(causeLower)
+        if (isAppCheckOrAuth) return false
         if (e is RequestTimeoutException || e is QuotaExceededException) return true
         if (e is ServerException) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) return false
-            return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) || TRANSIENT_PHRASES.any { it in msg }
+            return TRANSIENT_HTTP_REGEX.containsMatchIn(causeLower) || TRANSIENT_PHRASES.any { it in causeLower }
         }
-        return false
+        if (e is UnknownException || AiCircuitBreaker.hasCause(e) { it is java.io.IOException }) {
+            return true
+        }
+        return TRANSIENT_HTTP_REGEX.containsMatchIn(causeLower) || TRANSIENT_PHRASES.any { it in causeLower }
+    }
+
+    private fun shouldFallbackToUnary(e: Exception): Boolean {
+        val causeLower = AiCircuitBreaker.extractCauseChainText(e).lowercase()
+        val isAppCheckOrAuth = "app check" in causeLower ||
+            "too many attempts" in causeLower ||
+            "unverified" in causeLower ||
+            "attestation" in causeLower ||
+            NON_TRANSIENT_HTTP_REGEX.containsMatchIn(causeLower)
+        if (isAppCheckOrAuth) return false
+        return e is UnknownException ||
+            "jsondecodingexception" in causeLower ||
+            "serializationexception" in causeLower ||
+            "json input:" in causeLower ||
+            "unexpected eof" in causeLower ||
+            AiCircuitBreaker.hasCause(e) { it is java.io.IOException }
+    }
+
+    private suspend fun generateJsonWithStreamFallback(
+        model: GenerativeModel,
+        modelName: String,
+        prompt: String
+    ): Pair<String, String> {
+        val streamed = try {
+            val sb = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                sb.append(chunk.text.orEmpty())
+            }
+            sb.toString()
+        } catch (e: TimeoutCancellationException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!shouldFallbackToUnary(e)) throw e
+            Log.w(TAG, "Stream decoding/transport error on $modelName; retrying unary generateContent")
+            ""
+        }
+        if (streamed.isNotBlank()) return streamed to modelName
+
+        val unaryText = model.generateContent(prompt).text.orEmpty()
+        return unaryText to modelName
     }
 
     private suspend fun <T> runWithFallback(block: suspend (GenerativeModel, String) -> T): T {
@@ -222,8 +280,25 @@ class GeminiSmcEngine {
         calendarEvents: List<EconomicEvent> = emptyList(),
         recentApprovedFingerprints: Set<String> = emptySet(),
         deterministicComparison: MtfAnalysisResult? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        ignoreCooldown: Boolean = false
     ): Result<AiSmcAnalysisSnapshot> {
+        if (!ignoreCooldown) {
+            val active = AiCircuitBreaker.activeCooldown(nowMs)
+            if (active != null) {
+                val remSec = ((active.untilMs - nowMs) / 1000L).coerceAtLeast(1L)
+                val reasonLower = active.reason.lowercase()
+                val prefix = when {
+                    active.isAppCheckError -> "App Check cooldown"
+                    "quota" in reasonLower || "429" in reasonLower || "rate limit" in reasonLower -> "Rate-limit cooldown"
+                    else -> "Transport cooldown"
+                }
+                return Result.failure(
+                    IllegalStateException("$prefix (${remSec}s left): ${active.reason}")
+                )
+            }
+        }
+
         val dtfClosed = dtfCandles.filter { it.closed }.ifEmpty { dtfCandles.dropLast(1) }
         val etfClosed = etfCandles.filter { it.closed }.ifEmpty { etfCandles.dropLast(1) }
         val cetfClosed = cetfCandles.filter { it.closed }.ifEmpty { cetfCandles.dropLast(1) }
@@ -235,9 +310,9 @@ class GeminiSmcEngine {
         val prompt = buildThreeTimeframePrompt(
             symbol = symbol,
             config = config,
-            dtfCandles = dtfClosed.takeLast(CANDLES_PER_TF_FOR_AI),
-            etfCandles = etfClosed.takeLast(CANDLES_PER_TF_FOR_AI),
-            cetfCandles = cetfClosed.takeLast(CANDLES_PER_TF_FOR_AI),
+            fullDtfClosed = dtfClosed,
+            fullEtfClosed = etfClosed,
+            fullCetfClosed = cetfClosed,
             quote = quote,
             calendarEvents = calendarEvents,
             nowMs = nowMs
@@ -245,16 +320,13 @@ class GeminiSmcEngine {
 
         return try {
             val (jsonText, usedModel) = runWithFallback { model, name ->
-                val sb = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
-                    sb.append(chunk.text.orEmpty())
-                }
-                sb.toString() to name
+                generateJsonWithStreamFallback(model, name, prompt)
             }
             if (jsonText.isBlank()) {
                 return Result.failure(IllegalStateException("Gemini returned an empty SMC analysis response."))
             }
 
+            AiCircuitBreaker.recordSuccess()
             val snapshot = parseAndValidateResponse(
                 jsonText = jsonText,
                 symbol = symbol,
@@ -271,13 +343,14 @@ class GeminiSmcEngine {
             )
             Result.success(snapshot)
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Gemini 3-TF SMC analysis timed out", e)
+            Log.w(TAG, "Watchlist Gemini 3-TF SMC analysis timed out")
             Result.failure(IllegalStateException("Gemini timed out. Signal NOT marked AI approved."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val msg = formatError(e)
-            Log.e(TAG, "Gemini 3-TF SMC analysis failed: $msg", e)
+            AiCircuitBreaker.recordFailure(e, msg, nowMs = System.currentTimeMillis())
+            Log.w(TAG, "Watchlist Gemini 3-TF scan unavailable: $msg")
             Result.failure(IllegalStateException(msg, e))
         }
     }
@@ -485,13 +558,22 @@ class GeminiSmcEngine {
     private fun buildThreeTimeframePrompt(
         symbol: String,
         config: MtfConfig,
-        dtfCandles: List<Candle>,
-        etfCandles: List<Candle>,
-        cetfCandles: List<Candle>,
+        fullDtfClosed: List<Candle>,
+        fullEtfClosed: List<Candle>,
+        fullCetfClosed: List<Candle>,
         quote: MarketQuote?,
         calendarEvents: List<EconomicEvent>,
         nowMs: Long
     ): String = buildString {
+        val dtfCandles = fullDtfClosed.takeLast(CANDLES_PER_TF_DTF)
+        val etfCandles = fullEtfClosed.takeLast(CANDLES_PER_TF_LOWER)
+        val cetfCandles = fullCetfClosed.takeLast(CANDLES_PER_TF_LOWER)
+
+        val dtfSmc = SmcEngine.analyze(symbol, config.directionTf.code, fullDtfClosed, nowMs = nowMs)
+        val etfSmc = SmcEngine.analyze(symbol, config.middleTf.code, fullEtfClosed, nowMs = nowMs)
+        val cetfSmc = SmcEngine.analyze(symbol, config.entryTf.code, fullCetfClosed, nowMs = nowMs)
+        val mtfSummary = MtfEngine.analyze(symbol, config, dtfSmc, etfSmc, cetfSmc, nowMs = nowMs, quote = quote)
+
         val activeSessions = SessionEngine.evaluateSessions(nowMs).filter { it.active }.joinToString(", ") { it.name }.ifBlank { "Off-hours" }
         val activeKz = SessionEngine.evaluateKillzones(nowMs).filter { it.active }.joinToString(", ") { it.name }.ifBlank { "None" }
         val newsWarn = TradeLifecycleEngine.findUpcomingNewsWarning(symbol, calendarEvents, nowMs)
@@ -504,6 +586,20 @@ class GeminiSmcEngine {
         quote?.spread?.takeIf { it > 0.0 }?.let { appendLine("Live Spread: ${FormatUtils.formatPrice(it, symbol)}") }
         appendLine("Active Sessions: $activeSessions | Killzone: $activeKz | FX Weekend Closed: $fxClosed")
         if (newsWarn != null) appendLine("High-Impact News Risk: $newsWarn")
+        appendLine()
+        appendLine("=== VERIFIED CLOSED-CANDLE SMC STRUCTURE (MUST RESPECT) ===")
+        appendLine("DTF (${config.directionTf.code}): Confirmed Bias=${dtfSmc.bias.label} | Swings=${dtfSmc.swingSequenceSummary}" +
+            (dtfSmc.premiumDiscount?.let { " | Range=${FormatUtils.formatPrice(it.swingLow, symbol)}..${FormatUtils.formatPrice(it.swingHigh, symbol)} (${it.zoneLabel} ${it.rangePercent.toInt()}%)" } ?: ""))
+        dtfSmc.latestBos?.let { appendLine("  DTF Latest BOS: ${it.direction.label} @ ${FormatUtils.formatPrice(it.levelPrice, symbol)}") }
+        dtfSmc.latestChoch?.let { appendLine("  DTF Latest CHOCH: ${it.direction.label} @ ${FormatUtils.formatPrice(it.levelPrice, symbol)}") }
+        val etfRole = mtfSummary.roleSummaries.getOrNull(1)
+        val cetfRole = mtfSummary.roleSummaries.getOrNull(2)
+        appendLine("ETF (${config.middleTf.code}): Bias=${etfSmc.bias.label} | Swings=${etfSmc.swingSequenceSummary} | AlignedWithDTF=${etfRole?.alignedWithDirection == true} (${etfRole?.keyPoints?.firstOrNull().orEmpty()})")
+        appendLine("CETF (${config.entryTf.code}): Bias=${cetfSmc.bias.label} | Swings=${cetfSmc.swingSequenceSummary} | AlignedWithDTF=${cetfRole?.alignedWithDirection == true} (${cetfRole?.keyPoints?.firstOrNull().orEmpty()})")
+        if (mtfSummary.missingConditions.isNotEmpty()) {
+            appendLine("Missing Alignment Conditions: ${mtfSummary.missingConditions.joinToString("; ")}")
+        }
+        appendLine("BINDING RULE: NEVER emit BUY if DTF Bias is BEARISH; NEVER emit SELL if DTF Bias is BULLISH. Return WAIT or NO_TRADE when ETF/CETF conflict with DTF.")
         appendLine()
         appendLine("Candle format: [openTimeMs, open, high, low, close, volume]")
         appendLine()
@@ -545,14 +641,49 @@ class GeminiSmcEngine {
 
     private suspend fun formatError(e: Exception): String {
         val raw = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Gemini SMC analysis failed."
-        if ("app check" !in raw.lowercase()) return raw
+        val rootCause = unwrapRootMessage(e)
+        val combinedLower = "$raw ${rootCause.orEmpty()}".lowercase()
+        val isGenericUnknown = e is UnknownException || "something unexpected" in combinedLower
+        val baseMsg = if (isGenericUnknown && !rootCause.isNullOrBlank()) {
+            "$raw ($rootCause)"
+        } else {
+            raw
+        }
+        val isServerAuthRejection = "app check" in combinedLower ||
+            "too many attempts" in combinedLower ||
+            "unverified" in combinedLower ||
+            "attestation" in combinedLower ||
+            NON_TRANSIENT_HTTP_REGEX.containsMatchIn(combinedLower)
+        val isStreamJsonDecode = "jsondecodingexception" in combinedLower ||
+            "serializationexception" in combinedLower ||
+            "json input:" in combinedLower ||
+            "unexpected eof" in combinedLower
+        if (isStreamJsonDecode && !isServerAuthRejection) {
+            return "$baseMsg — Firebase AI stream transport returned an empty/truncated JSON response (not an App Check rejection)."
+        }
+        val checkAppCheck = isServerAuthRejection || isGenericUnknown
+        if (!checkAppCheck) return baseMsg
         val status = getAppCheckStatus()
-        val diag = runCatching { diagnoseAppCheckFailure() }.getOrNull()
+        val diag = runCatching { diagnoseAppCheckFailure(isLikelyServerAuthRejection = isServerAuthRejection) }.getOrNull()
         return buildString {
-            append(raw)
+            append(baseMsg)
             append(" (${status.mode.label})")
             if (!diag.isNullOrBlank()) append(" — $diag")
         }
+    }
+
+    private fun unwrapRootMessage(t: Throwable): String? {
+        var cur: Throwable? = t.cause
+        var best: String? = null
+        var depth = 0
+        while (cur != null && depth < 6) {
+            val cls = cur::class.java.simpleName
+            val msg = cur.localizedMessage?.trim().orEmpty()
+            best = if (msg.isNotEmpty()) "$cls: $msg" else cls
+            cur = cur.cause
+            depth++
+        }
+        return best
     }
 
     companion object {

@@ -350,46 +350,55 @@ object SignalNotificationHelper {
         safeNotify(context, ("trade_${tradeId}_${milestoneLabel.hashCode()}").hashCode(), notification)
     }
 
-    /**
-     * Dispatches a notification ONLY for approved Gemini-powered 3-TF SMC signals.
-     * Tap opens the chart for that symbol with AI drawings displayed.
-     */
-    fun notifyAiTradeSignal(
-        context: Context,
-        snapshot: AiSmcAnalysisSnapshot
-    ) {
-        if (!snapshot.isApprovedAiSignal) return
-        if (!hasNotificationPermission(context)) return
-        val plan = snapshot.signalPlan ?: return
-        ensureChannel(context)
-
-        val isBuy = plan.direction == AiDecision.BUY
-        val dirText = if (isBuy) "BUY" else "SELL"
+    internal fun buildAiSignalNotificationText(
+        snapshot: AiSmcAnalysisSnapshot,
+        tzId: String = TimeUtils.UTC_ID
+    ): Triple<String, String, String>? {
+        if (!snapshot.isApprovedAiSignal) return null
+        val plan = snapshot.signalPlan ?: return null
+        val dirText = if (plan.direction == AiDecision.BUY) "BUY" else "SELL"
         val sym = snapshot.symbol
         val entry = FormatUtils.formatPrice(plan.entryMid, sym)
         val sl = FormatUtils.formatPrice(plan.stopLoss, sym)
         val tp1 = FormatUtils.formatPrice(plan.takeProfit1, sym)
         val tp2 = FormatUtils.formatPrice(plan.takeProfit2, sym)
         val rr2 = FormatUtils.formatRatio(plan.calculatedRrTp2)
+        val createdStr = TimeUtils.formatDateTime(snapshot.generatedAtMs, tzId)
 
         val title = "LK_FX — NEW $dirText SIGNAL"
         val shortBody = "$sym $dirText · Entry $entry · SL $sl · TP1 $tp1 · TP2 $tp2 · R:R $rr2"
         val expanded = buildString {
-            appendLine("Symbol: $sym")
+            appendLine("Pair: $sym")
             appendLine("Direction: $dirText")
             appendLine("Entry: $entry")
-            appendLine("SL: $sl")
-            appendLine("TP1: $tp1")
-            appendLine("TP2: $tp2")
-            appendLine("R:R: $rr2")
+            appendLine("Stop Loss: $sl")
+            appendLine("Take Profit 1: $tp1")
+            appendLine("Take Profit 2: $tp2")
+            appendLine("Risk-to-Reward: $rr2")
             appendLine("DTF (${snapshot.dtf.timeframe}): ${snapshot.dtf.bias.label}")
             appendLine("ETF (${snapshot.etf.timeframe}): ${snapshot.etf.bias.label}")
             appendLine("CETF (${snapshot.cetf.timeframe}): ${snapshot.cetf.bias.label}")
-            appendLine("AI STATUS: APPROVED")
-            append("Reason: ${snapshot.summaryExplanation.take(180)}")
+            appendLine("Reason: ${snapshot.summaryExplanation.ifBlank { "DTF/ETF/CETF aligned SMC confirmation." }.take(220)}")
+            append("Created: $createdStr")
         }
+        return Triple(title, shortBody, expanded)
+    }
 
-        val pending = buildTapIntent(context, sym, ("ai_sig_${snapshot.id}").hashCode())
+    /**
+     * Dispatches a notification ONLY for approved Gemini-powered 3-TF SMC signals.
+     * Tap opens the chart for that symbol with AI drawings displayed.
+     */
+    fun notifyAiTradeSignal(
+        context: Context,
+        snapshot: AiSmcAnalysisSnapshot,
+        tzId: String = TimeUtils.UTC_ID
+    ) {
+        if (!snapshot.isApprovedAiSignal) return
+        if (!hasNotificationPermission(context)) return
+        val (title, shortBody, expanded) = buildAiSignalNotificationText(snapshot, tzId) ?: return
+        ensureChannel(context)
+
+        val pending = buildTapIntent(context, snapshot.symbol, ("ai_sig_${snapshot.id}").hashCode())
 
         val notification = NotificationCompat.Builder(context, CHANNEL_CONFIRMED)
             .setSmallIcon(R.drawable.ic_stat_lkfx)
@@ -408,7 +417,8 @@ object SignalNotificationHelper {
         context: Context,
         snapshot: AiSmcAnalysisSnapshot,
         newStatus: AiSignalLifecycleStatus,
-        livePrice: Double
+        livePrice: Double,
+        tzId: String = TimeUtils.UTC_ID
     ) {
         if (!snapshot.isApprovedAiSignal) return
         if (!hasNotificationPermission(context)) return
@@ -422,9 +432,10 @@ object SignalNotificationHelper {
         val slStr = FormatUtils.formatPrice(plan.stopLoss, sym)
         val tp1Str = FormatUtils.formatPrice(plan.takeProfit1, sym)
         val tp2Str = FormatUtils.formatPrice(plan.takeProfit2, sym)
+        val timeStr = TimeUtils.formatDateTime(System.currentTimeMillis(), tzId)
 
         val title = "LK_FX · $sym $dir — ${newStatus.label}"
-        val body = "Live: $liveStr | Entry: $entryStr | SL: $slStr | TP1: $tp1Str | TP2: $tp2Str"
+        val body = "Live: $liveStr | Entry: $entryStr | SL: $slStr | TP1: $tp1Str | TP2: $tp2Str | $timeStr"
         val pending = buildTapIntent(context, sym, ("ai_life_${snapshot.id}_${newStatus.name}").hashCode())
 
         val targetChannel = when (newStatus) {

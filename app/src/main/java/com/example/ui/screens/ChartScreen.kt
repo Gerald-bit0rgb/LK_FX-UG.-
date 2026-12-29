@@ -23,15 +23,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.AddAlert
-import androidx.compose.material.icons.outlined.BookmarkAdd
-import androidx.compose.material.icons.outlined.Calculate
 import androidx.compose.material.icons.outlined.CenterFocusStrong
 import androidx.compose.material.icons.outlined.CloseFullscreen
-import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
@@ -51,9 +47,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,18 +61,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.FormatUtils
-import com.example.core.TimeUtils
-import com.example.core.TradeCopyHelper
 import com.example.data.local.ChartOverlaySettings
 import com.example.data.model.AiChartAnnotation
+import com.example.data.model.AiDecision
 import com.example.data.model.Candle
 import com.example.data.model.DrawingType
 import com.example.data.model.FeedStatus
@@ -84,17 +80,13 @@ import com.example.data.model.SessionLevelSet
 import com.example.data.model.SmcAnalysisResult
 import com.example.data.model.SupportedInstruments
 import com.example.data.model.Timeframe
-import com.example.data.model.TradePlan
-import com.example.domain.engine.TradeLifecycleEngine
 import com.example.ui.components.BiasBadge
-import com.example.ui.components.CopyablePriceCell
 import com.example.ui.components.ErrorStateView
 import com.example.ui.components.FeedStatusBadge
 import com.example.ui.components.InteractiveCandlestickChart
 import com.example.ui.components.LoadingStateView
 import com.example.ui.components.QuickPriceAlertDialog
 import com.example.ui.components.StatusPill
-import com.example.ui.components.buildJournalTradeFromPlan
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.BearishRed
@@ -141,7 +133,9 @@ fun ChartScreen(
     onToggleWatchlist: (String) -> Unit = {},
     onAddAlert: (PriceAlert) -> Unit = {},
     onLogSignalToJournal: (JournalTrade) -> Unit = {},
-    onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit = { _, _, _, _, _ -> }
+    onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit = { _, _, _, _, _ -> },
+    onChartOpened: (String) -> Unit = {},
+    onRunOpenChartAi: (symbol: String, force: Boolean) -> Unit = { _, _ -> }
 ) {
     var symbolMenuOpen by remember { mutableStateOf(false) }
     var layersOpen by remember { mutableStateOf(false) }
@@ -153,31 +147,27 @@ fun ChartScreen(
     var hoveredDirCandle by remember { mutableStateOf<Candle?>(null) }
     var hoveredEntryCandle by remember { mutableStateOf<Candle?>(null) }
     var viewMode by remember { mutableStateOf(DualChartViewMode.DUAL) }
-    var signalExpanded by remember { mutableStateOf(false) }
+    var aiStripExpanded by remember { mutableStateOf(false) }
     var selectedAnnotation by remember { mutableStateOf<AiChartAnnotation?>(null) }
 
-    val aiAnnotationsForSymbol = remember(state.aiSmcSnapshotsBySymbol, state.aiSmcSnapshot, state.selectedSymbol) {
-        val snap = state.aiSmcSnapshotsBySymbol[state.selectedSymbol.uppercase()]
-            ?: state.aiSmcSnapshot?.takeIf { it.symbol.equals(state.selectedSymbol, ignoreCase = true) }
-        snap?.allAnnotations.orEmpty()
+    // Automatically trigger independent Open Chart Gemini 3-TF analysis on opening any pair or changing 3-TF hierarchy
+    LaunchedEffect(state.selectedSymbol, state.mtfConfig.directionTf, state.mtfConfig.middleTf, state.mtfConfig.entryTf) {
+        onChartOpened(state.selectedSymbol)
+    }
+
+    val openChartAiSnap = remember(state.openChartSnapshotsBySymbol, state.aiSmcSnapshot, state.selectedSymbol) {
+        state.openChartSnapshotsBySymbol[state.selectedSymbol.uppercase()]
+            ?: state.aiSmcSnapshot?.takeIf {
+                it.symbol.equals(state.selectedSymbol, ignoreCase = true) && it.isOpenChartKey1Snapshot
+            }
+    }
+    val hasDrawingsKey = state.chartDrawingsKeyState.configured
+    val hasKey2Drawings = hasDrawingsKey && (openChartAiSnap?.drawingsGeneratedByKey2 == true)
+    val aiAnnotationsForSymbol = remember(openChartAiSnap, hasKey2Drawings) {
+        if (hasKey2Drawings) openChartAiSnap?.allAnnotations.orEmpty() else emptyList()
     }
 
     val isWatched = state.selectedSymbol in watchlistSymbols
-    val mtfMatch = state.mtfResult?.takeIf { it.symbol.equals(state.selectedSymbol, ignoreCase = true) }
-    val activePlan = if (mtfMatch != null) mtfMatch.tradePlan else state.chartSignalPlan
-    val lotBadge = remember(activePlan, state.selectedSymbol, defaultBalance, defaultRiskPct, state.quotes) {
-        activePlan?.let {
-            TradeLifecycleEngine.formatLotBadge(state.selectedSymbol, it, defaultBalance, defaultRiskPct, state.quotes)
-        }
-    }
-    val newsWarning = remember(state.selectedSymbol, state.calendarEvents) {
-        TradeLifecycleEngine.findUpcomingNewsWarning(state.selectedSymbol, state.calendarEvents)
-    }
-    val signalBadgeText = when {
-        mtfMatch?.tradePlan != null -> "MTF ${mtfMatch.status.label.uppercase()}"
-        mtfMatch == null && state.chartSignalPlan != null -> "CHART ${state.selectedTimeframe.code}"
-        else -> null
-    }
 
     val dirDrawings = savedDrawings.filter {
         it.symbol.equals(state.selectedSymbol, true) && it.timeframe == state.directionTimeframe.code
@@ -189,16 +179,23 @@ fun ChartScreen(
         (dirDrawings + entryDrawings).distinctBy { it.id }
     }
 
-    val dirBias = state.directionSmcResult?.bias ?: MarketBias.UNCLEAR
-    val entryBias = state.smcResult?.bias ?: MarketBias.UNCLEAR
     val (alignText, alignColor, alignBg) = when {
-        (dirBias == MarketBias.BULLISH || dirBias == MarketBias.BEARISH) && dirBias == entryBias ->
-            Triple("ALIGNED ${dirBias.label.uppercase()} (${state.directionTimeframe.code}+${state.selectedTimeframe.code})", BullishGreen, BullishGreenMuted)
-        (dirBias == MarketBias.BULLISH && entryBias == MarketBias.BEARISH) ||
-            (dirBias == MarketBias.BEARISH && entryBias == MarketBias.BULLISH) ->
-            Triple("CONFLICT: ${state.directionTimeframe.code} ${dirBias.label} vs ${state.selectedTimeframe.code} ${entryBias.label} (Await CHOCH)", AmberWarn, AmberContainer)
-        else ->
-            Triple("${state.directionTimeframe.code}: ${dirBias.label} · ${state.selectedTimeframe.code}: ${entryBias.label}", CyanInfo, CyanContainer)
+        openChartAiSnap != null -> {
+            val (sideColor, sideBg) = when (openChartAiSnap.decision) {
+                AiDecision.BUY -> BullishGreen to BullishGreenMuted
+                AiDecision.SELL -> BearishRed to BearishRedMuted
+                AiDecision.WAIT -> AmberWarn to AmberContainer
+                AiDecision.NO_TRADE -> CyanInfo to CyanContainer
+            }
+            Triple(
+                "SMC ${openChartAiSnap.decision.label}: ${openChartAiSnap.dtf.timeframe} ${openChartAiSnap.dtf.bias.label} · ${openChartAiSnap.etf.timeframe} ${openChartAiSnap.etf.bias.label} · ${openChartAiSnap.cetf.timeframe} ${openChartAiSnap.cetf.bias.label}",
+                sideColor,
+                sideBg
+            )
+        }
+        else -> {
+            Triple("Key #1 AI: ${state.openChartAiStatus}", CyanInfo, CyanContainer)
+        }
     }
 
     val handleSaveDrawing: (Timeframe, DrawingType, Double, Long, Double?, Long?) -> Unit = { tf, type, p1, t1, p2, t2 ->
@@ -406,144 +403,145 @@ fun ChartScreen(
             StatusPill(text = alignText, color = alignColor, backgroundColor = alignBg)
         }
 
-        // Collapsible Active Signal Strip (keeps maximum vertical room for both live charts)
-        if (activePlan != null) {
-            val context = LocalContext.current
-            val haptic = LocalHapticFeedback.current
-            val isBuy = activePlan.direction == MarketBias.BULLISH
-            val accent = if (isBuy) BullishGreen else BearishRed
-            val bg = if (isBuy) BullishGreenMuted else BearishRedMuted
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(ObsidianSurface)
-                    .border(1.dp, accent.copy(alpha = 0.45f))
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                    .testTag("chart_signal_banner")
+        // Compact, collapsible Open Chart AI SMC Analysis Strip (independent from Watchlist Scanner)
+        val isOpenChartAiBusy = state.aiSmcRunning && state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true)
+        val aiErr = state.aiSmcError?.takeIf { state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true) }
+        val aiDecision = openChartAiSnap?.decision
+        val aiAccent = when (aiDecision) {
+            com.example.data.model.AiDecision.BUY -> BullishGreen
+            com.example.data.model.AiDecision.SELL -> BearishRed
+            com.example.data.model.AiDecision.WAIT -> AmberWarn
+            com.example.data.model.AiDecision.NO_TRADE -> CyanInfo
+            null -> if (!aiErr.isNullOrBlank()) BearishRed else com.example.ui.theme.VioletAi
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(ObsidianSurface)
+                .border(1.dp, aiAccent.copy(alpha = 0.35f))
+                .padding(horizontal = 10.dp, vertical = 2.dp)
+                .testTag("chart_open_ai_strip")
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        StatusPill(
-                            text = if (isBuy) "BUY" else "SELL",
-                            color = accent,
-                            backgroundColor = bg,
-                            showDot = true
-                        )
-                        if (signalBadgeText != null) {
-                            StatusPill(
-                                text = signalBadgeText,
-                                color = CyanInfo,
-                                backgroundColor = ObsidianSurfaceVariant
-                            )
-                        }
-                        Text(
-                            text = "R:R ${FormatUtils.formatRatio(activePlan.riskRewardTp2)}" +
-                                (lotBadge?.let { " · $it" } ?: ""),
-                            style = MonoPriceSmall.copy(fontWeight = FontWeight.Bold),
-                            color = accent,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                    if (isOpenChartAiBusy) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = aiAccent)
+                    } else {
+                        Icon(
+                            if (!aiErr.isNullOrBlank() && openChartAiSnap == null) Icons.Outlined.ErrorOutline else Icons.Outlined.AutoAwesome,
+                            contentDescription = "Open Chart AI Analysis",
+                            tint = aiAccent,
+                            modifier = Modifier.size(16.dp)
                         )
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                TradeCopyHelper.copyFullSignal(context, state.selectedSymbol, activePlan)
-                            },
-                            modifier = Modifier.testTag("chart_copy_full_signal")
-                        ) {
-                            Icon(
-                                Icons.Outlined.ContentCopy,
-                                contentDescription = "Copy full signal",
-                                tint = CyanInfo,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = { signalExpanded = !signalExpanded },
-                            modifier = Modifier.testTag("chart_toggle_signal_details")
-                        ) {
-                            Icon(
-                                if (signalExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                                contentDescription = if (signalExpanded) "Collapse signal levels" else "Expand signal levels",
-                                tint = TextSecondary
-                            )
-                        }
+                    Text(
+                        text = when {
+                            isOpenChartAiBusy -> "AI ${state.selectedSymbol}: ${state.openChartAiStatus}"
+                            openChartAiSnap != null && hasKey2Drawings ->
+                                "Key #1: ${openChartAiSnap.decision.label} SMC · ${openChartAiSnap.dtf.timeframe}/${openChartAiSnap.etf.timeframe}/${openChartAiSnap.cetf.timeframe} · Key #2: ${openChartAiSnap.allAnnotations.size} marks"
+                            openChartAiSnap != null ->
+                                "Key #1: ${openChartAiSnap.decision.label} SMC · ${openChartAiSnap.dtf.timeframe}/${openChartAiSnap.etf.timeframe}/${openChartAiSnap.cetf.timeframe} · Drawings OFF (no Key #2)"
+                            !aiErr.isNullOrBlank() -> "Key #1 unavailable"
+                            else -> "AI: ${state.openChartAiStatus}"
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = aiAccent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (openChartAiSnap != null) {
+                        StatusPill(
+                            text = "NO ENTRY/SL/TP",
+                            color = CyanInfo,
+                            backgroundColor = CyanContainer
+                        )
                     }
                 }
-                if (signalExpanded) {
-                    val warnMsg = newsWarning ?: activePlan.spreadWarning
-                    if (warnMsg != null) {
-                        Text(
-                            text = warnMsg,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = AmberWarn,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(bottom = 4.dp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { onRunOpenChartAi(state.selectedSymbol, true) },
+                        enabled = !isOpenChartAiBusy,
+                        modifier = Modifier.testTag("chart_ai_refresh_button")
+                    ) {
+                        Icon(
+                            Icons.Outlined.Refresh,
+                            contentDescription = "Run Open Chart Analysis (Key #1) and Drawings (Key #2) for ${state.selectedSymbol}",
+                            tint = aiAccent,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        CopyablePriceCell("Entry", FormatUtils.formatPrice(activePlan.entryMid, state.selectedSymbol), GoldAccent, Modifier.weight(1f), tag = "copy_chart_entry")
-                        CopyablePriceCell("SL", FormatUtils.formatPrice(activePlan.stopLoss, state.selectedSymbol), BearishRed, Modifier.weight(1f), tag = "copy_chart_sl")
-                        CopyablePriceCell("TP1", FormatUtils.formatPrice(activePlan.takeProfit1, state.selectedSymbol), CyanInfo, Modifier.weight(1f), tag = "copy_chart_tp1")
-                        CopyablePriceCell("TP2", FormatUtils.formatPrice(activePlan.takeProfit2, state.selectedSymbol), BullishGreen, Modifier.weight(1f), tag = "copy_chart_tp2")
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically
+                    IconButton(
+                        onClick = { aiStripExpanded = !aiStripExpanded },
+                        modifier = Modifier.testTag("chart_ai_toggle_details")
                     ) {
-                        IconButton(
-                            onClick = {
-                                onLogSignalToJournal(
-                                    buildJournalTradeFromPlan(
-                                        symbol = state.selectedSymbol,
-                                        plan = activePlan,
-                                        balance = defaultBalance,
-                                        riskPercent = defaultRiskPct,
-                                        quotes = state.quotes,
-                                        strategyLabel = "LK_FX Dual ${state.directionTimeframe.code}/${state.selectedTimeframe.code}",
-                                        entryReason = mtfMatch?.directionAnalysis?.summaryExplanation
-                                            ?: state.smcResult?.summaryExplanation.orEmpty(),
-                                        signalId = "${state.selectedSymbol}_chart_${state.selectedTimeframe.code}"
-                                    )
-                                )
-                            },
-                            modifier = Modifier.testTag("chart_log_journal")
-                        ) {
-                            Icon(Icons.Outlined.BookmarkAdd, contentDescription = "Send signal to Trading Journal", tint = EmeraldPrimary, modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(
-                            onClick = {
-                                onSendToRiskCalc(
-                                    state.selectedSymbol,
-                                    activePlan.direction,
-                                    activePlan.entryMid,
-                                    activePlan.stopLoss,
-                                    activePlan.takeProfit2
-                                )
-                            },
-                            modifier = Modifier.testTag("chart_send_risk_calc")
-                        ) {
-                            Icon(Icons.Outlined.Calculate, contentDescription = "Calculate lot size", tint = GoldAccent, modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(
-                            onClick = { TradeCopyHelper.openMetaTrader5(context) },
-                            modifier = Modifier.testTag("chart_open_mt5")
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open MetaTrader 5", tint = EmeraldPrimary, modifier = Modifier.size(18.dp))
-                        }
+                        Icon(
+                            if (aiStripExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            contentDescription = if (aiStripExpanded) "Collapse AI analysis details" else "Expand AI analysis details",
+                            tint = TextSecondary
+                        )
                     }
+                }
+            }
+            if (aiStripExpanded) {
+                if (!aiErr.isNullOrBlank()) {
+                    Text(
+                        text = aiErr,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = BearishRed,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                }
+                val drawErr = state.openChartDrawingsError?.takeIf { state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true) }
+                if (!drawErr.isNullOrBlank()) {
+                    Text(
+                        text = drawErr,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AmberWarn,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                } else if (state.openChartDrawingsOmittedCount > 0 && state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true)) {
+                    Text(
+                        text = "Key #2 omitted ${state.openChartDrawingsOmittedCount} annotation(s) that could not be mapped to actual candle coordinates.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextTertiary,
+                        modifier = Modifier.padding(bottom = 2.dp)
+                    )
+                }
+                openChartAiSnap?.let { snap ->
+                    Text(
+                        text = "DTF ${snap.dtf.timeframe}: ${snap.dtf.bias.label} · ETF ${snap.etf.timeframe}: ${snap.etf.bias.label} · CETF ${snap.cetf.timeframe}: ${snap.cetf.bias.label}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary,
+                        modifier = Modifier.padding(bottom = 2.dp)
+                    )
+                    if (snap.summaryExplanation.isNotBlank()) {
+                        Text(
+                            text = snap.summaryExplanation,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextTertiary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(bottom = 2.dp)
+                        )
+                    }
+                    Text(
+                        text = "Key #1 & Key #2 show SMC structure and chart drawings only. Confirmed Entry/SL/TP signals come exclusively from Watchlist AI.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CyanInfo,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
                 }
             }
         }
@@ -577,7 +575,6 @@ fun ChartScreen(
                     wsConnected = state.directionWsConnected,
                     bidPrice = state.selectedQuote?.effectiveBid,
                     spread = null,
-                    activeTradePlan = if (viewMode == DualChartViewMode.DIRECTION_ONLY) activePlan else null,
                     tzId = tzId,
                     magnetEnabled = magnetEnabled,
                     resetSignal = chartResetCounter,
@@ -599,6 +596,14 @@ fun ChartScreen(
                     },
                     aiAnnotations = aiAnnotationsForSymbol,
                     onAnnotationTapped = { selectedAnnotation = it },
+                    aiPaneBias = openChartAiSnap?.let { snap ->
+                        when (state.directionTimeframe.code) {
+                            snap.dtf.timeframe -> snap.dtf.bias
+                            snap.etf.timeframe -> snap.etf.bias
+                            snap.cetf.timeframe -> snap.cetf.bias
+                            else -> snap.dtf.bias
+                        }
+                    },
                     modifier = paneMod.testTag("direction_chart_pane")
                 )
             }
@@ -622,7 +627,6 @@ fun ChartScreen(
                     wsConnected = state.wsConnected,
                     bidPrice = state.selectedQuote?.effectiveBid,
                     spread = state.selectedQuote?.effectiveSpread,
-                    activeTradePlan = activePlan,
                     tzId = tzId,
                     magnetEnabled = magnetEnabled,
                     resetSignal = chartResetCounter,
@@ -644,6 +648,14 @@ fun ChartScreen(
                     },
                     aiAnnotations = aiAnnotationsForSymbol,
                     onAnnotationTapped = { selectedAnnotation = it },
+                    aiPaneBias = openChartAiSnap?.let { snap ->
+                        when (state.selectedTimeframe.code) {
+                            snap.dtf.timeframe -> snap.dtf.bias
+                            snap.etf.timeframe -> snap.etf.bias
+                            snap.cetf.timeframe -> snap.cetf.bias
+                            else -> snap.cetf.bias
+                        }
+                    },
                     modifier = paneMod.testTag("entry_chart_pane")
                 )
             }
@@ -772,7 +784,7 @@ fun ChartScreen(
         QuickPriceAlertDialog(
             symbol = state.selectedSymbol,
             livePrice = state.selectedQuote?.price,
-            plan = activePlan,
+            plan = null,
             sessionLevels = state.sessionLevelsBySymbol[state.selectedSymbol] ?: state.sessionLevels,
             timeframeCode = state.selectedTimeframe.code,
             onDismiss = { alertDialogOpen = false },
@@ -826,7 +838,6 @@ private fun LiveChartPane(
     wsConnected: Boolean,
     bidPrice: Double?,
     spread: Double?,
-    activeTradePlan: TradePlan?,
     tzId: String,
     magnetEnabled: Boolean,
     resetSignal: Int,
@@ -840,6 +851,7 @@ private fun LiveChartPane(
     onDrawingCreated: (type: DrawingType, p1: Double, t1: Long, p2: Double?, t2: Long?) -> Unit,
     aiAnnotations: List<AiChartAnnotation> = emptyList(),
     onAnnotationTapped: ((AiChartAnnotation) -> Unit)? = null,
+    aiPaneBias: MarketBias? = null,
     modifier: Modifier = Modifier
 ) {
     var tfMenuOpen by remember { mutableStateOf(false) }
@@ -931,7 +943,7 @@ private fun LiveChartPane(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                smc?.let { BiasBadge(it.bias) }
+                aiPaneBias?.let { BiasBadge(it) }
                 IconButton(onClick = onToggleFocus) {
                     Icon(
                         imageVector = if (isFocused) Icons.Outlined.CloseFullscreen else Icons.Outlined.OpenInFull,
@@ -963,7 +975,7 @@ private fun LiveChartPane(
                     activeDrawingTool = activeTool,
                     onDrawingCreated = onDrawingCreated,
                     onCrosshairCandle = onCrosshairCandle,
-                    activeTradePlan = activeTradePlan,
+                    activeTradePlan = null,
                     tzId = tzId,
                     isDailyOrHigher = selectedTf in setOf(Timeframe.D1, Timeframe.W1, Timeframe.MN1),
                     bidPrice = bidPrice,
