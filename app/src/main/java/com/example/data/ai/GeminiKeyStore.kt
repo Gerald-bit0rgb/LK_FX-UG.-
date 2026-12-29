@@ -17,13 +17,13 @@ enum class GeminiJobRole(
 ) {
     CHART_ANALYSIS(
         id = "chart_analysis",
-        displayName = "Open Chart Analysis (Gemini Key #1)",
-        jobDescription = "Performs DTF → ETF → CETF SMC structure analysis, bias, decision, and Entry/SL/TP1/TP2."
+        displayName = "Gemini Backup #1",
+        jobDescription = "Backup for the main Gemini engine across open-chart analysis and watchlist scanning when the primary is cooling down or unavailable."
     ),
     CHART_DRAWINGS(
         id = "chart_drawings",
-        displayName = "Chart Drawings & Annotations (Gemini Key #2)",
-        jobDescription = "Receives the complete Chart Analysis output and maps grounded SMC drawings onto actual candles without altering the signal."
+        displayName = "Gemini Backup #2",
+        jobDescription = "Second backup for the main Gemini engine across open-chart analysis and watchlist scanning when the primary and Backup #1 are unavailable."
     )
 }
 

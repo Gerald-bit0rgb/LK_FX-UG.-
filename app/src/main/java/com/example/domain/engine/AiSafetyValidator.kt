@@ -91,9 +91,9 @@ object AiSafetyValidator {
         )
 
         // 4. Candle Integrity across all 3 timeframes
-        val dtfValid = areCandlesValid(dtfCandles)
-        val etfValid = areCandlesValid(etfCandles)
-        val cetfValid = areCandlesValid(cetfCandles)
+        val dtfValid = areCandlesValid(dtfCandles) && dtfCandles.count { it.closed } >= 40
+        val etfValid = areCandlesValid(etfCandles) && etfCandles.count { it.closed } >= 40
+        val cetfValid = areCandlesValid(cetfCandles) && cetfCandles.count { it.closed } >= 40
         checks += SafetyCheckItem(
             name = "Candle Integrity (DTF/ETF/CETF)",
             passed = dtfValid && etfValid && cetfValid,
@@ -200,13 +200,9 @@ object AiSafetyValidator {
         if (mtfEval != null) {
             val etfRoleCheck = mtfEval.validationChecks.firstOrNull { it.title.startsWith("ETF alignment") }
             val cetfRoleCheck = mtfEval.validationChecks.firstOrNull { it.title.startsWith("CETF CHOCH/MSS") }
-            val etfRoleOk = etfRoleCheck?.passed != false
-            val cetfOpposite = cetfRoleCheck?.detail.orEmpty().contains("opposite", ignoreCase = true)
-            val cetfRoleOk = if (config.requireEtfConfirmation) {
-                cetfRoleCheck?.passed != false
-            } else {
-                !cetfOpposite
-            }
+            // Missing MTF checks fail closed. CETF confirmation is mandatory for signal approval.
+            val etfRoleOk = etfRoleCheck?.passed == true
+            val cetfRoleOk = cetfRoleCheck?.passed == true
             val tfAlignPassed = etfRoleOk && cetfRoleOk
             val alignDetail = when {
                 !etfRoleOk -> etfRoleCheck?.detail ?: "ETF (${config.middleTf.code}) not aligned with DTF."
@@ -224,12 +220,12 @@ object AiSafetyValidator {
                 val pd = dtfSmc.premiumDiscount ?: etfSmc.premiumDiscount
                 val proposedEntry = entryMid ?: if (entryLow != null && entryHigh != null) (entryLow + entryHigh) / 2.0 else null
                 val entryPct = if (pd != null && proposedEntry != null && pd.swingHigh > pd.swingLow) {
-                    ((proposedEntry - pd.swingLow) / (pd.swingHigh - pd.swingLow) * 100.0).coerceIn(0.0, 100.0)
+                    ((proposedEntry - pd.swingLow) / (pd.swingHigh - pd.swingLow) * 100.0).takeIf { it in 0.0..100.0 }
                 } else null
                 val pdOk = when {
                     pd == null -> false
-                    decision == AiDecision.BUY -> (entryPct != null && entryPct <= 50.0) || pd.rangePercent <= 50.0
-                    else -> (entryPct != null && entryPct >= 50.0) || pd.rangePercent >= 50.0
+                    decision == AiDecision.BUY -> entryPct != null && entryPct <= 50.0
+                    else -> entryPct != null && entryPct >= 50.0
                 }
                 checks += SafetyCheckItem(
                     name = "SMC Premium/Discount (${config.directionTf.code})",
@@ -244,6 +240,19 @@ object AiSafetyValidator {
                     blocking = true
                 )
             }
+        } else {
+            checks += SafetyCheckItem(
+                name = "SMC ETF/CETF Alignment (${config.middleTf.code}/${config.entryTf.code})",
+                passed = false,
+                detail = "Independent three-timeframe structure verification unavailable (insufficient closed-candle history or no directional DTF).",
+                blocking = true
+            )
+            if (config.requirePdAlignment) checks += SafetyCheckItem(
+                name = "SMC Premium/Discount (${config.directionTf.code})",
+                passed = false,
+                detail = "Cannot verify entry Premium/Discount without independent MTF structure evaluation.",
+                blocking = true
+            )
         }
 
         // 8. Price Presence, Finite Check, Precision & Ordering
@@ -253,8 +262,10 @@ object AiSafetyValidator {
         val tp2 = takeProfit2
         val allFinite = listOfNotNull(eMid, sl, tp1, tp2).size == 4 &&
             listOf(eMid!!, sl!!, tp1!!, tp2!!).all { it.isFinite() && it > 0.0 }
+        val entryRangeFinite = entryLow != null && entryHigh != null && entryLow.isFinite() &&
+            entryHigh.isFinite() && entryLow > 0.0 && entryHigh >= entryLow && eMid != null && eMid in entryLow..entryHigh
 
-        val orderingOk = allFinite && when (decision) {
+        val orderingOk = allFinite && entryRangeFinite && when (decision) {
             AiDecision.BUY -> sl!! < eMid!! && tp1!! > eMid && tp2!! >= tp1
             AiDecision.SELL -> sl!! > eMid!! && tp1!! < eMid && tp2!! <= tp1
             else -> false
@@ -291,14 +302,27 @@ object AiSafetyValidator {
         )
 
         // 10. Live Spread Guard
-        val liveSpread = quote?.spread?.takeIf { it > 0.0 }
-        val spreadRatio = if (liveSpread != null && riskDist > 0.0) liveSpread / riskDist else 0.0
-        val spreadOk = liveSpread == null || spreadRatio <= MAX_SPREAD_TO_RISK_RATIO
+        val quoteAgeMs = quote?.updatedAtMs?.let { nowMs - it }
+        val quoteFresh = quote != null && quote.symbol.equals(symbol, ignoreCase = true) &&
+            quote.updatedAtMs > 0L && quoteAgeMs != null && quoteAgeMs in 0L..120_000L
+        val bid = quote?.bid?.takeIf { it.isFinite() && it > 0.0 }
+        val ask = quote?.ask?.takeIf { it.isFinite() && it > 0.0 }
+        val quotePrice = quote?.price?.takeIf { it.isFinite() && it > 0.0 }
+        // Calculate spread from the actual bid/ask pair; never trust a provider's
+        // derived/estimated spread field for a risk approval.
+        val liveSpread = if (bid != null && ask != null && ask >= bid) ask - bid else null
+        val quoteGeometryOk = bid != null && ask != null && quotePrice != null &&
+            ask > bid && quotePrice in bid..ask
+        val spreadRatio = if (liveSpread != null && riskDist > 0.0) liveSpread / riskDist else Double.POSITIVE_INFINITY
+        val spreadOk = quoteFresh && quoteGeometryOk && liveSpread != null && liveSpread > 0.0 &&
+            spreadRatio <= MAX_SPREAD_TO_RISK_RATIO
         checks += SafetyCheckItem(
-            name = "Live Spread Guard",
+            name = "Live Quote & Spread Guard",
             passed = spreadOk,
-            detail = if (liveSpread == null) {
-                "No bid/ask spread reported by feed."
+            detail = if (!quoteFresh) {
+                "Missing, mismatched or stale quote (must match $symbol and be no older than 120 seconds)."
+            } else if (!quoteGeometryOk || liveSpread == null) {
+                "Valid bid, ask and a market price inside the quote range are required."
             } else if (spreadOk) {
                 "Spread ${FormatUtils.formatPrice(liveSpread, symbol)} (${(spreadRatio * 100).toInt()}% of stop)."
             } else {
@@ -317,11 +341,12 @@ object AiSafetyValidator {
         )
 
         // 12. Signal Expiration Check
-        val notExpired = expiresAtMs > nowMs
+        val expiryDurationMs = expiresAtMs - nowMs
+        val notExpired = expiryDurationMs in 1L..DEFAULT_SIGNAL_EXPIRY_MS
         checks += SafetyCheckItem(
             name = "Signal Expiration",
             passed = notExpired,
-            detail = if (notExpired) "Signal window active." else "Signal already expired.",
+            detail = if (notExpired) "Signal window active (${expiryDurationMs / 60_000L}m remaining)." else "Signal expiry must be in the future and no more than 4 hours away.",
             blocking = true
         )
 
@@ -350,6 +375,8 @@ object AiSafetyValidator {
             if (c.openTimeMs <= 0L || c.openTimeMs <= prevTs) return false
             if (!c.open.isFinite() || !c.high.isFinite() || !c.low.isFinite() || !c.close.isFinite()) return false
             if (c.low <= 0.0 || c.high < c.low) return false
+            if (c.open !in c.low..c.high || c.close !in c.low..c.high) return false
+            if (c.closeTimeMs <= c.openTimeMs) return false
             prevTs = c.openTimeMs
         }
         return true

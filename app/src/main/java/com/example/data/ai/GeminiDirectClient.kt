@@ -167,7 +167,7 @@ class GeminiDirectClient(
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
             return@withContext Result.failure(
-                IllegalStateException("Custom Gemini API Key #1 is not configured. Add it in More → AI Providers.")
+                IllegalStateException("Custom Gemini backup key is not configured. Add it in More → AI Providers.")
             )
         }
         val safeModel = GeminiKeyStore.normalizeModelId(modelId)
@@ -201,7 +201,7 @@ class GeminiDirectClient(
                     return@withContext Result.failure(IllegalStateException(formatHttpError(resp.code, rawBody, cleanKey)))
                 }
                 val text = extractGeminiText(rawBody)
-                    ?: return@withContext Result.failure(IllegalStateException("Gemini Key #1 returned an empty response."))
+                    ?: return@withContext Result.failure(IllegalStateException("Gemini backup returned an empty response."))
                 val cleanJson = stripMarkdownFences(text)
                 val snap = parseAnalysisResponse(
                     jsonText = cleanJson,
@@ -328,7 +328,7 @@ class GeminiDirectClient(
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
             return@withContext Result.failure(
-                IllegalStateException("Custom Gemini API Key #2 is not configured. Add it in More → AI Providers.")
+                IllegalStateException("Gemini backup key is not configured. Add it in More → AI Providers.")
             )
         }
         val safeModel = GeminiKeyStore.normalizeModelId(modelId)
@@ -358,7 +358,7 @@ class GeminiDirectClient(
                     return@withContext Result.failure(IllegalStateException(formatHttpError(resp.code, rawBody, cleanKey)))
                 }
                 val text = extractGeminiText(rawBody)
-                    ?: return@withContext Result.failure(IllegalStateException("Gemini Key #2 returned an empty drawings response."))
+                    ?: return@withContext Result.failure(IllegalStateException("Gemini backup returned an empty SMC drawings response."))
                 val cleanJson = stripMarkdownFences(text)
                 val parsed = parseAndGroundDrawings(
                     jsonText = cleanJson,
@@ -946,7 +946,7 @@ class GeminiDirectClient(
             dtf = original.dtf.copy(annotations = drawings.dtfAnnotations),
             etf = original.etf.copy(annotations = drawings.etfAnnotations),
             cetf = original.cetf.copy(annotations = drawings.cetfAnnotations),
-            providerLabel = "${original.providerLabel} + Key #2 Drawings",
+            providerLabel = "${original.providerLabel} + SMC Drawings",
             drawingsGeneratedByKey2 = true
         )
     }

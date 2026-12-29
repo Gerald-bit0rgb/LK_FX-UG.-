@@ -10,6 +10,9 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.data.ai.AiCircuitBreaker
 import com.example.data.ai.GeminiSmcEngine
+import com.example.data.ai.GeminiDirectClient
+import com.example.data.ai.GeminiJobRole
+import com.example.data.ai.GeminiKeyStore
 import com.example.data.local.AiSignalStore
 import com.example.data.local.PreferencesStore
 import com.example.data.model.AssetClass
@@ -17,7 +20,6 @@ import com.example.data.model.ProviderType
 import com.example.data.model.SupportedInstruments
 import com.example.data.network.MarketDataService
 import com.example.domain.engine.AiSafetyValidator
-import com.example.domain.engine.AlgorithmicSmcEngine
 import com.example.domain.engine.MtfEngine
 import com.example.domain.engine.SessionEngine
 import com.example.domain.engine.SmcEngine
@@ -85,10 +87,12 @@ class WatchlistSignalWorker(
             if (getAppCheckStatus().mode == AppCheckMode.UNINITIALIZED) {
                 configureAppCheck(applicationContext, null)
             }
-            if (AiCircuitBreaker.activeCooldown(now) == null) {
+            run {
                 val geminiSmcEngine = GeminiSmcEngine()
+                val geminiDirectClient = GeminiDirectClient()
+                val geminiKeyStore = GeminiKeyStore(applicationContext)
+                val backupKeys = listOf(GeminiJobRole.CHART_ANALYSIS, GeminiJobRole.CHART_DRAWINGS)
                 for (sym in prefs.watchlistSymbols) {
-                    if (AiCircuitBreaker.activeCooldown() != null) break
                     val inst = SupportedInstruments.bySymbol(sym)
                     if (inst.provider != ProviderType.BINANCE_PUBLIC &&
                         inst.provider != ProviderType.DERIV_PUBLIC &&
@@ -130,29 +134,59 @@ class WatchlistSignalWorker(
                         )
                     }.getOrNull()
 
-                    val snapshot = AlgorithmicSmcEngine.analyzeWatchlistConfirmation(
+                    val primaryResult = geminiSmcEngine.analyzeThreeTimeframes(
                         symbol = inst.symbol,
                         config = cfg,
                         dtfCandles = d,
                         etfCandles = m,
                         cetfCandles = e,
                         quote = quotes[inst.symbol],
+                        calendarEvents = calendarEvents,
+                        recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
+                        deterministicComparison = legacyDiag,
                         nowMs = now
                     )
-                    aiStore.setLastCandleFingerprint(inst.symbol, candleFp)
-                    aiStore.saveSnapshot(snapshot)
-                    val plan = snapshot.signalPlan
-                    if (snapshot.isApprovedAiSignal && plan != null) {
-                        val sigFp = AiSafetyValidator.buildSignalFingerprint(
-                            inst.symbol, plan.direction, plan.entryMid, plan.stopLoss, plan.takeProfit1
+                    var snapshot = primaryResult.getOrNull()
+                    // Sequentially fail over to user-configured Key #1 and Key #2 when the
+                    // keyless primary is in cooldown or otherwise unavailable.
+                    for (role in backupKeys) {
+                        if (snapshot != null) break
+                        val backup = geminiKeyStore.load(role) ?: continue
+                        val backupResult = geminiDirectClient.analyzeWatchlistSignal(
+                            apiKey = backup.apiKey,
+                            modelId = backup.modelId,
+                            symbol = inst.symbol,
+                            config = cfg,
+                            dtfCandles = d,
+                            etfCandles = m,
+                            cetfCandles = e,
+                            quote = quotes[inst.symbol],
+                            calendarEvents = calendarEvents,
+                            recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
+                            deterministicComparison = legacyDiag,
+                            nowMs = now
                         )
-                        aiStore.addApprovedFingerprint(sigFp)
-                        if (aiStore.markSignalNotificationSent(sigFp)) {
-                            SignalNotificationHelper.notifyAiTradeSignal(
-                                context = applicationContext,
-                                snapshot = snapshot,
-                                tzId = prefs.timezoneId
+                        snapshot = backupResult.getOrNull()
+                    }
+
+                    if (snapshot != null) {
+                        // Only persist a completed AI analysis. If every provider fails,
+                        // leave the candle fingerprint untouched so the next run can retry.
+                        aiStore.setLastCandleFingerprint(inst.symbol, candleFp)
+                        aiStore.saveSnapshot(snapshot)
+                        val plan = snapshot.signalPlan
+                        if (snapshot.isApprovedAiSignal && plan != null) {
+                            val sigFp = AiSafetyValidator.buildSignalFingerprint(
+                                inst.symbol, plan.direction, plan.entryMid, plan.stopLoss, plan.takeProfit1
                             )
+                            aiStore.addApprovedFingerprint(sigFp)
+                            if (aiStore.markSignalNotificationSent(sigFp)) {
+                                SignalNotificationHelper.notifyAiTradeSignal(
+                                    context = applicationContext,
+                                    snapshot = snapshot,
+                                    tzId = prefs.timezoneId
+                                )
+                            }
                         }
                     }
                     delay(450L)

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Process
 import android.util.Log
+import com.google.firebase.FirebaseApp
 import com.example.core.CrashReportActivity
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -18,6 +19,22 @@ class LkFxApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+
+        // Initialize the default Firebase app before any ViewModel, worker, or Gemini
+        // Firebase AI Logic client can access Firebase services.
+        try {
+            val firebaseApp = FirebaseApp.getApps(this).firstOrNull()
+                ?: FirebaseApp.initializeApp(this)
+            if (firebaseApp == null) {
+                Log.e(TAG, "Firebase initialization skipped: google-services resources are missing.")
+            } else {
+                Log.i(TAG, "Firebase initialized: ${firebaseApp.name}")
+            }
+        } catch (error: Exception) {
+            // Keep guest/backup-key trading features available when Firebase config is absent.
+            Log.e(TAG, "Firebase initialization failed; Firebase-backed AI and cloud features may be unavailable.", error)
+        }
+
         installCrashReporter()
     }
 

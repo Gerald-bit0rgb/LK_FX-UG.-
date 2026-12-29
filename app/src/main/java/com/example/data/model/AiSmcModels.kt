@@ -252,10 +252,11 @@ data class AiSmcAnalysisSnapshot(
         get() = dtf.annotations + etf.annotations + cetf.annotations
 
     val isApprovedAiSignal: Boolean
-        get() = !isOpenChartSnapshot && decision.isActionable && signalPlan != null && safetyValidation.approved
+        get() = isAiGenerated && !isOpenChartSnapshot &&
+            decision.isActionable && signalPlan != null && safetyValidation.approved
 
     val isOpenChartKey1Snapshot: Boolean
-        get() = providerLabel.startsWith("Custom Gemini Key #1")
+        get() = providerLabel.startsWith("Custom Gemini Key #1") || providerLabel.startsWith("Open Chart", ignoreCase = true)
 
     val isOpenChartSnapshot: Boolean
         get() = isOpenChartKey1Snapshot || providerLabel.contains("Open Chart", ignoreCase = true)

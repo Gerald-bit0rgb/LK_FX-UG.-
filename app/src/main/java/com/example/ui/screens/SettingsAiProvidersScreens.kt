@@ -101,7 +101,7 @@ fun AiProvidersScreen(
         item {
             SectionHeader(
                 "AI Architecture & Backup Failover",
-                "Watchlist Monitor uses primary Keyless Firebase AI with Custom Gemini Key #1 & Key #2 as intelligent backup failovers when in cooldown. Open Chart analysis & drawings run directly via the local SMC Engine."
+                "Main Keyless Firebase Gemini analyses both the open chart and watchlist. Custom Gemini Key #1 and Key #2 are sequential backups when the main engine is cooling down or unavailable. SMC drawings are produced as part of the same analysis and displayed on the chart."
             )
         }
         if (geminiWatchlistCfg != null) {
@@ -122,9 +122,9 @@ fun AiProvidersScreen(
                             Icon(Icons.Outlined.AutoAwesome, contentDescription = "Watchlist Scanner Gemini", tint = EmeraldPrimary)
                             Spacer(Modifier.width(8.dp))
                             Column {
-                                Text("Watchlist Scanner — Gemini", style = MaterialTheme.typography.titleMedium)
+                                Text("Main Gemini SMC Engine", style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    "Keyless · Firebase AI Logic (Watchlist Pairs Only)",
+                                    "Primary · Keyless Firebase AI Logic (Open Chart + Watchlist)",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = TextSecondary
                                 )
@@ -134,7 +134,7 @@ fun AiProvidersScreen(
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "${appCheckStatus.detail} Used exclusively for automatic background watchlist scanning. Zero API key required.",
+                        "${appCheckStatus.detail} Primary AI for open-chart analysis and automatic watchlist scanning. Zero API key required.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )

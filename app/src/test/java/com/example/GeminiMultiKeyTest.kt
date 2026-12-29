@@ -362,11 +362,11 @@ class GeminiMultiKeyTest {
         assertEquals(key1Snap.lifecycleStatus, merged.lifecycleStatus)
         assertEquals(1, merged.allAnnotations.size)
         assertEquals("grounded_etf_1", merged.allAnnotations.first().id)
-        assertTrue(merged.providerLabel.contains("Key #2"))
+        assertTrue(merged.providerLabel.contains("SMC Drawings"))
     }
 
     @Test
-    fun `TradingViewModel runs SMC open chart analysis directly and uses Key 1 as Watchlist backup`() {
+    fun `TradingViewModel starts the main Gemini open chart SMC analysis without requiring backup keys`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val vm = TradingViewModel(PreferencesStore(app), app)
         try {

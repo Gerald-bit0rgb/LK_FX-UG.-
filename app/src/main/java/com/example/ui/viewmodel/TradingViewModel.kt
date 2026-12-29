@@ -1417,33 +1417,103 @@ class TradingViewModel(
             val cachedOpenSnap = _state.value.openChartSnapshotsBySymbol[targetSym]
                 ?: aiSignalStore?.loadLatestOpenChartBySymbol()?.get(targetSym)
 
-            val analysisSnap: AiSmcAnalysisSnapshot = if (!force && lastOpenFp == fp && cachedOpenSnap != null) {
-                cachedOpenSnap
+            val cacheUsesGeminiPrimaryFlow = cachedOpenSnap?.providerLabel?.startsWith("Open Chart · ") == true
+            val needsFreshAnalysis = force || lastOpenFp != fp || cachedOpenSnap == null || !cacheUsesGeminiPrimaryFlow
+            var analysisSnap: AiSmcAnalysisSnapshot = if (!needsFreshAnalysis) {
+                cachedOpenSnap!!
             } else {
                 val now = System.currentTimeMillis()
-                val snap = AlgorithmicSmcEngine.analyzeOpenChart(
+                val recentFps = aiSignalStore?.getRecentApprovedFingerprints().orEmpty()
+                val primaryResult = geminiSmcEngine.analyzeThreeTimeframes(
                     symbol = inst.symbol,
                     config = cfg,
                     dtfCandles = dtfCandles,
                     etfCandles = etfCandles,
                     cetfCandles = cetfCandles,
                     quote = _state.value.quotes[inst.symbol],
+                    calendarEvents = _state.value.calendarEvents,
+                    recentApprovedFingerprints = recentFps,
                     nowMs = now
                 )
+                var selected: AiSmcAnalysisSnapshot? = primaryResult.getOrNull()
+                var providerStatus = "Main Gemini"
+                var drawingsError: String? = null
+
+                // User-provided keys are sequential backups for the SAME SMC engine.
+                val backups = listOf(
+                    GeminiJobRole.CHART_ANALYSIS to "Gemini Backup #1",
+                    GeminiJobRole.CHART_DRAWINGS to "Gemini Backup #2"
+                )
+                for ((role, label) in backups) {
+                    if (selected != null) break
+                    val backup = geminiKeyStore?.load(role) ?: continue
+                    if (backup.apiKey.isBlank()) continue
+                    val backupResult = geminiDirectClient.analyzeWatchlistSignal(
+                        apiKey = backup.apiKey,
+                        modelId = backup.modelId,
+                        symbol = inst.symbol,
+                        config = cfg,
+                        dtfCandles = dtfCandles,
+                        etfCandles = etfCandles,
+                        cetfCandles = cetfCandles,
+                        quote = _state.value.quotes[inst.symbol],
+                        calendarEvents = _state.value.calendarEvents,
+                        recentApprovedFingerprints = recentFps,
+                        nowMs = now
+                    )
+                    val backupSnapshot = backupResult.getOrNull() ?: continue
+                    providerStatus = label
+                    selected = backupSnapshot.copy(providerLabel = "Open Chart · $label")
+
+                    // Backup analysis also draws chart-grounded SMC marks using that same backup key.
+                    val drawingResult = geminiDirectClient.generateChartDrawings(
+                        apiKey = backup.apiKey,
+                        modelId = backup.modelId,
+                        analysisSnapshot = selected!!,
+                        dtfCandles = dtfCandles,
+                        etfCandles = etfCandles,
+                        cetfCandles = cetfCandles
+                    )
+                    drawingResult.onSuccess { drawings ->
+                        selected = GeminiDirectClient.mergeDrawingsIntoSnapshot(selected!!, drawings)
+                    }.onFailure { err ->
+                        drawingsError = SecretRedactor.sanitize(
+                            err.localizedMessage ?: "SMC chart annotation generation failed.",
+                            backup.apiKey
+                        )
+                    }
+                }
+
+                val resolved = selected ?: run {
+                    val primaryError = primaryResult.exceptionOrNull()?.localizedMessage
+                        ?: "Main Gemini and configured backup keys are unavailable."
+                    val safeError = SecretRedactor.sanitize(primaryError)
+                    _state.update {
+                        it.copy(
+                            aiSmcRunning = false,
+                            aiSmcError = safeError,
+                            openChartAiStatus = "Gemini unavailable"
+                        )
+                    }
+                    return@launch
+                }
                 openChartCandleFingerprints[inst.symbol] = fp
                 aiSignalStore?.setLastOpenChartCandleFingerprint(inst.symbol, fp)
-                aiSignalStore?.saveOpenChartSnapshot(snap)
-                snap
+                resolved.copy(providerLabel = "Open Chart · $providerStatus")
             }
 
-            val statusText = "SMC Engine · ${analysisSnap.decision.label} (${analysisSnap.allAnnotations.size} marks)"
+            val drawingsError = if (analysisSnap.allAnnotations.isEmpty()) {
+                "No grounded SMC annotations were returned. The chart will not display invented levels."
+            } else null
+            aiSignalStore?.saveOpenChartSnapshot(analysisSnap)
+            val statusText = "${analysisSnap.providerLabel} · ${analysisSnap.decision.label} (${analysisSnap.allAnnotations.size} SMC marks)"
             val newHistory = aiSignalStore?.loadHistory() ?: _state.value.aiSmcHistory
             _state.update { st ->
                 val newOpenMap = st.openChartSnapshotsBySymbol + (targetSym to analysisSnap)
                 st.copy(
                     aiSmcRunning = false,
                     aiSmcError = null,
-                    openChartDrawingsError = null,
+                    openChartDrawingsError = drawingsError,
                     openChartDrawingsOmittedCount = 0,
                     openChartAiStatus = statusText,
                     aiSmcSnapshot = if (st.selectedSymbol.uppercase() == targetSym) analysisSnap else st.aiSmcSnapshot,
@@ -1814,8 +1884,12 @@ class TradingViewModel(
             nowMs = now
         )
 
-        aiCandleFingerprints[inst.symbol] = fp
-        aiSignalStore?.setLastCandleFingerprint(inst.symbol, fp)
+        // Algorithmic fallback is diagnostic only. Do not mark its candle as
+        // analyzed by Gemini, so the next scan can retry the AI providers.
+        if (finalSnap.isAiGenerated) {
+            aiCandleFingerprints[inst.symbol] = fp
+            aiSignalStore?.setLastCandleFingerprint(inst.symbol, fp)
+        }
         aiSignalStore?.saveSnapshot(finalSnap)
         val plan = finalSnap.signalPlan
         if (finalSnap.isApprovedAiSignal && plan != null) {
@@ -2285,39 +2359,15 @@ class TradingViewModel(
                 lastTestOk = null
             )
         }
-        if (role == GeminiJobRole.CHART_DRAWINGS) {
-            aiSignalStore?.stripOpenChartAnnotations()
-            _state.update { st ->
-                val strippedMap = st.openChartSnapshotsBySymbol.mapValues { (_, snap) ->
-                    snap.copy(
-                        dtf = snap.dtf.copy(annotations = emptyList()),
-                        etf = snap.etf.copy(annotations = emptyList()),
-                        cetf = snap.cetf.copy(annotations = emptyList()),
-                        providerLabel = "Custom Gemini Key #1",
-                        drawingsGeneratedByKey2 = false
-                    )
-                }
-                val activeSym = st.selectedSymbol.uppercase()
-                st.copy(
-                    openChartSnapshotsBySymbol = strippedMap,
-                    aiSmcSnapshot = strippedMap[activeSym],
-                    openChartDrawingsError = "Chart Drawings unavailable — configure Custom Gemini API Key #2 in More → AI Providers.",
-                    openChartDrawingsOmittedCount = 0
-                )
-            }
-        } else {
-            openChartCandleFingerprints.clear()
-            aiSignalStore?.clearOpenChartSnapshots()
-            _state.update { st ->
-                st.copy(
-                    openChartSnapshotsBySymbol = emptyMap(),
-                    aiSmcSnapshot = null,
-                    openChartAiStatus = "Key #1 required",
-                    aiSmcError = "Configure Custom Gemini API Key #1 in More → AI Providers for Open Chart Analysis.",
-                    openChartDrawingsError = null,
-                    openChartDrawingsOmittedCount = 0
-                )
-            }
+        // Removing a backup must not remove chart analysis or existing SMC drawings.
+        // The main Firebase Gemini engine remains the primary provider without either key.
+        _state.update { st ->
+            st.copy(
+                openChartAiStatus = "Main Gemini primary · backups updated",
+                aiSmcError = null,
+                openChartDrawingsError = null,
+                openChartDrawingsOmittedCount = 0
+            )
         }
     }
 

@@ -84,6 +84,7 @@ import com.example.ui.components.BiasBadge
 import com.example.ui.components.ErrorStateView
 import com.example.ui.components.FeedStatusBadge
 import com.example.ui.components.InteractiveCandlestickChart
+import com.example.ui.components.TradingViewLightweightChart
 import com.example.ui.components.LoadingStateView
 import com.example.ui.components.QuickPriceAlertDialog
 import com.example.ui.components.StatusPill
@@ -147,6 +148,7 @@ fun ChartScreen(
     var hoveredDirCandle by remember { mutableStateOf<Candle?>(null) }
     var hoveredEntryCandle by remember { mutableStateOf<Candle?>(null) }
     var viewMode by remember { mutableStateOf(DualChartViewMode.DUAL) }
+    var useTradingViewChart by remember { mutableStateOf(true) }
     var aiStripExpanded by remember { mutableStateOf(false) }
     var selectedAnnotation by remember { mutableStateOf<AiChartAnnotation?>(null) }
 
@@ -593,6 +595,8 @@ fun ChartScreen(
                         handleSaveDrawing(state.directionTimeframe, type, p1, t1, p2, t2)
                     },
                     aiAnnotations = aiAnnotationsForSymbol,
+                    useTradingViewChart = useTradingViewChart,
+                    onToggleChartStyle = { useTradingViewChart = !useTradingViewChart },
                     onAnnotationTapped = { selectedAnnotation = it },
                     aiPaneBias = openChartAiSnap?.let { snap ->
                         when (state.directionTimeframe.code) {
@@ -645,6 +649,8 @@ fun ChartScreen(
                         handleSaveDrawing(state.selectedTimeframe, type, p1, t1, p2, t2)
                     },
                     aiAnnotations = aiAnnotationsForSymbol,
+                    useTradingViewChart = useTradingViewChart,
+                    onToggleChartStyle = { useTradingViewChart = !useTradingViewChart },
                     onAnnotationTapped = { selectedAnnotation = it },
                     aiPaneBias = openChartAiSnap?.let { snap ->
                         when (state.selectedTimeframe.code) {
@@ -850,6 +856,8 @@ private fun LiveChartPane(
     aiAnnotations: List<AiChartAnnotation> = emptyList(),
     onAnnotationTapped: ((AiChartAnnotation) -> Unit)? = null,
     aiPaneBias: MarketBias? = null,
+    useTradingViewChart: Boolean = true,
+    onToggleChartStyle: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var tfMenuOpen by remember { mutableStateOf(false) }
@@ -879,6 +887,9 @@ private fun LiveChartPane(
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                     color = roleAccent
                 )
+                TextButton(onClick = onToggleChartStyle) {
+                    Text(if (useTradingViewChart && activeTool == null) "TV" else "Native", style = MaterialTheme.typography.labelSmall, color = CyanInfo)
+                }
                 Box {
                     Surface(
                         onClick = { tfMenuOpen = true },
@@ -963,28 +974,41 @@ private fun LiveChartPane(
                     offline = true,
                     onRetry = onRefresh
                 )
-                else -> InteractiveCandlestickChart(
-                    symbol = symbol,
-                    candles = candles,
-                    smc = smc,
-                    sessionLevels = sessionLevels,
-                    overlays = overlays,
-                    savedDrawings = savedDrawings,
-                    activeDrawingTool = activeTool,
-                    onDrawingCreated = onDrawingCreated,
-                    onCrosshairCandle = onCrosshairCandle,
-                    activeTradePlan = null,
-                    tzId = tzId,
-                    isDailyOrHigher = selectedTf in setOf(Timeframe.D1, Timeframe.W1, Timeframe.MN1),
-                    bidPrice = bidPrice,
-                    magnetSnap = magnetEnabled,
-                    resetSignal = resetSignal,
-                    defaultVisibleCount = defaultVisibleCount,
-                    timeframeCode = selectedTf.code,
-                    aiAnnotations = aiAnnotations,
-                    onAnnotationTapped = onAnnotationTapped,
-                    modifier = Modifier.fillMaxSize()
-                )
+                else -> if (useTradingViewChart && activeTool == null) {
+                    TradingViewLightweightChart(
+                        symbol = symbol,
+                        timeframeCode = selectedTf.code,
+                        candles = candles,
+                        annotations = aiAnnotations,
+                        overlays = overlays,
+                        savedDrawings = savedDrawings,
+                        bidPrice = bidPrice,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    InteractiveCandlestickChart(
+                        symbol = symbol,
+                        candles = candles,
+                        smc = smc,
+                        sessionLevels = sessionLevels,
+                        overlays = overlays,
+                        savedDrawings = savedDrawings,
+                        activeDrawingTool = activeTool,
+                        onDrawingCreated = onDrawingCreated,
+                        onCrosshairCandle = onCrosshairCandle,
+                        activeTradePlan = null,
+                        tzId = tzId,
+                        isDailyOrHigher = selectedTf in setOf(Timeframe.D1, Timeframe.W1, Timeframe.MN1),
+                        bidPrice = bidPrice,
+                        magnetSnap = magnetEnabled,
+                        resetSignal = resetSignal,
+                        defaultVisibleCount = defaultVisibleCount,
+                        timeframeCode = selectedTf.code,
+                        aiAnnotations = aiAnnotations,
+                        onAnnotationTapped = onAnnotationTapped,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
     }

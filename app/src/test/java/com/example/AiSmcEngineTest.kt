@@ -166,7 +166,7 @@ class AiSmcEngineTest {
     """.trimIndent()
 
     @Test
-    fun `parseAndValidateResponse parses 3 TF response and approves aligned BUY setup`() {
+    fun `parseAndValidateResponse rejects signal when closed structural history is insufficient`() {
         val dtf = makeCandles(stepMs = 4 * 3_600_000L)
         val etf = makeCandles(stepMs = 3_600_000L)
         val cetf = makeCandles(stepMs = 15 * 60_000L)
@@ -181,24 +181,25 @@ class AiSmcEngineTest {
             dtfCandles = dtf,
             etfCandles = etf,
             cetfCandles = cetf,
-            quote = MarketQuote("EURUSD", price = 1.1010, bid = 1.1009, ask = 1.1011, spread = 0.0002, providerName = "Test", feedStatus = FeedStatus.LIVE),
+            quote = MarketQuote("EURUSD", price = 1.1010, bid = 1.1009, ask = 1.1011, spread = 0.0002, providerName = "Test", feedStatus = FeedStatus.LIVE, updatedAtMs = openWeekdayMs),
             recentApprovedFingerprints = emptySet(),
             deterministicComparison = null,
             nowMs = openWeekdayMs
         )
-        assertTrue("Expected approved AI signal: ${snap.safetyValidation.rejectionReasons}", snap.isApprovedAiSignal)
+        assertFalse("Insufficient independent structure must block approval: ${snap.safetyValidation.rejectionReasons}", snap.isApprovedAiSignal)
+        assertTrue(snap.safetyValidation.rejectionReasons.any { it.contains("Candle Integrity") || it.contains("SMC ETF/CETF Alignment") })
         assertEquals(AiDecision.BUY, snap.decision)
         assertEquals(4, snap.allAnnotations.size)
         assertEquals(TimeframeRole.DTF, snap.dtf.role)
         assertEquals(TimeframeRole.ETF, snap.etf.role)
         assertEquals(TimeframeRole.CETF, snap.cetf.role)
-        assertEquals(AiSignalLifecycleStatus.WAITING_FOR_ENTRY, snap.lifecycleStatus)
+        assertEquals(AiSignalLifecycleStatus.REJECTED, snap.lifecycleStatus)
         assertNotNull(snap.signalPlan)
         assertEquals(2.5, snap.signalPlan!!.calculatedRrTp2, 0.05)
     }
 
     @Test
-    fun `validator approves valid SELL geometry and rejects invalid ordering`() {
+    fun `validator rejects unconfirmed structure and invalid SELL BUY level ordering`() {
         val dtf = makeCandles(stepMs = 4 * 3_600_000L)
         val etf = makeCandles(stepMs = 3_600_000L)
         val cetf = makeCandles(stepMs = 15 * 60_000L)
@@ -220,12 +221,13 @@ class AiSmcEngineTest {
             takeProfit1 = 1.0992,
             takeProfit2 = 1.0972,
             annotations = emptyList(),
-            quote = MarketQuote("EURUSD", price = 1.1022, bid = 1.1021, ask = 1.1023, spread = 0.0002, providerName = "Test", feedStatus = FeedStatus.LIVE),
+            quote = MarketQuote("EURUSD", price = 1.1022, bid = 1.1021, ask = 1.1023, spread = 0.0002, providerName = "Test", feedStatus = FeedStatus.LIVE, updatedAtMs = openWeekdayMs),
             isAiGenerated = true,
             minRiskReward = 2.0,
             nowMs = openWeekdayMs
         )
-        assertTrue(validSell.approved)
+        assertFalse("20-bar synthetic history must not bypass the independent MTF structure gate", validSell.approved)
+        assertTrue(validSell.rejectionReasons.any { it.contains("SMC ETF/CETF Alignment") })
 
         val badOrdering = AiSafetyValidator.validate(
             symbol = "EURUSD",
@@ -274,7 +276,7 @@ class AiSmcEngineTest {
             "EURUSD", defaultCfg, dtf, etf, cetf, AiDecision.BUY,
             MarketBias.BULLISH, MarketBias.BULLISH, MarketBias.BULLISH,
             1.1010, 1.1012, 1.1011, 1.0991, 1.1035, 1.1060,
-            emptyList(), MarketQuote("EURUSD", price = 1.1011, bid = 1.1006, ask = 1.1016, spread = 0.0010, providerName = "Test", feedStatus = FeedStatus.LIVE),
+            emptyList(), MarketQuote("EURUSD", price = 1.1011, bid = 1.1006, ask = 1.1016, spread = 0.0010, providerName = "Test", feedStatus = FeedStatus.LIVE, updatedAtMs = openWeekdayMs),
             true, 2.0, openWeekdayMs
         )
         assertFalse(wideSpread.approved)
@@ -358,7 +360,17 @@ class AiSmcEngineTest {
             makeSampleJson(startTs = cetf[10].openTimeMs),
             "EURUSD", defaultCfg, "gemini-4-hydrogen", "fp1",
             dtf, etf, cetf, null, emptySet(), null, openWeekdayMs
-        )
+        ).let { parsed ->
+            // This test isolates lifecycle transitions from the separate safety-approval tests.
+            parsed.copy(
+                safetyValidation = com.example.data.model.SafetyValidationResult(
+                    approved = true,
+                    checks = emptyList(),
+                    rejectionReasons = emptyList()
+                ),
+                lifecycleStatus = AiSignalLifecycleStatus.WAITING_FOR_ENTRY
+            )
+        }
 
         assertEquals(AiSignalLifecycleStatus.ENTRY_REACHED, AiSafetyValidator.evaluateLifecycleTransition(snap, 1.1010, openWeekdayMs + 60_000L))
         assertEquals(AiSignalLifecycleStatus.EXPIRED, AiSafetyValidator.evaluateLifecycleTransition(snap, 1.1050, snap.expiresAtMs + 1L))
@@ -484,7 +496,7 @@ class AiSmcEngineTest {
             dtfCandles = bearDtf,
             etfCandles = bearEtf,
             cetfCandles = bullCetf,
-            quote = MarketQuote("BTCUSDT", price = currentPrice, bid = currentPrice - 1.0, ask = currentPrice + 1.0, spread = 2.0, providerName = "Test", feedStatus = FeedStatus.LIVE),
+            quote = MarketQuote("BTCUSDT", price = currentPrice, bid = currentPrice - 1.0, ask = currentPrice + 1.0, spread = 2.0, providerName = "Test", feedStatus = FeedStatus.LIVE, updatedAtMs = openWeekdayMs),
             recentApprovedFingerprints = emptySet(),
             deterministicComparison = null,
             nowMs = openWeekdayMs
@@ -528,7 +540,7 @@ class AiSmcEngineTest {
             takeProfit1 = discountEntry + 450.0,
             takeProfit2 = discountEntry + 750.0,
             annotations = emptyList(),
-            quote = MarketQuote("BTCUSDT", price = discountEntry, bid = discountEntry - 1.0, ask = discountEntry + 1.0, spread = 2.0, providerName = "Test", feedStatus = FeedStatus.LIVE),
+            quote = MarketQuote("BTCUSDT", price = discountEntry, bid = discountEntry - 1.0, ask = discountEntry + 1.0, spread = 2.0, providerName = "Test", feedStatus = FeedStatus.LIVE, updatedAtMs = openWeekdayMs),
             isAiGenerated = true,
             minRiskReward = 2.0,
             nowMs = openWeekdayMs
@@ -558,7 +570,7 @@ class AiSmcEngineTest {
             takeProfit1 = discountEntry + 450.0,
             takeProfit2 = discountEntry + 750.0,
             annotations = emptyList(),
-            quote = MarketQuote("BTCUSDT", price = discountEntry, bid = discountEntry - 1.0, ask = discountEntry + 1.0, spread = 2.0, providerName = "Test", feedStatus = FeedStatus.LIVE),
+            quote = MarketQuote("BTCUSDT", price = discountEntry, bid = discountEntry - 1.0, ask = discountEntry + 1.0, spread = 2.0, providerName = "Test", feedStatus = FeedStatus.LIVE, updatedAtMs = openWeekdayMs),
             isAiGenerated = true,
             minRiskReward = 2.0,
             nowMs = openWeekdayMs

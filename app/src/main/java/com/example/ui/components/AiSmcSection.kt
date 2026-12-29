@@ -100,7 +100,7 @@ fun AiSmcPrimaryCard(
                     )
                     Text(
                         if (activeSnap != null) "${activeSnap.modelName} · ${TimeUtils.formatTimeOnly(activeSnap.generatedAtMs, tzId)}"
-                        else "DTF → ETF → CETF · Algorithmic SMC Structure & Drawings",
+                        else "DTF → ETF → CETF · Gemini AI SMC Analysis & Drawings",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextTertiary
                     )
@@ -215,7 +215,7 @@ fun AiSmcPrimaryCard(
                     )
                 }
                 Text(
-                    "• Algorithmic SMC engine analyzes DTF/ETF/CETF structure, swings, BOS/CHOCH, OBs & FVGs without Entry/SL/TP.",
+                    "• Gemini AI analyzes DTF/ETF/CETF structure and returns only candle-grounded BOS/CHoCH, liquidity, OB and FVG marks.",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )

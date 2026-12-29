@@ -225,19 +225,20 @@ object AlgorithmicSmcEngine {
             )
         } else null
 
-        val isApproved = decision.isActionable && tradePlan != null
-
+        val hasDiagnosticCandidate = decision.isActionable && tradePlan != null
+        // A deterministic setup is never an approved AI trade. Gemini must make
+        // the decision before the signal can enter the approved lifecycle.
         val safetyResult = SafetyValidationResult(
-            approved = isApproved,
+            approved = false,
             checks = listOf(
+                SafetyCheckItem("Gemini AI authorization", false, "Algorithmic fallback is diagnostic-only and cannot authorize trade alerts."),
                 SafetyCheckItem("DTF Directional Bias", true, "${config.directionTf.code}: ${dtfBias.label}"),
                 SafetyCheckItem("ETF Bias Alignment", dtfEtfAligned, "${config.middleTf.code}: ${etfBias.label}"),
                 SafetyCheckItem("CETF Confirmation", cetfConfirmed, "${config.entryTf.code}: ${cetfBias.label}"),
-                SafetyCheckItem("Risk-to-Reward Ratio", isApproved, "TP1=1:2.0 · TP2=1:3.5")
+                SafetyCheckItem("Risk-to-Reward Ratio", hasDiagnosticCandidate, "Diagnostic estimate only; not an approved trade plan.")
             ),
-            rejectionReasons = if (isApproved) emptyList() else listOf(
-                if (!dtfEtfAligned) "DTF (${config.directionTf.code}) and ETF (${config.middleTf.code}) biases conflict."
-                else "Awaiting CETF (${config.entryTf.code}) structural confirmation."
+            rejectionReasons = listOf(
+                "Gemini AI analysis unavailable; deterministic fallback is diagnostic-only and cannot authorize a trade alert."
             ),
             calculatedRrTp1 = tradePlan?.calculatedRrTp1,
             calculatedRrTp2 = tradePlan?.calculatedRrTp2
@@ -249,29 +250,31 @@ object AlgorithmicSmcEngine {
             generatedAtMs = nowMs,
             expiresAtMs = nowMs + 4 * 3600_000L,
             candleFingerprint = "watch_algo_${System.currentTimeMillis()}",
-            isAiGenerated = true, // Treated as approved system signal for watchlist
-            providerLabel = "Watchlist SMC Engine",
-            modelName = "SMC Confirmation Engine",
+            // This is deterministic fallback analysis, not Gemini output.
+            // It may be displayed for diagnostics but must never authorize an AI alert.
+            isAiGenerated = false,
+            providerLabel = "Watchlist Algorithmic Diagnostic",
+            modelName = "Algorithmic SMC (diagnostic only)",
             dtf = AiTimeframeAnalysis(TimeframeRole.DTF, config.directionTf.code, dtfBias, dtfSmc.summaryExplanation, listOf(dtfSmc.swingSequenceSummary), dtfAnnotations),
             etf = AiTimeframeAnalysis(TimeframeRole.ETF, config.middleTf.code, etfBias, etfSmc.summaryExplanation, listOf(etfSmc.swingSequenceSummary), etfAnnotations),
             cetf = AiTimeframeAnalysis(TimeframeRole.CETF, config.entryTf.code, cetfBias, cetfSmc.summaryExplanation, listOf(cetfSmc.swingSequenceSummary), cetfAnnotations),
             decision = decision,
-            confidence = if (isApproved) "High" else "Moderate",
-            summaryExplanation = if (isApproved) {
-                "Confirmed ${decision.label} trade setup on $symbol. DTF ${dtfBias.label} -> ETF ${etfBias.label} -> CETF confirmation with 1:2 / 1:3.5 R:R."
+            confidence = if (hasDiagnosticCandidate) "Diagnostic only" else "Low",
+            summaryExplanation = if (hasDiagnosticCandidate) {
+                "Algorithmic diagnostic candidate for $symbol: DTF ${dtfBias.label} -> ETF ${etfBias.label} -> CETF confirmation. Gemini AI approval is still required; no trade alert is authorized."
             } else if (dtfEtfAligned) {
-                "DTF and ETF aligned (${dtfBias.label}). Monitoring CETF (${config.entryTf.code}) for entry trigger."
+                "DTF and ETF aligned (${dtfBias.label}). Monitoring CETF (${config.entryTf.code}); Gemini AI approval is still required."
             } else {
-                "Conflicting timeframes: DTF is ${dtfBias.label} while ETF is ${etfBias.label}."
+                "Conflicting timeframes: DTF is ${dtfBias.label} while ETF is ${etfBias.label}. Gemini AI approval is still required."
             },
             supportingEvidence = listOf("DTF structure: ${dtfSmc.swingSequenceSummary}", "ETF structure: ${etfSmc.swingSequenceSummary}"),
             conflictingEvidence = if (!dtfEtfAligned) listOf("DTF (${dtfBias.label}) conflicts with ETF (${etfBias.label})") else emptyList(),
-            missingConfirmations = if (isApproved) emptyList() else listOf("CETF confirmation trigger"),
+            missingConfirmations = if (hasDiagnosticCandidate) listOf("Gemini AI authorization") else listOf("CETF confirmation trigger", "Gemini AI authorization"),
             invalidatingConditions = tradePlan?.invalidationCondition?.let { listOf(it) } ?: listOf("Structure break against direction"),
             signalPlan = tradePlan,
             safetyValidation = safetyResult,
-            lifecycleStatus = if (isApproved) AiSignalLifecycleStatus.WAITING_FOR_ENTRY else AiSignalLifecycleStatus.REJECTED,
-            drawingsGeneratedByKey2 = true
+            lifecycleStatus = AiSignalLifecycleStatus.REJECTED,
+            drawingsGeneratedByKey2 = false
         )
     }
 

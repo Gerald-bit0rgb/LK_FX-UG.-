@@ -17,6 +17,7 @@ import com.example.data.model.MarketQuote
 import com.example.data.model.MtfConfig
 import com.example.data.model.Timeframe
 import com.example.domain.engine.AiSafetyValidator
+import com.example.domain.engine.AlgorithmicSmcEngine
 import com.example.ui.viewmodel.TradingViewModel
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -137,7 +138,18 @@ class AiDualSystemsTest {
         recentApprovedFingerprints = emptySet(),
         deterministicComparison = null,
         nowMs = openWeekdayMs
-    )
+    ).let { parsed ->
+        // Lifecycle and notification tests use a synthetic already-approved fixture.
+        // The real approval rules are exercised independently in AiSmcEngineTest.
+        parsed.copy(
+            safetyValidation = com.example.data.model.SafetyValidationResult(
+                approved = true,
+                checks = emptyList(),
+                rejectionReasons = emptyList()
+            ),
+            lifecycleStatus = AiSignalLifecycleStatus.WAITING_FOR_ENTRY
+        )
+    }
 
     @Test
     fun `notification payload includes all required fields and blocks unapproved signals`() {
@@ -166,6 +178,36 @@ class AiDualSystemsTest {
 
         val unapproved = snap.copy(decision = AiDecision.WAIT, safetyValidation = snap.safetyValidation.copy(approved = false))
         assertNull(SignalNotificationHelper.buildAiSignalNotificationText(unapproved, TimeUtils.UTC_ID))
+    }
+
+    @Test
+    fun `watchlist algorithmic fallback is diagnostic and cannot authorize alerts`() {
+        val candles = makeCandles(count = 60)
+        val fallback = AlgorithmicSmcEngine.analyzeWatchlistConfirmation(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = candles,
+            etfCandles = candles,
+            cetfCandles = candles,
+            quote = MarketQuote(
+                symbol = "EURUSD",
+                price = candles.last().close,
+                providerName = "Test",
+                feedStatus = FeedStatus.LIVE,
+                updatedAtMs = openWeekdayMs
+            ),
+            nowMs = openWeekdayMs
+        )
+        assertFalse(fallback.isAiGenerated)
+        assertFalse(fallback.isApprovedAiSignal)
+        assertNull(SignalNotificationHelper.buildAiSignalNotificationText(fallback, TimeUtils.UTC_ID))
+    }
+
+    @Test
+    fun `algorithmic fallback cannot be approved as a Gemini AI signal`() {
+        val algorithmicFallback = makeApprovedSnapshot().copy(isAiGenerated = false)
+        assertFalse(algorithmicFallback.isApprovedAiSignal)
+        assertNull(SignalNotificationHelper.buildAiSignalNotificationText(algorithmicFallback, TimeUtils.UTC_ID))
     }
 
     @Test

@@ -15,6 +15,9 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.example.data.ai.AiCircuitBreaker
 import com.example.data.ai.GeminiSmcEngine
+import com.example.data.ai.GeminiDirectClient
+import com.example.data.ai.GeminiJobRole
+import com.example.data.ai.GeminiKeyStore
 import com.example.data.firebase.LkFxRepository
 import com.example.data.local.AiSignalStore
 import com.example.data.local.PreferencesStore
@@ -153,15 +156,18 @@ class MarketMonitorService : Service() {
 
             while (isActive) {
                 try {
-                    // Acquire wake lock for cycle duration with safety timeout
-                    runCatching { wakeLock?.acquire(12_000L) }
-
                     val prefs = prefsStore.preferencesFlow.first()
                     if (!prefs.notificationsEnabled || !prefs.backgroundMonitorEnabled) {
                         _lastStatus.value = "Monitoring paused via Settings"
                         updateForegroundNotification(notifManager, "Monitoring paused in Settings", 0)
                         delay(15_000L)
                         continue
+                    }
+
+                    // Keep the CPU awake during an active monitoring pass and its polling interval.
+                    // The bounded timeout is a safety net if a network/AI call hangs; finally releases it sooner.
+                    runCatching {
+                        if (wakeLock?.isHeld != true) wakeLock?.acquire(120_000L)
                     }
 
                     val guestAlerts = prefsStore.guestAlertsFlow.first().filter { it.status == "ACTIVE" }
@@ -303,7 +309,11 @@ class MarketMonitorService : Service() {
                             configureAppCheck(applicationContext, null)
                         }
                         val activeCooldown = AiCircuitBreaker.activeCooldown(now)
-                        if (activeCooldown != null) {
+                        val backupKeyStore = GeminiKeyStore(applicationContext)
+                        val directGeminiClient = GeminiDirectClient()
+                        val backupRoles = listOf(GeminiJobRole.CHART_ANALYSIS, GeminiJobRole.CHART_DRAWINGS)
+                        val hasBackupKey = backupRoles.any { backupKeyStore.hasKey(it) }
+                        if (activeCooldown != null && !hasBackupKey) {
                             val remSec = ((activeCooldown.untilMs - now) / 1000L).coerceAtLeast(1L)
                             aiStatusSummary = if (activeCooldown.isAppCheckError) {
                                 "AI paused · App Check (${remSec}s)"
@@ -321,10 +331,6 @@ class MarketMonitorService : Service() {
 
                             for (sym in watchedSymbols) {
                                 if (!isActive) break
-                                if (AiCircuitBreaker.activeCooldown() != null) {
-                                    trippedCooldown = true
-                                    break
-                                }
                                 try {
                                     val inst = SupportedInstruments.bySymbol(sym)
                                     if (inst.provider != ProviderType.BINANCE_PUBLIC &&
@@ -368,7 +374,7 @@ class MarketMonitorService : Service() {
                                         )
                                     }.getOrNull()
 
-                                    val res = geminiSmcEngine.analyzeThreeTimeframes(
+                                    val primaryRes = geminiSmcEngine.analyzeThreeTimeframes(
                                         symbol = inst.symbol,
                                         config = cfg,
                                         dtfCandles = d,
@@ -380,8 +386,30 @@ class MarketMonitorService : Service() {
                                         deterministicComparison = legacyDiag,
                                         nowMs = now
                                     )
+                                    var snapshot = primaryRes.getOrNull()
+                                    // User-configured Key #1 and Key #2 are sequential backups
+                                    // for this same Gemini SMC scanner, never separate job roles.
+                                    for (role in backupRoles) {
+                                        if (snapshot != null) break
+                                        val backup = backupKeyStore.load(role) ?: continue
+                                        val backupRes = directGeminiClient.analyzeWatchlistSignal(
+                                            apiKey = backup.apiKey,
+                                            modelId = backup.modelId,
+                                            symbol = inst.symbol,
+                                            config = cfg,
+                                            dtfCandles = d,
+                                            etfCandles = m,
+                                            cetfCandles = e,
+                                            quote = quotes[inst.symbol],
+                                            calendarEvents = calendarEvents,
+                                            recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
+                                            deterministicComparison = legacyDiag,
+                                            nowMs = now
+                                        )
+                                        snapshot = backupRes.getOrNull()
+                                    }
 
-                                    res.onSuccess { snapshot ->
+                                    if (snapshot != null) {
                                         analyzedCount++
                                         aiStore.setLastCandleFingerprint(inst.symbol, candleFp)
                                         aiStore.saveSnapshot(snapshot)
@@ -400,11 +428,9 @@ class MarketMonitorService : Service() {
                                                 )
                                             }
                                         }
-                                    }.onFailure {
+                                    } else {
                                         errorCount++
-                                        if (AiCircuitBreaker.activeCooldown() != null) {
-                                            trippedCooldown = true
-                                        }
+                                        if (AiCircuitBreaker.activeCooldown() != null) trippedCooldown = true
                                     }
                                     if (trippedCooldown) break
                                     // Gentle pacing between watchlist pairs to protect App Check & Gemini quota
@@ -433,18 +459,20 @@ class MarketMonitorService : Service() {
                     _lastTimestamp.value = now
                     updateForegroundNotification(notifManager, statusText, totalTargetSymbols.size)
 
+                    // Keep the bounded wake lock through the normal 25-second polling wait.
+                    delay(CYCLE_INTERVAL_MS)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
                     _lastStatus.value = "Market sync retry: ${e.message?.take(50)}"
+                    // Back off after unexpected cycle errors instead of entering a tight retry loop.
+                    delay(CYCLE_INTERVAL_MS)
                 } finally {
                     runCatching {
                         if (wakeLock?.isHeld == true) wakeLock?.release()
                     }
                 }
 
-                // Poll every 25 seconds for fast response on lockscreen
-                delay(CYCLE_INTERVAL_MS)
             }
         }
     }

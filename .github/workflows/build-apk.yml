@@ -2,6 +2,8 @@ name: Build Android APK
 
 on:
   push:
+    branches: [ main, master, 'fix/**' ]
+  pull_request:
     branches: [ main, master ]
   workflow_dispatch:
 
@@ -97,6 +99,15 @@ jobs:
             echo "Injected personal OANDA GitHub Actions Secrets into .env (environment: $OANDA_ENV)."
           else
             echo "::notice::OANDA_API_TOKEN / OANDA_ACCOUNT_ID secrets not set; enter them in Settings or add them to GitHub Actions Secrets. Deriv backup stays active."
+          fi
+
+      - name: Run unit tests
+        run: |
+          if [ -f "gradlew" ]; then
+            chmod +x gradlew
+            ./gradlew :app:testDebugUnitTest --no-daemon
+          else
+            gradle :app:testDebugUnitTest --no-daemon
           fi
 
       - name: Build Debug APK
