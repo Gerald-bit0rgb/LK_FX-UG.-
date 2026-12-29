@@ -239,6 +239,13 @@ class PreferencesStore(private val context: Context) {
         return added
     }
 
+    suspend fun updateWatchlistSymbols(symbols: Set<String>) {
+        val clean = symbols.map { it.trim().uppercase() }.toSet()
+        context.lkfxDataStore.edit { prefs ->
+            prefs[Keys.WATCHLIST] = clean
+        }
+    }
+
     suspend fun ensureAiOnlyChartOverlayDefaults() {
         val current = context.lkfxDataStore.data.first()
         if (current[Keys.OV_AI_ONLY_MIGRATED] == true) return

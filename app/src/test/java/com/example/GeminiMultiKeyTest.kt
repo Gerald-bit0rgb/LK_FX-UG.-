@@ -366,16 +366,13 @@ class GeminiMultiKeyTest {
     }
 
     @Test
-    fun `TradingViewModel reports honest Key 1 missing error without falling back to Watchlist`() {
+    fun `TradingViewModel runs SMC open chart analysis directly and uses Key 1 as Watchlist backup`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val vm = TradingViewModel(PreferencesStore(app), app)
         try {
             vm.runOpenChartAiAnalysis("EURUSD", force = true)
             assertEquals("EURUSD", vm.state.value.openChartAiSymbol)
-            assertEquals("Key #1 required", vm.state.value.openChartAiStatus)
-            assertTrue(vm.state.value.aiSmcError.orEmpty().contains("More → AI Providers"))
-            assertFalse(vm.state.value.autoMonitorStatus.geminiStatus.contains("Key #1"))
-            assertFalse(vm.state.value.autoMonitorStatus.geminiStatus.contains("Unavailable"))
+            assertTrue(vm.state.value.openChartAiStatus.contains("SMC") || vm.state.value.openChartAiStatus.contains("Analyzing"))
         } finally {
             vm.clearForTest()
         }

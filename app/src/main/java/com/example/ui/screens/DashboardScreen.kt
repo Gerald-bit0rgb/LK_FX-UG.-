@@ -482,7 +482,7 @@ fun DashboardScreen(
                         Spacer(Modifier.width(8.dp))
                         Column {
                             Text(
-                                if (isKey1Source) "Open Chart AI (Key #1)" else if (primaryAiSnap != null) "Watchlist AI (Keyless)" else "Gemini AI Signal Status",
+                                if (isKey1Source) "Open Chart SMC Engine" else if (primaryAiSnap != null) "Watchlist Signal Monitor" else "SMC & AI Signal Status",
                                 style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -505,9 +505,9 @@ fun DashboardScreen(
                         primaryAiSnap != null ->
                             "DTF ${primaryAiSnap.dtf.bias.label} · ETF ${primaryAiSnap.etf.bias.label} · CETF ${primaryAiSnap.cetf.bias.label} — ${primaryAiSnap.summaryExplanation.ifBlank { primaryAiSnap.decision.label }}"
                         state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true) && !state.aiSmcError.isNullOrBlank() ->
-                            "Open Chart AI (Key #1): ${state.aiSmcError}"
+                            "Open Chart SMC: ${state.aiSmcError}"
                         else ->
-                            "Open Chart (${state.selectedSymbol}) to run Key #1 AI, or scan watchlist with Keyless Gemini."
+                            "Open Chart (${state.selectedSymbol}) to view SMC structure, or scan watchlist for signals."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
@@ -516,7 +516,7 @@ fun DashboardScreen(
                 if (isKey1Source) {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "Key #1 SMC Analysis only (no Entry/SL/TP). Confirmed Entry/SL/TP signals come exclusively from Watchlist AI.",
+                        "SMC Engine analysis only (no Entry/SL/TP). Confirmed Entry/SL/TP signals come exclusively from Watchlist AI.",
                         style = MaterialTheme.typography.labelSmall,
                         color = CyanInfo
                     )

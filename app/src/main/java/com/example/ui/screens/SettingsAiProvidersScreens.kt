@@ -100,8 +100,8 @@ fun AiProvidersScreen(
     ) {
         item {
             SectionHeader(
-                "3-Gemini AI Architecture",
-                "Watchlist Scanner uses keyless Firebase AI Logic. Open Chart Analysis (Key #1) and Chart Drawings (Key #2) use separate keys encrypted on-device with Android Keystore."
+                "AI Architecture & Backup Failover",
+                "Watchlist Monitor uses primary Keyless Firebase AI with Custom Gemini Key #1 & Key #2 as intelligent backup failovers when in cooldown. Open Chart analysis & drawings run directly via the local SMC Engine."
             )
         }
         if (geminiWatchlistCfg != null) {

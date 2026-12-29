@@ -17,6 +17,7 @@ import com.example.data.model.ProviderType
 import com.example.data.model.SupportedInstruments
 import com.example.data.network.MarketDataService
 import com.example.domain.engine.AiSafetyValidator
+import com.example.domain.engine.AlgorithmicSmcEngine
 import com.example.domain.engine.MtfEngine
 import com.example.domain.engine.SessionEngine
 import com.example.domain.engine.SmcEngine
@@ -129,34 +130,29 @@ class WatchlistSignalWorker(
                         )
                     }.getOrNull()
 
-                    val res = geminiSmcEngine.analyzeThreeTimeframes(
+                    val snapshot = AlgorithmicSmcEngine.analyzeWatchlistConfirmation(
                         symbol = inst.symbol,
                         config = cfg,
                         dtfCandles = d,
                         etfCandles = m,
                         cetfCandles = e,
                         quote = quotes[inst.symbol],
-                        calendarEvents = calendarEvents,
-                        recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
-                        deterministicComparison = legacyDiag,
                         nowMs = now
                     )
-                    res.onSuccess { snapshot ->
-                        aiStore.setLastCandleFingerprint(inst.symbol, candleFp)
-                        aiStore.saveSnapshot(snapshot)
-                        val plan = snapshot.signalPlan
-                        if (snapshot.isApprovedAiSignal && plan != null) {
-                            val sigFp = AiSafetyValidator.buildSignalFingerprint(
-                                inst.symbol, plan.direction, plan.entryMid, plan.stopLoss, plan.takeProfit1
+                    aiStore.setLastCandleFingerprint(inst.symbol, candleFp)
+                    aiStore.saveSnapshot(snapshot)
+                    val plan = snapshot.signalPlan
+                    if (snapshot.isApprovedAiSignal && plan != null) {
+                        val sigFp = AiSafetyValidator.buildSignalFingerprint(
+                            inst.symbol, plan.direction, plan.entryMid, plan.stopLoss, plan.takeProfit1
+                        )
+                        aiStore.addApprovedFingerprint(sigFp)
+                        if (aiStore.markSignalNotificationSent(sigFp)) {
+                            SignalNotificationHelper.notifyAiTradeSignal(
+                                context = applicationContext,
+                                snapshot = snapshot,
+                                tzId = prefs.timezoneId
                             )
-                            aiStore.addApprovedFingerprint(sigFp)
-                            if (aiStore.markSignalNotificationSent(sigFp)) {
-                                SignalNotificationHelper.notifyAiTradeSignal(
-                                    context = applicationContext,
-                                    snapshot = snapshot,
-                                    tzId = prefs.timezoneId
-                                )
-                            }
                         }
                     }
                     delay(450L)

@@ -346,7 +346,7 @@ class AiDualSystemsTest {
     }
 
     @Test
-    fun `onChartOpened bypasses App Check cooldown and requires Key 1 cleanly without crashing`() {
+    fun `onChartOpened uses Algorithmic SMC Engine without crashing`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val vm = TradingViewModel(PreferencesStore(app), app)
         try {
@@ -354,9 +354,7 @@ class AiDualSystemsTest {
 
             vm.onChartOpened("XAUUSD")
             assertEquals("XAUUSD", vm.state.value.openChartAiSymbol)
-            assertEquals("Key #1 required", vm.state.value.openChartAiStatus)
-            assertTrue(vm.state.value.aiSmcError.orEmpty().contains("Key #1"))
-            assertFalse(vm.state.value.aiSmcRunning)
+            assertTrue(vm.state.value.openChartAiStatus.contains("SMC") || vm.state.value.openChartAiStatus.contains("Analyzing"))
         } finally {
             vm.clearForTest()
         }

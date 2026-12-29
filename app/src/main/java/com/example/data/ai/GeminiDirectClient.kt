@@ -228,6 +228,95 @@ class GeminiDirectClient(
         }
     }
 
+    suspend fun analyzeWatchlistSignal(
+        apiKey: String,
+        modelId: String,
+        symbol: String,
+        config: MtfConfig,
+        dtfCandles: List<Candle>,
+        etfCandles: List<Candle>,
+        cetfCandles: List<Candle>,
+        quote: MarketQuote? = null,
+        calendarEvents: List<EconomicEvent> = emptyList(),
+        recentApprovedFingerprints: Set<String> = emptySet(),
+        deterministicComparison: MtfAnalysisResult? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Result<AiSmcAnalysisSnapshot> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("Backup Gemini API key is empty"))
+        }
+        val safeModel = GeminiKeyStore.normalizeModelId(modelId)
+        val dtfClosed = dtfCandles.filter { it.closed }.ifEmpty { dtfCandles.dropLast(1) }
+        val etfClosed = etfCandles.filter { it.closed }.ifEmpty { etfCandles.dropLast(1) }
+        val cetfClosed = cetfCandles.filter { it.closed }.ifEmpty { cetfCandles.dropLast(1) }
+        val candleFp = GeminiSmcEngine.buildCandleCloseFingerprint(symbol, config, dtfClosed, etfClosed, cetfClosed)
+
+        val prompt = buildAnalysisPrompt(
+            symbol = symbol,
+            config = config,
+            fullDtfClosed = dtfClosed,
+            fullEtfClosed = etfClosed,
+            fullCetfClosed = cetfClosed,
+            quote = quote,
+            calendarEvents = calendarEvents,
+            nowMs = nowMs
+        )
+
+        val watchlistInstruction = """
+        You are the Watchlist SMC Confirmation Engine for $symbol.
+        Analyze closed candles across DTF (${config.directionTf.code}), ETF (${config.middleTf.code}), and CETF (${config.entryTf.code}).
+        If DTF and ETF are aligned in bias, and CETF provides entry confirmation (CHOCH/BOS), emit BUY or SELL with trade_plan containing:
+        - entryLow, entryHigh, entryMid
+        - stopLoss (placed beyond invalidating swing/OB)
+        - takeProfit1 (minimum 1:2 Risk-Reward)
+        - takeProfit2 (minimum 1:3.5 Risk-Reward)
+        - invalidationCondition
+        If timeframes conflict or confirmation is missing, return decision=WAIT without trade_plan.
+        Return strictly JSON with keys: decision, confidence, summaryExplanation, supportingEvidence, conflictingEvidence, missingConfirmations, invalidatingConditions, trade_plan, direction_timeframe, entry_timeframe, confirmation_entry_timeframe.
+        """.trimIndent()
+
+        val requestJson = buildGeminiBody(
+            systemInstruction = watchlistInstruction,
+            userPrompt = prompt,
+            maxOutputTokens = 4096
+        )
+
+        try {
+            val req = buildGenerateRequest(cleanKey, safeModel, requestJson)
+            httpClient.newCall(req).execute().use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(formatHttpError(resp.code, rawBody, cleanKey)))
+                }
+                val text = extractGeminiText(rawBody)
+                    ?: return@withContext Result.failure(IllegalStateException("Gemini returned empty text"))
+                val cleanJson = stripMarkdownFences(text)
+                val snap = parseWatchlistSignalResponse(
+                    jsonText = cleanJson,
+                    symbol = symbol,
+                    config = config,
+                    modelName = safeModel,
+                    candleFingerprint = candleFp,
+                    dtfCandles = dtfClosed,
+                    etfCandles = etfClosed,
+                    cetfCandles = cetfClosed,
+                    quote = quote,
+                    recentApprovedFingerprints = recentApprovedFingerprints,
+                    deterministicComparison = deterministicComparison,
+                    nowMs = nowMs
+                )
+                Result.success(snap)
+            }
+        } catch (e: Exception) {
+            Result.failure(
+                IllegalStateException(
+                    SecretRedactor.sanitize(e.localizedMessage ?: "Backup Gemini analysis failed.", cleanKey)
+                )
+            )
+        }
+    }
+
     suspend fun generateChartDrawings(
         apiKey: String,
         modelId: String,
@@ -439,6 +528,163 @@ class GeminiDirectClient(
             safetyValidation = validation,
             comparison = comparison,
             lifecycleStatus = AiSignalLifecycleStatus.WAITING_FOR_ENTRY
+        )
+    }
+
+    internal fun parseWatchlistSignalResponse(
+        jsonText: String,
+        symbol: String,
+        config: MtfConfig,
+        modelName: String,
+        candleFingerprint: String,
+        dtfCandles: List<Candle>,
+        etfCandles: List<Candle>,
+        cetfCandles: List<Candle>,
+        quote: MarketQuote?,
+        recentApprovedFingerprints: Set<String>,
+        deterministicComparison: MtfAnalysisResult?,
+        nowMs: Long
+    ): AiSmcAnalysisSnapshot {
+        val root = JSONObject(jsonText)
+        val parseTf: (String, TimeframeRole, String) -> AiTimeframeAnalysis = { key, role, tf ->
+            val obj = root.optJSONObject(key) ?: JSONObject()
+            val bias = runCatching {
+                MarketBias.valueOf(obj.optString("bias", "UNCLEAR").trim().uppercase())
+            }.getOrDefault(MarketBias.UNCLEAR)
+            AiTimeframeAnalysis(
+                role = role,
+                timeframe = tf,
+                bias = bias,
+                structureSummary = obj.optString("structureSummary"),
+                keyEvidence = jsonStringList(obj.optJSONArray("keyEvidence")),
+                annotations = emptyList()
+            )
+        }
+
+        val dtf = parseTf("direction_timeframe", TimeframeRole.DTF, config.directionTf.code)
+        val etf = parseTf("entry_timeframe", TimeframeRole.ETF, config.middleTf.code)
+        val cetf = parseTf("confirmation_entry_timeframe", TimeframeRole.CETF, config.entryTf.code)
+
+        val rawDecision = AiDecision.fromRaw(root.optString("decision", "NO_TRADE"))
+        val aligned = (dtf.bias == MarketBias.BULLISH && etf.bias == MarketBias.BULLISH && (cetf.bias == MarketBias.BULLISH || rawDecision == AiDecision.BUY)) ||
+            (dtf.bias == MarketBias.BEARISH && etf.bias == MarketBias.BEARISH && (cetf.bias == MarketBias.BEARISH || rawDecision == AiDecision.SELL))
+        val decision = if (aligned && rawDecision.isActionable) rawDecision else AiDecision.WAIT
+
+        val confidence = root.optString("confidence", "Moderate")
+        val summary = root.optString("summaryExplanation")
+        val supporting = jsonStringList(root.optJSONArray("supportingEvidence"))
+        val conflicting = jsonStringList(root.optJSONArray("conflictingEvidence"))
+        val missing = jsonStringList(root.optJSONArray("missingConfirmations"))
+        val invalidations = jsonStringList(root.optJSONArray("invalidatingConditions"))
+
+        val tpObj = root.optJSONObject("trade_plan")
+        val rawEntryLow = tpObj?.optPositiveDouble("entryLow")
+        val rawEntryHigh = tpObj?.optPositiveDouble("entryHigh")
+        val rawEntryMid = tpObj?.optPositiveDouble("entryMid")
+        val rawSl = tpObj?.optPositiveDouble("stopLoss")
+        val rawTp1 = tpObj?.optPositiveDouble("takeProfit1")
+        val rawTp2 = tpObj?.optPositiveDouble("takeProfit2")
+        val invalidCond = tpObj?.optString("invalidationCondition").orEmpty()
+            .ifBlank { invalidations.firstOrNull().orEmpty() }
+
+        val currentPrice = quote?.price ?: cetfCandles.lastOrNull()?.close ?: 1.0
+        val entryMidCandidate = rawEntryMid ?: currentPrice
+        val fp = if (decision.isActionable && rawSl != null && rawTp1 != null) {
+            AiSafetyValidator.buildSignalFingerprint(symbol, decision, entryMidCandidate, rawSl, rawTp1)
+        } else ""
+
+        val expiresAtMs = nowMs + AiSafetyValidator.DEFAULT_SIGNAL_EXPIRY_MS
+        val validation = AiSafetyValidator.validate(
+            symbol = symbol,
+            config = config,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            decision = decision,
+            dtfBias = dtf.bias,
+            etfBias = etf.bias,
+            cetfBias = cetf.bias,
+            entryLow = rawEntryLow ?: entryMidCandidate,
+            entryHigh = rawEntryHigh ?: entryMidCandidate,
+            entryMid = entryMidCandidate,
+            stopLoss = rawSl,
+            takeProfit1 = rawTp1,
+            takeProfit2 = rawTp2,
+            annotations = emptyList(),
+            quote = quote,
+            isAiGenerated = true,
+            minRiskReward = config.minRiskReward,
+            nowMs = nowMs,
+            recentApprovedFingerprints = recentApprovedFingerprints,
+            candidateFingerprint = fp,
+            expiresAtMs = expiresAtMs
+        )
+
+        val signalPlan = if (decision.isActionable && rawSl != null && rawTp1 != null && rawTp2 != null) {
+            AiSignalPlan(
+                symbol = symbol,
+                direction = decision,
+                entryLow = rawEntryLow ?: entryMidCandidate,
+                entryHigh = rawEntryHigh ?: entryMidCandidate,
+                entryMid = entryMidCandidate,
+                stopLoss = rawSl,
+                takeProfit1 = rawTp1,
+                takeProfit2 = rawTp2,
+                calculatedRrTp1 = validation.calculatedRrTp1 ?: 2.0,
+                calculatedRrTp2 = validation.calculatedRrTp2 ?: 3.5,
+                invalidationCondition = invalidCond,
+                supportingEvidence = supporting,
+                conflictingEvidence = conflicting,
+                missingConfirmations = missing,
+                confidence = confidence,
+                explanation = summary
+            )
+        } else null
+
+        return AiSmcAnalysisSnapshot(
+            id = "gemini_backup_${System.currentTimeMillis()}",
+            symbol = symbol.uppercase(),
+            generatedAtMs = nowMs,
+            expiresAtMs = expiresAtMs,
+            candleFingerprint = candleFingerprint,
+            isAiGenerated = true,
+            providerLabel = "Backup AI ($modelName)",
+            modelName = modelName,
+            dtf = dtf,
+            etf = etf,
+            cetf = cetf,
+            decision = decision,
+            confidence = confidence,
+            summaryExplanation = summary,
+            supportingEvidence = supporting,
+            conflictingEvidence = conflicting,
+            missingConfirmations = missing,
+            invalidatingConditions = invalidations,
+            signalPlan = signalPlan,
+            safetyValidation = validation,
+            comparison = deterministicComparison?.let { det ->
+                val detBias = det.directionAnalysis.bias
+                val agrees = when (decision) {
+                    AiDecision.BUY -> detBias == MarketBias.BULLISH
+                    AiDecision.SELL -> detBias == MarketBias.BEARISH
+                    AiDecision.WAIT, AiDecision.NO_TRADE -> !det.status.name.equals("CONFIRMED", ignoreCase = true)
+                }
+                EngineComparison(
+                    deterministicBias = detBias,
+                    deterministicStatus = det.status,
+                    agreesWithAi = agrees,
+                    note = if (agrees) {
+                        "Diagnostic engine agrees (DTF ${detBias.label}, ${det.status.label})."
+                    } else {
+                        "Diagnostic SmcEngine/MtfEngine differs (DTF ${detBias.label}, ${det.status.label})."
+                    }
+                )
+            },
+            lifecycleStatus = if (validation.approved && signalPlan != null) {
+                AiSignalLifecycleStatus.WAITING_FOR_ENTRY
+            } else {
+                AiSignalLifecycleStatus.REJECTED
+            }
         )
     }
 

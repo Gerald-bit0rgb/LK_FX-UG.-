@@ -306,8 +306,8 @@ fun ScannerSignalsScreen(
             HorizontalDivider(color = ObsidianBorder)
             Spacer(Modifier.height(4.dp))
             SectionHeader(
-                title = "Diagnostic Market Screener (Reference Only)",
-                subtitle = "DTF→ETF→CETF (${state.mtfConfig.directionTf.code}→${state.mtfConfig.middleTf.code}→${state.mtfConfig.entryTf.code}) technical pre-filter · AI holds final signal authority"
+                title = "Coded SMC Market Screener",
+                subtitle = "Coded SMC system scans pairs for DTF & ETF bias alignment (${state.mtfConfig.directionTf.code}==${state.mtfConfig.middleTf.code}), automatically adds aligned pairs to Watchlist, and monitors CETF (${state.mtfConfig.entryTf.code}) for confirmed Entry/SL/TP signals."
             )
             Spacer(Modifier.height(10.dp))
             com.example.ui.components.SignalTimeframeSelectorCard(
@@ -326,14 +326,14 @@ fun ScannerSignalsScreen(
             ) {
                 Icon(Icons.Outlined.Refresh, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text(if (state.scannerLoading) "Scanning markets..." else "Scan All Live Markets")
+                Text(if (state.scannerLoading) "Scanning & Sending Aligned Pairs..." else "Scan Markets & Send Aligned Pairs to Watchlist")
             }
         }
 
-        // Active Open Chart AI Card (Key #1 SMC Analysis Only — never issues Entry/SL/TP)
+        // Active Open Chart SMC Card (Local SMC Analysis Only — never issues Entry/SL/TP)
         val activeOpenAiSnap = state.openChartSnapshotsBySymbol[state.selectedSymbol.uppercase()]
             ?: state.aiSmcSnapshot?.takeIf {
-                it.symbol.equals(state.selectedSymbol, ignoreCase = true) && it.isOpenChartKey1Snapshot
+                it.symbol.equals(state.selectedSymbol, ignoreCase = true)
             }
         item(key = "active_chart_signal") {
             val border = when (activeOpenAiSnap?.decision) {
@@ -352,7 +352,7 @@ fun ScannerSignalsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "OPEN CHART AI (KEY #1 · SMC ONLY) · ${state.selectedSymbol}",
+                            "OPEN CHART SMC ENGINE · ${state.selectedSymbol}",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                             color = EmeraldPrimary
                         )

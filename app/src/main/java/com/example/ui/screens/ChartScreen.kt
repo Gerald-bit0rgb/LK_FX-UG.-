@@ -444,13 +444,11 @@ fun ChartScreen(
                     }
                     Text(
                         text = when {
-                            isOpenChartAiBusy -> "AI ${state.selectedSymbol}: ${state.openChartAiStatus}"
-                            openChartAiSnap != null && hasKey2Drawings ->
-                                "Key #1: ${openChartAiSnap.decision.label} SMC · ${openChartAiSnap.dtf.timeframe}/${openChartAiSnap.etf.timeframe}/${openChartAiSnap.cetf.timeframe} · Key #2: ${openChartAiSnap.allAnnotations.size} marks"
+                            isOpenChartAiBusy -> "SMC ${state.selectedSymbol}: ${state.openChartAiStatus}"
                             openChartAiSnap != null ->
-                                "Key #1: ${openChartAiSnap.decision.label} SMC · ${openChartAiSnap.dtf.timeframe}/${openChartAiSnap.etf.timeframe}/${openChartAiSnap.cetf.timeframe} · Drawings OFF (no Key #2)"
-                            !aiErr.isNullOrBlank() -> "Key #1 unavailable"
-                            else -> "AI: ${state.openChartAiStatus}"
+                                "SMC Engine: ${openChartAiSnap.decision.label} · ${openChartAiSnap.dtf.timeframe}/${openChartAiSnap.etf.timeframe}/${openChartAiSnap.cetf.timeframe} · ${openChartAiSnap.allAnnotations.size} marks"
+                            !aiErr.isNullOrBlank() -> "SMC unavailable: $aiErr"
+                            else -> "SMC: ${state.openChartAiStatus}"
                         },
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = aiAccent,
@@ -537,7 +535,7 @@ fun ChartScreen(
                         )
                     }
                     Text(
-                        text = "Key #1 & Key #2 show SMC structure and chart drawings only. Confirmed Entry/SL/TP signals come exclusively from Watchlist AI.",
+                        text = "SMC Engine plots pure market structure and on-chart drawings. Confirmed Entry/SL/TP signals come exclusively from Watchlist AI.",
                         style = MaterialTheme.typography.labelSmall,
                         color = CyanInfo,
                         modifier = Modifier.padding(bottom = 4.dp)

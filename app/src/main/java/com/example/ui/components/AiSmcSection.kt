@@ -92,15 +92,15 @@ fun AiSmcPrimaryCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Outlined.AutoAwesome, contentDescription = "Open Chart Analysis (Key #1) & Drawings (Key #2)", tint = VioletAi)
+                Icon(Icons.Outlined.AutoAwesome, contentDescription = "Open Chart SMC Engine", tint = VioletAi)
                 Column {
                     Text(
-                        "Open Chart AI (Key #1 + Key #2)",
+                        "Open Chart SMC Engine",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
                     )
                     Text(
                         if (activeSnap != null) "${activeSnap.modelName} · ${TimeUtils.formatTimeOnly(activeSnap.generatedAtMs, tzId)}"
-                        else "DTF → ETF → CETF · Key #1 Analysis · Key #2 Drawings",
+                        else "DTF → ETF → CETF · Algorithmic SMC Structure & Drawings",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextTertiary
                     )
@@ -209,18 +209,18 @@ fun AiSmcPrimaryCard(
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = "OPEN CHART SMC SCOPE (KEY #1 + KEY #2)",
+                        text = "OPEN CHART SMC SCOPE",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = CyanInfo
                     )
                 }
                 Text(
-                    "• Key #1 analyzes DTF/ETF/CETF structure, liquidity, sweeps, OBs & FVGs without Entry/SL/TP.",
+                    "• Algorithmic SMC engine analyzes DTF/ETF/CETF structure, swings, BOS/CHOCH, OBs & FVGs without Entry/SL/TP.",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )
                 Text(
-                    "• Key #2 plots ${activeSnap.allAnnotations.size} grounded SMC annotation(s) without Entry/SL/TP chart lines.",
+                    "• Plots ${activeSnap.allAnnotations.size} grounded SMC annotation(s) directly on the chart without Entry/SL/TP chart lines.",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )
