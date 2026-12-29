@@ -1194,6 +1194,10 @@ class TradingViewModel(
         viewModelScope.launch { preferencesStore.setNotificationsEnabled(enabled) }
     }
 
+    fun updateBackgroundMonitorEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesStore.setBackgroundMonitorEnabled(enabled) }
+    }
+
     fun saveTauricProvider(slot: AiProviderSlot, baseUrl: String, modelId: String, sessionKey: String, enabled: Boolean) {
         viewModelScope.launch {
             preferencesStore.saveTauricEndpoint(slot, baseUrl, modelId, enabled)

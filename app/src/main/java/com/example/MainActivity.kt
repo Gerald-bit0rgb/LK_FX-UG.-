@@ -73,6 +73,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.core.FormatUtils
+import com.example.core.MarketMonitorService
 import com.example.core.SignalNotificationHelper
 import com.example.core.WatchlistSignalWorker
 import com.example.core.configureAppCheck
@@ -359,7 +360,15 @@ private fun AuthenticatedTerminal(
         }
     }
 
-    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted && prefs.notificationsEnabled && prefs.backgroundMonitorEnabled) {
+            val activeAlerts = (alertsState as? DataUiState.Success)?.data?.any { it.status == "ACTIVE" } == true
+            val openTrades = (tradesState as? DataUiState.Success)?.data?.any { it.status == "OPEN" } == true
+            if (prefs.watchlistSymbols.isNotEmpty() || activeAlerts || openTrades) {
+                MarketMonitorService.start(context)
+            }
+        }
+    }
     val handleToggleWatchlist: (String) -> Unit = { sym ->
         val adding = sym !in prefs.watchlistSymbols
         tradingVm.toggleWatchlist(sym)
@@ -387,14 +396,32 @@ private fun AuthenticatedTerminal(
         }
     }
 
-    // Schedule / cancel WorkManager background monitor whenever notifications, watchlist, or active alerts change
-    LaunchedEffect(prefs.notificationsEnabled, prefs.watchlistSymbols, guestAlerts) {
+    // Schedule / cancel WorkManager background monitor & continuous Foreground Sentinel Service
+    LaunchedEffect(
+        prefs.notificationsEnabled,
+        prefs.backgroundMonitorEnabled,
+        prefs.watchlistSymbols,
+        alertsState,
+        tradesState
+    ) {
+        val activeAlerts = (alertsState as? DataUiState.Success)?.data?.any { it.status == "ACTIVE" } == true
+        val openTrades = (tradesState as? DataUiState.Success)?.data?.any { it.status == "OPEN" } == true
+        val hasTargets = prefs.watchlistSymbols.isNotEmpty() || activeAlerts || openTrades
+
         WatchlistSignalWorker.syncSchedule(
             context = context,
             enabled = prefs.notificationsEnabled,
             hasWatchlist = prefs.watchlistSymbols.isNotEmpty(),
-            hasActiveAlerts = isGuest && guestAlerts.any { it.status == "ACTIVE" }
+            hasActiveAlerts = isGuest && activeAlerts
         )
+
+        if (prefs.notificationsEnabled && prefs.backgroundMonitorEnabled && hasTargets &&
+            SignalNotificationHelper.hasNotificationPermission(context)
+        ) {
+            MarketMonitorService.start(context)
+        } else if (!prefs.notificationsEnabled || !prefs.backgroundMonitorEnabled || !hasTargets) {
+            MarketMonitorService.stop(context)
+        }
     }
 
     // Dispatch device notifications + in-app alert banner whenever a watched pair triggers a BUY/SELL signal
@@ -775,6 +802,14 @@ private fun AuthenticatedTerminal(
                     onRiskDefaultsChange = { b, r, rr -> tradingVm.updateRiskDefaults(b, r, rr) },
                     onSmcConfigChange = { ext, intB, bm -> tradingVm.updateSmcConfig(ext, intB, bm) },
                     onNotificationsToggle = { tradingVm.updateNotificationsEnabled(it) },
+                    onBackgroundMonitorToggle = { enabled ->
+                        tradingVm.updateBackgroundMonitorEnabled(enabled)
+                        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            !SignalNotificationHelper.hasNotificationPermission(context)
+                        ) {
+                            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    },
                     onSignOut = {
                         credentialManager?.let { cm -> signOutUser(cm, scope) } ?: onRequestSignIn()
                     }

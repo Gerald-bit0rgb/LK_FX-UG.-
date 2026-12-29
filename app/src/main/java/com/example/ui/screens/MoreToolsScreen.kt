@@ -104,6 +104,7 @@ fun MoreToolsHubScreen(
     onRiskDefaultsChange: (Double, Double, Double) -> Unit = { _, _, _ -> },
     onSmcConfigChange: (Int, Int, BreakMethod) -> Unit,
     onNotificationsToggle: (Boolean) -> Unit,
+    onBackgroundMonitorToggle: (Boolean) -> Unit = {},
     onSignOut: () -> Unit,
     isGuest: Boolean = false,
     onSignInRequest: () -> Unit = {}
@@ -187,6 +188,7 @@ fun MoreToolsHubScreen(
                     onRiskDefaultsChange = onRiskDefaultsChange,
                     onSmcConfigChange = onSmcConfigChange,
                     onNotificationsToggle = onNotificationsToggle,
+                    onBackgroundMonitorToggle = onBackgroundMonitorToggle,
                     onSignOut = onSignOut,
                     onSignInRequest = onSignInRequest
                 )

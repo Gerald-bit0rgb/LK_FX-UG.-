@@ -42,6 +42,10 @@ object SignalNotificationHelper {
     const val CHANNEL_LIFECYCLE_NAME = "Trade Lifecycle & Journal"
     const val CHANNEL_LIFECYCLE_DESC = "Trade milestones, TP/SL target updates, and open journal trade tracking."
 
+    const val CHANNEL_SENTINEL = "lkfx_chan_market_monitor"
+    const val CHANNEL_SENTINEL_NAME = "Live Market Sentinel (Background)"
+    const val CHANNEL_SENTINEL_DESC = "Ongoing background monitor that keeps market analysis running and sends instant notifications when your phone is locked or you switch apps."
+
     const val EXTRA_NAV_SYMBOL = "extra_nav_symbol"
     const val EXTRA_NAV_TAB = "extra_nav_tab"
 
@@ -131,7 +135,45 @@ object SignalNotificationHelper {
                 }
                 mgr.createNotificationChannel(c)
             }
+
+            if (mgr.getNotificationChannel(CHANNEL_SENTINEL) == null) {
+                val c = NotificationChannel(CHANNEL_SENTINEL, CHANNEL_SENTINEL_NAME, NotificationManager.IMPORTANCE_LOW).apply {
+                    description = CHANNEL_SENTINEL_DESC
+                    setShowBadge(false)
+                }
+                mgr.createNotificationChannel(c)
+            }
         }
+    }
+
+    fun buildSentinelNotification(
+        context: Context,
+        statusText: String,
+        activePairsCount: Int
+    ): android.app.Notification {
+        ensureChannel(context)
+        val pendingIntent = buildTapIntent(context, "", 9001)
+
+        val stopIntent = Intent(context, MarketMonitorService::class.java).apply {
+            action = MarketMonitorService.ACTION_STOP
+        }
+        val stopPending = PendingIntent.getService(
+            context,
+            9002,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(context, CHANNEL_SENTINEL)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("LK_FX Sentinel · Active")
+            .setContentText(statusText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$statusText\nBackground monitoring active for $activePairsCount instrument(s)."))
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(true)
+            .setContentIntent(pendingIntent)
+            .addAction(android.R.drawable.ic_media_pause, "Pause", stopPending)
+            .build()
     }
 
     fun notifyTradeSignal(

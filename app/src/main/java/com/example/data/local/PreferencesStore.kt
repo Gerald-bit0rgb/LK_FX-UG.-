@@ -48,6 +48,7 @@ data class AppPreferences(
     val smcConfig: SmcConfig = SmcConfig(),
     val mtfConfig: MtfConfig = MtfConfig(),
     val notificationsEnabled: Boolean = true,
+    val backgroundMonitorEnabled: Boolean = true,
     val watchlistSymbols: Set<String> = emptySet()
 )
 
@@ -59,6 +60,7 @@ class PreferencesStore(private val context: Context) {
         val RISK_PCT = doublePreferencesKey("risk_percent")
         val MIN_RR = doublePreferencesKey("min_rr")
         val NOTIFS = booleanPreferencesKey("notifications_enabled")
+        val BG_MONITOR = booleanPreferencesKey("background_monitor_enabled")
         val WATCHLIST = stringSetPreferencesKey("signal_watchlist")
         val GUEST_DRAWINGS = stringPreferencesKey("guest_drawings_json")
         val GUEST_TRADES = stringPreferencesKey("guest_trades_json")
@@ -104,6 +106,7 @@ class PreferencesStore(private val context: Context) {
             riskPercent = p[Keys.RISK_PCT] ?: 1.0,
             minRiskReward = minRrVal,
             notificationsEnabled = p[Keys.NOTIFS] ?: true,
+            backgroundMonitorEnabled = p[Keys.BG_MONITOR] ?: true,
             watchlistSymbols = p[Keys.WATCHLIST] ?: emptySet(),
             overlays = ChartOverlaySettings(
                 showVolume = p[Keys.OV_VOL] ?: true,
@@ -174,6 +177,10 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setNotificationsEnabled(enabled: Boolean) {
         context.lkfxDataStore.edit { it[Keys.NOTIFS] = enabled }
+    }
+
+    suspend fun setBackgroundMonitorEnabled(enabled: Boolean) {
+        context.lkfxDataStore.edit { it[Keys.BG_MONITOR] = enabled }
     }
 
     suspend fun toggleWatchlistSymbol(symbol: String): Boolean {

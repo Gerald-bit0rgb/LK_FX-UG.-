@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -8,16 +9,25 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.BatteryChargingFull
+import androidx.compose.material.icons.outlined.Sensors
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.MarketMonitorService
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -28,6 +38,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -170,6 +181,46 @@ private fun TauricConfigCard(
             StatusPill(cfg.lastStatus.label.uppercase(), statusColor, statusBg)
         }
         Spacer(Modifier.height(8.dp))
+        Text("1-Tap Provider Presets:", style = MaterialTheme.typography.labelSmall, color = TextTertiary)
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            FilterChip(
+                selected = baseUrl == "https://openrouter.ai/api/v1",
+                onClick = {
+                    baseUrl = "https://openrouter.ai/api/v1"
+                    modelId = "deepseek/deepseek-chat"
+                },
+                label = { Text("OpenRouter", style = MaterialTheme.typography.labelSmall) }
+            )
+            FilterChip(
+                selected = baseUrl == "https://api.deepseek.com",
+                onClick = {
+                    baseUrl = "https://api.deepseek.com"
+                    modelId = "deepseek-chat"
+                },
+                label = { Text("DeepSeek", style = MaterialTheme.typography.labelSmall) }
+            )
+            FilterChip(
+                selected = baseUrl == "https://api.groq.com/openai/v1",
+                onClick = {
+                    baseUrl = "https://api.groq.com/openai/v1"
+                    modelId = "llama-3.3-70b-versatile"
+                },
+                label = { Text("Groq", style = MaterialTheme.typography.labelSmall) }
+            )
+            FilterChip(
+                selected = baseUrl == "https://api.openai.com/v1",
+                onClick = {
+                    baseUrl = "https://api.openai.com/v1"
+                    modelId = "gpt-4o-mini"
+                },
+                label = { Text("OpenAI", style = MaterialTheme.typography.labelSmall) }
+            )
+        }
+        Spacer(Modifier.height(8.dp))
         OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, label = { Text("HTTPS Base URL (OpenAI-compatible)") }, modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(6.dp))
         OutlinedTextField(value = modelId, onValueChange = { modelId = it }, label = { Text("Model Identifier") }, modifier = Modifier.fillMaxWidth())
@@ -221,6 +272,7 @@ fun SettingsProfileScreen(
     onRiskDefaultsChange: (balance: Double, riskPct: Double, minRr: Double) -> Unit = { _, _, _ -> },
     onSmcConfigChange: (extBars: Int, intBars: Int, method: BreakMethod) -> Unit,
     onNotificationsToggle: (Boolean) -> Unit,
+    onBackgroundMonitorToggle: (Boolean) -> Unit = {},
     onSignOut: () -> Unit,
     onSignInRequest: () -> Unit = {}
 ) {
@@ -519,6 +571,110 @@ fun SettingsProfileScreen(
                     Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text("Manage Categories in Android App Info")
+                }
+            }
+        }
+
+        item {
+            val context = LocalContext.current
+            val lifecycleOwner = LocalLifecycleOwner.current
+            val isSentinelRunning by MarketMonitorService.isRunning.collectAsStateWithLifecycle()
+            val lastSentinelStatus by MarketMonitorService.lastStatus.collectAsStateWithLifecycle()
+            var batteryIgnored by remember { mutableStateOf(MarketMonitorService.isBatteryOptimizationIgnored(context)) }
+            DisposableEffect(lifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        batteryIgnored = MarketMonitorService.isBatteryOptimizationIgnored(context)
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+
+            TerminalCard(
+                borderColor = if (isSentinelRunning && prefs.backgroundMonitorEnabled) EmeraldPrimary.copy(alpha = 0.5f) else ObsidianSurfaceVariant
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Outlined.Sensors, contentDescription = null, tint = if (isSentinelRunning) EmeraldPrimary else TextSecondary)
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text("Background Market Sentinel", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                            Text("Continuous SMC analysis on locked screen & app switch", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                        }
+                    }
+                    Switch(
+                        checked = prefs.backgroundMonitorEnabled && prefs.notificationsEnabled,
+                        onCheckedChange = { onBackgroundMonitorToggle(it) }
+                    )
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Sentinel Service Status", style = MaterialTheme.typography.labelSmall, color = TextTertiary)
+                    StatusPill(
+                        text = if (isSentinelRunning) "RUNNING IN BACKGROUND" else "IDLE / PAUSED",
+                        color = if (isSentinelRunning) BullishGreen else TextSecondary,
+                        backgroundColor = if (isSentinelRunning) BullishGreenMuted else ObsidianSurfaceVariant,
+                        showDot = isSentinelRunning
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    lastSentinelStatus,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isSentinelRunning) MaterialTheme.colorScheme.onSurface else TextSecondary
+                )
+
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.BatteryChargingFull, contentDescription = null, tint = if (batteryIgnored) BullishGreen else AmberWarn, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Lock Screen Battery Saver", style = MaterialTheme.typography.labelSmall, color = TextTertiary)
+                    }
+                    StatusPill(
+                        text = if (batteryIgnored) "UNRESTRICTED" else "OPTIMIZED (CAN SLEEP)",
+                        color = if (batteryIgnored) BullishGreen else AmberWarn,
+                        backgroundColor = if (batteryIgnored) BullishGreenMuted else AmberContainer,
+                        showDot = batteryIgnored
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (batteryIgnored) {
+                        "Unrestricted battery active. Android OEM battery saver will not freeze network or pause SMC analysis when your phone is locked."
+                    } else {
+                        "Android may suspend network & CPU when phone is locked. Allow unrestricted background battery to ensure zero missed trade signals."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+
+                if (!batteryIgnored) {
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            MarketMonitorService.requestIgnoreBatteryOptimizations(context)
+                            batteryIgnored = MarketMonitorService.isBatteryOptimizationIgnored(context)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = AmberWarn, contentColor = ObsidianSurfaceVariant),
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) {
+                        Text("Allow Unrestricted Background Running")
+                    }
                 }
             }
         }
