@@ -206,11 +206,11 @@ class GeminiKeyStore(
 
     companion object {
         const val PREFS_NAME = "lkfx_gemini_secure_keys"
-        const val DEFAULT_MODEL_ID = "gemini-2.5-flash"
+        const val DEFAULT_MODEL_ID = "gemini-3.5-flash-lite"
         val SUPPORTED_MODEL_OPTIONS = listOf(
+            "gemini-3.5-flash-lite",
             "gemini-2.5-flash",
-            "gemini-2.5-pro",
-            "gemini-2.5-flash-lite"
+            "gemini-2.5-pro"
         )
 
         private val SAFE_MODEL_REGEX = Regex("^[a-zA-Z0-9._-]+$")
