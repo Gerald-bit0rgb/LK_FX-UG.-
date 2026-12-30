@@ -58,6 +58,8 @@ import com.example.core.verifyAppCheckToken
 import com.example.data.ai.CustomGeminiUiState
 import com.example.data.ai.GeminiJobRole
 import com.example.data.ai.GeminiKeyStore
+import com.example.data.ai.OpenAiUiState
+import com.example.data.ai.OpenAiKeyStore
 import com.example.data.local.AppPreferences
 import com.example.data.model.AiConnectionStatus
 import com.example.data.model.AiProviderConfig
@@ -85,6 +87,9 @@ fun AiProvidersScreen(
     sessionKeys: Map<AiProviderSlot, String>,
     chartAnalysisKeyState: CustomGeminiUiState = CustomGeminiUiState(GeminiJobRole.CHART_ANALYSIS),
     chartDrawingsKeyState: CustomGeminiUiState = CustomGeminiUiState(GeminiJobRole.CHART_DRAWINGS),
+    openAiKeyState: OpenAiUiState = OpenAiUiState(),
+    onSaveTestOpenAiKey: (apiKey: String, modelId: String) -> Unit = { _, _ -> },
+    onClearOpenAiKey: () -> Unit = {},
     onSaveTestCustomGeminiKey: (role: GeminiJobRole, apiKey: String, modelId: String) -> Unit = { _, _, _ -> },
     onTestCustomGeminiKey: (role: GeminiJobRole, candidateKey: String, modelId: String) -> Unit = { _, _, _ -> },
     onClearCustomGeminiKey: (role: GeminiJobRole) -> Unit = {},
@@ -101,7 +106,7 @@ fun AiProvidersScreen(
         item {
             SectionHeader(
                 "AI Architecture & Backup Failover",
-                "Main Keyless Firebase Gemini is primary for open-chart and automatic watchlist SMC. Backup #1 and Backup #2 are sequential replacements for the same workflow; whichever backup is active performs the analysis AND generates candle-grounded chart drawings. Neither key is reserved for a separate task."
+                "Open Chart uses the deterministic SMC engine only. AI Watchlist providers recycle in this order: keyless Firebase Gemini, Gemini API Backup #1, Gemini API Backup #2, then OpenAI Backup #3. Every provider must complete the full DTF/ETF/CETF analysis and candle-grounded drawings; no AI provider is used by Open Chart."
             )
         }
         if (geminiWatchlistCfg != null) {
@@ -124,7 +129,7 @@ fun AiProvidersScreen(
                             Column {
                                 Text("Main Gemini SMC Engine", style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    "Primary · Keyless Firebase AI Logic (Open Chart + Watchlist)",
+                                    "Primary · Keyless Firebase AI Logic (AI Watchlist only)",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = TextSecondary
                                 )
@@ -134,7 +139,7 @@ fun AiProvidersScreen(
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "${appCheckStatus.detail} Primary AI for open-chart analysis and automatic watchlist scanning. Zero API key required.",
+                        "${appCheckStatus.detail} First provider for AI Watchlist scanning only. Open Chart is powered by the local SMC engine.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -191,6 +196,13 @@ fun AiProvidersScreen(
                 }
             )
         }
+        item(key = "openai_watchlist_backup_3") {
+            OpenAiWatchlistKeyCard(
+                keyState = openAiKeyState,
+                onSaveAndTest = onSaveTestOpenAiKey,
+                onClear = onClearOpenAiKey
+            )
+        }
         if (tauricConfigs.isNotEmpty()) {
             item {
                 SectionHeader(
@@ -201,6 +213,68 @@ fun AiProvidersScreen(
         }
         items(tauricConfigs, key = { it.slot.id }) { cfg ->
             TauricConfigCard(cfg, sessionKeys[cfg.slot].orEmpty(), onSaveTauric)
+        }
+    }
+}
+
+@Composable
+private fun OpenAiWatchlistKeyCard(
+    keyState: OpenAiUiState,
+    onSaveAndTest: (apiKey: String, modelId: String) -> Unit,
+    onClear: () -> Unit
+) {
+    var keyInput by remember { mutableStateOf("") }
+    var modelInput by remember(keyState.modelId) { mutableStateOf(keyState.modelId) }
+    val connected = keyState.configured && keyState.lastTestOk != false
+    TerminalCard(borderColor = if (connected) EmeraldPrimary.copy(alpha = 0.45f) else ObsidianSurfaceVariant) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("OpenAI API Backup #3", style = MaterialTheme.typography.titleMedium)
+                Text("AI Watchlist only · after Firebase Gemini and Gemini API #1/#2", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Text("Key: ${keyState.maskedKey}", style = MaterialTheme.typography.labelSmall, color = TextTertiary)
+            }
+            StatusPill(
+                text = when { keyState.testing -> "TESTING"; connected -> "CONNECTED"; keyState.lastTestOk == false -> "ERROR"; else -> "NOT SET" },
+                color = if (connected) BullishGreen else if (keyState.lastTestOk == false) BearishRed else AmberWarn,
+                backgroundColor = if (connected) BullishGreenMuted else AmberContainer
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("Final sequential Watchlist backup. Performs the complete three-timeframe SMC analysis and its own candle-grounded drawings. Never used on the open chart.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = modelInput,
+            onValueChange = { modelInput = it },
+            label = { Text("OpenAI model (default: ${OpenAiKeyStore.DEFAULT_MODEL_ID})") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = keyInput,
+            onValueChange = { keyInput = it },
+            label = { Text(if (keyState.configured) "Replace OpenAI API key (leave blank to keep saved)" else "OpenAI API key (sk-…)") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("openai_watchlist_key_input")
+        )
+        Text("Encrypted on this device using Android Keystore. The key is sent only to api.openai.com over HTTPS and is never committed to GitHub.", style = MaterialTheme.typography.labelSmall, color = TextTertiary)
+        keyState.errorMessage?.let { Text(it, color = BearishRed, style = MaterialTheme.typography.bodySmall) }
+        keyState.statusMessage?.let { Text(it, color = BullishGreen, style = MaterialTheme.typography.bodySmall) }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { onSaveAndTest(keyInput, modelInput) },
+                enabled = !keyState.testing,
+                modifier = Modifier.weight(1f).height(48.dp).testTag("openai_watchlist_save_test")
+            ) { Text(if (keyState.testing) "Testing…" else "Test & Save") }
+            if (keyState.configured) {
+                OutlinedButton(onClick = onClear, modifier = Modifier.height(48.dp)) { Text("Remove") }
+            }
         }
     }
 }

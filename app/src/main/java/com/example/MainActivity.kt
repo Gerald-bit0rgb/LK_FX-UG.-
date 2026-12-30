@@ -686,8 +686,6 @@ private fun AuthenticatedTerminal(
                         currentTab = TerminalTab.MORE
                     },
                     onSendToRiskCalc = openRiskCalc,
-                    onChartOpened = { sym -> tradingVm.onChartOpened(sym) },
-                    onRunOpenChartAi = { sym, force -> tradingVm.runOpenChartAiAnalysis(sym, force = force) }
                 )
                 TerminalTab.ANALYSIS -> AnalysisScreen(
                     state = marketState,
@@ -735,7 +733,6 @@ private fun AuthenticatedTerminal(
                         currentTab = TerminalTab.MORE
                     },
                     onSendToRiskCalc = openRiskCalc,
-                    onRunAiSmc = { force -> tradingVm.runAiSmcAnalysis(force = force) },
                     onToggleAutoAiMonitor = { enabled -> tradingVm.updateAutoAiMonitorEnabled(enabled) },
                     onScanWatchlistAi = { force -> tradingVm.runWatchlistAiScan(force = force) }
                 )
@@ -834,6 +831,8 @@ private fun AuthenticatedTerminal(
                     riskPrefill = riskCalcPrefill,
                     onSaveTauric = { s, u, m, k, e -> tradingVm.saveTauricProvider(s, u, m, k, e) },
                     onSaveTestCustomGeminiKey = { role, key, model -> tradingVm.saveAndTestCustomGeminiKey(role, key, model) },
+                    onSaveTestOpenAiKey = { key, model -> tradingVm.saveAndTestOpenAiKey(key, model) },
+                    onClearOpenAiKey = { tradingVm.clearOpenAiKey() },
                     onTestCustomGeminiKey = { role, key, model -> tradingVm.testCustomGeminiKey(role, key, model) },
                     onClearCustomGeminiKey = { role -> tradingVm.clearCustomGeminiKey(role) },
                     onSaveOandaCredentials = { tok, acct, env -> tradingVm.saveAndTestOandaCredentials(tok, acct, env) },

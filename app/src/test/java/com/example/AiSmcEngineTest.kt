@@ -344,10 +344,10 @@ class AiSmcEngineTest {
             AiChartAnnotation("3", "EURUSD", TimeframeRole.CETF, "M15", AiAnnotationType.FVG, MarketBias.BULLISH, priceLow = 1.095, priceHigh = 1.098, startTimestampMs = 1L, label = "FVG", explanation = "")
         )
         assertEquals(0, filterAiAnnotations(anns, ChartOverlaySettings(showAiAnnotations = false)).size)
-        assertEquals(1, filterAiAnnotations(anns, ChartOverlaySettings(showAiEtf = false, showAiCetf = false)).size)
-        assertEquals(2, filterAiAnnotations(anns, ChartOverlaySettings(showAiOrderBlocks = false)).size)
-        assertEquals(2, filterAiAnnotations(anns, ChartOverlaySettings(showAiFvgs = false)).size)
-        assertEquals(2, filterAiAnnotations(anns, ChartOverlaySettings(showAiBosChoch = false)).size)
+        assertEquals(1, filterAiAnnotations(anns, ChartOverlaySettings(showAiAnnotations = true, showAiDtf = true, showAiEtf = false, showAiCetf = false, showAiBosChoch = true)).size)
+        assertEquals(2, filterAiAnnotations(anns, ChartOverlaySettings(showAiAnnotations = true, showAiDtf = true, showAiEtf = true, showAiCetf = true, showAiBosChoch = true, showAiFvgs = true, showAiOrderBlocks = false)).size)
+        assertEquals(2, filterAiAnnotations(anns, ChartOverlaySettings(showAiAnnotations = true, showAiDtf = true, showAiEtf = true, showAiCetf = true, showAiBosChoch = true, showAiOrderBlocks = true, showAiFvgs = false)).size)
+        assertEquals(2, filterAiAnnotations(anns, ChartOverlaySettings(showAiAnnotations = true, showAiDtf = true, showAiEtf = true, showAiCetf = true, showAiOrderBlocks = true, showAiFvgs = true, showAiBosChoch = false)).size)
     }
 
     @Test

@@ -366,32 +366,25 @@ class GeminiMultiKeyTest {
     }
 
     @Test
-    fun `TradingViewModel starts the main Gemini open chart SMC analysis without requiring backup keys`() {
-        val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = TradingViewModel(PreferencesStore(app), app)
-        try {
-            vm.runOpenChartAiAnalysis("EURUSD", force = true)
-            assertEquals("EURUSD", vm.state.value.openChartAiSymbol)
-            assertTrue(vm.state.value.openChartAiStatus.contains("SMC") || vm.state.value.openChartAiStatus.contains("Analyzing"))
-        } finally {
-            vm.clearForTest()
-        }
+    fun `native SMC overlays default on and AI chart annotations default off`() {
+        val defaults = com.example.data.local.ChartOverlaySettings()
+        assertTrue(defaults.showStructure)
+        assertTrue(defaults.showFvg)
+        assertTrue(defaults.showOrderBlocks)
+        assertFalse(defaults.showRejectionBlocks)
+        assertFalse(defaults.showBreakerBlocks)
+        assertTrue(defaults.showLiquidity)
+        assertTrue(defaults.showPremiumDiscount)
+        assertTrue(defaults.showSwings)
+        assertFalse(defaults.showSessionLevels)
+        assertTrue(defaults.showVolume)
+        assertFalse(defaults.showAiAnnotations)
     }
 
     @Test
-    fun `diagnostic overlays default off so charts draw nothing automatically without Key 2`() {
-        val defaults = com.example.data.local.ChartOverlaySettings()
-        assertFalse(defaults.showStructure)
-        assertFalse(defaults.showFvg)
-        assertFalse(defaults.showOrderBlocks)
-        assertFalse(defaults.showRejectionBlocks)
-        assertFalse(defaults.showBreakerBlocks)
-        assertFalse(defaults.showLiquidity)
-        assertFalse(defaults.showPremiumDiscount)
-        assertFalse(defaults.showSwings)
-        assertFalse(defaults.showSessionLevels)
-        assertTrue(defaults.showVolume)
-        assertTrue(defaults.showAiAnnotations)
+    fun `OpenAI Watchlist backup uses the configured default model`() {
+        assertEquals("gpt-4.1-mini", com.example.data.ai.OpenAiKeyStore.normalizeModel(""))
+        assertEquals("gpt-4.1-mini", com.example.data.ai.OpenAiKeyStore.normalizeModel("gpt-4.1-mini"))
     }
 
     @Test

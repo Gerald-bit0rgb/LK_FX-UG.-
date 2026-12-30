@@ -130,11 +130,11 @@ fun ScannerSignalsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Signal Watchlist Manager (Keyless Watchlist Gemini AI)
+        // Signal Watchlist Manager (recycling AI provider chain)
         item(key = "signal_watchlist_header") {
             SectionHeader(
                 title = "AI Signal Watchlist (${watchedList.size})",
-                subtitle = "Keyless Gemini AI scans watched pairs across DTF→ETF→CETF and sends BUY/SELL + Entry/SL/TP1/TP2 notifications",
+                subtitle = "Firebase Gemini → Gemini API #1 → Gemini API #2 → OpenAI; each provider completes DTF→ETF→CETF analysis and drawings",
                 trailing = {
                     OutlinedButton(
                         onClick = { showAddPairDialog = true },
@@ -202,7 +202,7 @@ fun ScannerSignalsScreen(
                 ) {
                     Icon(Icons.Outlined.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text(if (busy) "Scanning Watchlist with Gemini AI..." else "Scan Watchlist Signals Now (Keyless AI)")
+                    Text(if (busy) "Scanning Watchlist with AI provider chain..." else "Scan Watchlist Signals Now (AI provider chain)")
                 }
             }
             items(watchedList, key = { "watch_$it" }) { sym ->
@@ -327,96 +327,6 @@ fun ScannerSignalsScreen(
                 Icon(Icons.Outlined.Refresh, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text(if (state.scannerLoading) "Scanning & Sending Aligned Pairs..." else "Scan Markets & Send Aligned Pairs to Watchlist")
-            }
-        }
-
-        // Active Open Chart SMC Card (Local SMC Analysis Only — never issues Entry/SL/TP)
-        val activeOpenAiSnap = state.openChartSnapshotsBySymbol[state.selectedSymbol.uppercase()]
-            ?: state.aiSmcSnapshot?.takeIf {
-                it.symbol.equals(state.selectedSymbol, ignoreCase = true)
-            }
-        item(key = "active_chart_signal") {
-            val border = when (activeOpenAiSnap?.decision) {
-                AiDecision.BUY -> BullishGreen.copy(alpha = 0.55f)
-                AiDecision.SELL -> BearishRed.copy(alpha = 0.55f)
-                else -> ObsidianBorder
-            }
-            TerminalCard(
-                borderColor = border,
-                onClick = { onInspectSymbol(state.selectedSymbol) }
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "OPEN CHART SMC ENGINE · ${state.selectedSymbol}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = EmeraldPrimary
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            "Live Price: ${FormatUtils.formatPrice(state.selectedQuote?.price, state.selectedSymbol)} · ${state.mtfConfig.directionTf.code}→${state.mtfConfig.middleTf.code}→${state.mtfConfig.entryTf.code}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextTertiary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    IconButton(onClick = { onToggleWatchlist(state.selectedSymbol) }) {
-                        Icon(
-                            imageVector = if (state.selectedSymbol in watchlistSymbols) Icons.Filled.Star else Icons.Outlined.StarOutline,
-                            contentDescription = "Toggle watchlist",
-                            tint = if (state.selectedSymbol in watchlistSymbols) GoldAccent else TextSecondary
-                        )
-                    }
-                    if (activeOpenAiSnap != null) {
-                        val (fg, bg) = when (activeOpenAiSnap.decision) {
-                            AiDecision.BUY -> BullishGreen to BullishGreenMuted
-                            AiDecision.SELL -> BearishRed to BearishRedMuted
-                            AiDecision.WAIT -> AmberWarn to AmberContainer
-                            AiDecision.NO_TRADE -> CyanInfo to CyanContainer
-                        }
-                        StatusPill(text = activeOpenAiSnap.decision.label, color = fg, backgroundColor = bg, showDot = false)
-                    }
-                }
-                if (activeOpenAiSnap != null) {
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        BiasBadge(activeOpenAiSnap.dtf.bias)
-                        Text(
-                            "ETF: ${activeOpenAiSnap.etf.bias.label} · CETF: ${activeOpenAiSnap.cetf.bias.label}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (activeOpenAiSnap.summaryExplanation.isNotBlank()) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            activeOpenAiSnap.summaryExplanation,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "Entry/SL/TP1/TP2 levels are never issued by Key #1 — confirmed trade levels come exclusively from Watchlist AI above.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = CyanInfo
-                    )
-                } else {
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        state.aiSmcError?.takeIf { state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true) }
-                            ?: "Open ${state.selectedSymbol} on the Charts tab to run Open Chart AI (Key #1).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
-                    )
-                }
             }
         }
 

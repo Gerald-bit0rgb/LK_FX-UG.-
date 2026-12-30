@@ -111,12 +111,11 @@ fun AnalysisScreen(
     onLogSignalToJournal: (JournalTrade) -> Unit = {},
     onOpenSavedAnalyses: () -> Unit = {},
     onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit = { _, _, _, _, _ -> },
-    onRunAiSmc: (force: Boolean) -> Unit = {},
     onToggleAutoAiMonitor: (Boolean) -> Unit = {},
     onScanWatchlistAi: (force: Boolean) -> Unit = {}
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("AI SMC", "AI Reports", "Chart Q&A")
+    val tabs = listOf("SMC & Watchlist", "AI Reports", "Chart Q&A")
 
     Column(modifier = Modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = selectedTab, containerColor = ObsidianSurface) {
@@ -143,7 +142,6 @@ fun AnalysisScreen(
                 onLogSignalToJournal = onLogSignalToJournal,
                 onOpenSavedAnalyses = onOpenSavedAnalyses,
                 onSendToRiskCalc = onSendToRiskCalc,
-                onRunAiSmc = onRunAiSmc,
                 onToggleAutoAiMonitor = onToggleAutoAiMonitor,
                 onScanWatchlistAi = onScanWatchlistAi
             )
@@ -166,7 +164,6 @@ private fun MtfTab(
     onLogSignalToJournal: (JournalTrade) -> Unit,
     onOpenSavedAnalyses: () -> Unit,
     onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit,
-    onRunAiSmc: (force: Boolean) -> Unit,
     onToggleAutoAiMonitor: (Boolean) -> Unit,
     onScanWatchlistAi: (force: Boolean) -> Unit
 ) {
@@ -185,21 +182,7 @@ private fun MtfTab(
                 )
             }
         }
-        item {
-            com.example.ui.components.AiSmcPrimaryCard(
-                symbol = state.selectedSymbol,
-                snapshot = state.openChartSnapshotsBySymbol[state.selectedSymbol.uppercase()]
-                    ?: state.aiSmcSnapshot?.takeIf {
-                        it.symbol.equals(state.selectedSymbol, ignoreCase = true) && it.isOpenChartKey1Snapshot
-                    },
-                running = state.aiSmcRunning,
-                error = state.aiSmcError,
-                tzId = tzId,
-                drawingsError = state.openChartDrawingsError?.takeIf { state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true) },
-                omittedAnnotationsCount = if (state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true)) state.openChartDrawingsOmittedCount else 0,
-                onRunAiSmc = onRunAiSmc
-            )
-        }
+
         item {
             com.example.ui.components.AutoMonitorStatusCard(
                 status = state.autoMonitorStatus,
@@ -249,7 +232,7 @@ private fun MtfTab(
                             Column {
                                 Text("Diagnostic Verdict (Reference Only)", style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    "Deterministic SmcEngine check · ${TimeUtils.formatTimeOnly(mtf.generatedAtMs, tzId)} ${TimeUtils.tzShortLabel(tzId)} (AI above is primary)",
+                                    "Deterministic SmcEngine reference · ${TimeUtils.formatTimeOnly(mtf.generatedAtMs, tzId)} ${TimeUtils.tzShortLabel(tzId)}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = TextTertiary
                                 )

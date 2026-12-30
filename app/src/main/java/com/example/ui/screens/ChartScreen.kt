@@ -135,8 +135,6 @@ fun ChartScreen(
     onAddAlert: (PriceAlert) -> Unit = {},
     onLogSignalToJournal: (JournalTrade) -> Unit = {},
     onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit = { _, _, _, _, _ -> },
-    onChartOpened: (String) -> Unit = {},
-    onRunOpenChartAi: (symbol: String, force: Boolean) -> Unit = { _, _ -> }
 ) {
     var symbolMenuOpen by remember { mutableStateOf(false) }
     var layersOpen by remember { mutableStateOf(false) }
@@ -150,26 +148,6 @@ fun ChartScreen(
     var viewMode by remember { mutableStateOf(DualChartViewMode.DUAL) }
     // Keep the reliable native renderer as the default. Lightweight Charts currently loads a remote JS bundle and can be blank offline/on restricted mobile networks.
     var useTradingViewChart by remember { mutableStateOf(false) }
-    var aiStripExpanded by remember { mutableStateOf(false) }
-    var selectedAnnotation by remember { mutableStateOf<AiChartAnnotation?>(null) }
-
-    // Automatically trigger independent Open Chart Gemini 3-TF analysis on opening any pair or changing 3-TF hierarchy
-    LaunchedEffect(state.selectedSymbol, state.mtfConfig.directionTf, state.mtfConfig.middleTf, state.mtfConfig.entryTf) {
-        onChartOpened(state.selectedSymbol)
-    }
-
-    val openChartAiSnap = remember(state.openChartSnapshotsBySymbol, state.aiSmcSnapshot, state.selectedSymbol) {
-        state.openChartSnapshotsBySymbol[state.selectedSymbol.uppercase()]
-            ?: state.aiSmcSnapshot?.takeIf {
-                it.symbol.equals(state.selectedSymbol, ignoreCase = true) && it.isOpenChartKey1Snapshot
-            }
-    }
-    val hasDrawingsKey = state.chartDrawingsKeyState.configured
-    val hasKey2Drawings = hasDrawingsKey && (openChartAiSnap?.drawingsGeneratedByKey2 == true)
-    val aiAnnotationsForSymbol = remember(openChartAiSnap, hasKey2Drawings) {
-        if (hasKey2Drawings) openChartAiSnap?.allAnnotations.orEmpty() else emptyList()
-    }
-
     val isWatched = state.selectedSymbol in watchlistSymbols
 
     val dirDrawings = savedDrawings.filter {
@@ -182,23 +160,17 @@ fun ChartScreen(
         (dirDrawings + entryDrawings).distinctBy { it.id }
     }
 
-    val (alignText, alignColor, alignBg) = when {
-        openChartAiSnap != null -> {
-            val (sideColor, sideBg) = when (openChartAiSnap.decision) {
-                AiDecision.BUY -> BullishGreen to BullishGreenMuted
-                AiDecision.SELL -> BearishRed to BearishRedMuted
-                AiDecision.WAIT -> AmberWarn to AmberContainer
-                AiDecision.NO_TRADE -> CyanInfo to CyanContainer
-            }
-            Triple(
-                "SMC ${openChartAiSnap.decision.label}: ${openChartAiSnap.dtf.timeframe} ${openChartAiSnap.dtf.bias.label} · ${openChartAiSnap.etf.timeframe} ${openChartAiSnap.etf.bias.label} · ${openChartAiSnap.cetf.timeframe} ${openChartAiSnap.cetf.bias.label}",
-                sideColor,
-                sideBg
-            )
-        }
-        else -> {
-            Triple("Key #1 AI: ${state.openChartAiStatus}", CyanInfo, CyanContainer)
-        }
+    val chartBias = state.directionSmcResult?.bias ?: state.smcResult?.bias ?: MarketBias.UNCLEAR
+    val alignText = "SMC ${chartBias.label} · DTF ${state.directionTimeframe.code} / ETF ${state.selectedTimeframe.code}"
+    val alignColor = when (chartBias) {
+        MarketBias.BULLISH -> BullishGreen
+        MarketBias.BEARISH -> BearishRed
+        MarketBias.RANGING, MarketBias.UNCLEAR -> AmberWarn
+    }
+    val alignBg = when (chartBias) {
+        MarketBias.BULLISH -> BullishGreenMuted
+        MarketBias.BEARISH -> BearishRedMuted
+        MarketBias.RANGING, MarketBias.UNCLEAR -> AmberContainer
     }
 
     val handleSaveDrawing: (Timeframe, DrawingType, Double, Long, Double?, Long?) -> Unit = { tf, type, p1, t1, p2, t2 ->
@@ -310,26 +282,16 @@ fun ChartScreen(
                         Icon(Icons.Outlined.Layers, contentDescription = "SMC Overlay Layers", tint = CyanInfo)
                     }
                     DropdownMenu(expanded = layersOpen, onDismissRequest = { layersOpen = false }) {
-                        OverlayToggleItem("AI Drawings (Master)", overlays.showAiAnnotations) { onUpdateOverlays(overlays.copy(showAiAnnotations = it)) }
-                        OverlayToggleItem("AI DTF (${state.mtfConfig.directionTf.code})", overlays.showAiDtf) { onUpdateOverlays(overlays.copy(showAiDtf = it)) }
-                        OverlayToggleItem("AI ETF (${state.mtfConfig.middleTf.code})", overlays.showAiEtf) { onUpdateOverlays(overlays.copy(showAiEtf = it)) }
-                        OverlayToggleItem("AI CETF (${state.mtfConfig.entryTf.code})", overlays.showAiCetf) { onUpdateOverlays(overlays.copy(showAiCetf = it)) }
-                        OverlayToggleItem("AI Swings (HH/HL/LH/LL)", overlays.showAiSwings) { onUpdateOverlays(overlays.copy(showAiSwings = it)) }
-                        OverlayToggleItem("AI BOS / CHOCH / MSS", overlays.showAiBosChoch) { onUpdateOverlays(overlays.copy(showAiBosChoch = it)) }
-                        OverlayToggleItem("AI Liquidity (BSL/SSL/Sweeps)", overlays.showAiLiquidity) { onUpdateOverlays(overlays.copy(showAiLiquidity = it)) }
-                        OverlayToggleItem("AI Order Blocks", overlays.showAiOrderBlocks) { onUpdateOverlays(overlays.copy(showAiOrderBlocks = it)) }
-                        OverlayToggleItem("AI Fair Value Gaps", overlays.showAiFvgs) { onUpdateOverlays(overlays.copy(showAiFvgs = it)) }
-                        OverlayToggleItem("AI Premium / Discount / EQ", overlays.showAiPremiumDiscount) { onUpdateOverlays(overlays.copy(showAiPremiumDiscount = it)) }
                         HorizontalDivider(color = ObsidianBorder)
                         OverlayToggleItem("Volume", overlays.showVolume) { onUpdateOverlays(overlays.copy(showVolume = it)) }
-                        OverlayToggleItem("Diagnostic Structure", overlays.showStructure) { onUpdateOverlays(overlays.copy(showStructure = it)) }
-                        OverlayToggleItem("Diagnostic Swings", overlays.showSwings) { onUpdateOverlays(overlays.copy(showSwings = it)) }
-                        OverlayToggleItem("Diagnostic FVGs", overlays.showFvg) { onUpdateOverlays(overlays.copy(showFvg = it)) }
-                        OverlayToggleItem("Diagnostic Order Blocks", overlays.showOrderBlocks) { onUpdateOverlays(overlays.copy(showOrderBlocks = it)) }
+                        OverlayToggleItem("Structure (BOS / CHOCH / MSS)", overlays.showStructure) { onUpdateOverlays(overlays.copy(showStructure = it)) }
+                        OverlayToggleItem("Swing Points (HH / HL / LH / LL)", overlays.showSwings) { onUpdateOverlays(overlays.copy(showSwings = it)) }
+                        OverlayToggleItem("Fair Value Gaps", overlays.showFvg) { onUpdateOverlays(overlays.copy(showFvg = it)) }
+                        OverlayToggleItem("Order Blocks", overlays.showOrderBlocks) { onUpdateOverlays(overlays.copy(showOrderBlocks = it)) }
                         OverlayToggleItem("Rejection Blocks (RB)", overlays.showRejectionBlocks) { onUpdateOverlays(overlays.copy(showRejectionBlocks = it)) }
                         OverlayToggleItem("Breaker Blocks (BB)", overlays.showBreakerBlocks) { onUpdateOverlays(overlays.copy(showBreakerBlocks = it)) }
-                        OverlayToggleItem("Diagnostic Liquidity", overlays.showLiquidity) { onUpdateOverlays(overlays.copy(showLiquidity = it)) }
-                        OverlayToggleItem("Diagnostic P/D", overlays.showPremiumDiscount) { onUpdateOverlays(overlays.copy(showPremiumDiscount = it)) }
+                        OverlayToggleItem("Liquidity (BSL / SSL)", overlays.showLiquidity) { onUpdateOverlays(overlays.copy(showLiquidity = it)) }
+                        OverlayToggleItem("Premium / Discount", overlays.showPremiumDiscount) { onUpdateOverlays(overlays.copy(showPremiumDiscount = it)) }
                         OverlayToggleItem("Session H/L, PDH/PDL & PWH/PWL", overlays.showSessionLevels) { onUpdateOverlays(overlays.copy(showSessionLevels = it)) }
                     }
                 }
@@ -406,147 +368,6 @@ fun ChartScreen(
             StatusPill(text = alignText, color = alignColor, backgroundColor = alignBg)
         }
 
-        // Compact, collapsible Open Chart AI SMC Analysis Strip (independent from Watchlist Scanner)
-        val isOpenChartAiBusy = state.aiSmcRunning && state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true)
-        val aiErr = state.aiSmcError?.takeIf { state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true) }
-        val aiDecision = openChartAiSnap?.decision
-        val aiAccent = when (aiDecision) {
-            com.example.data.model.AiDecision.BUY -> BullishGreen
-            com.example.data.model.AiDecision.SELL -> BearishRed
-            com.example.data.model.AiDecision.WAIT -> AmberWarn
-            com.example.data.model.AiDecision.NO_TRADE -> CyanInfo
-            null -> if (!aiErr.isNullOrBlank()) BearishRed else com.example.ui.theme.VioletAi
-        }
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(ObsidianSurface)
-                .border(1.dp, aiAccent.copy(alpha = 0.35f))
-                .padding(horizontal = 10.dp, vertical = 2.dp)
-                .testTag("chart_open_ai_strip")
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (isOpenChartAiBusy) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = aiAccent)
-                    } else {
-                        Icon(
-                            if (!aiErr.isNullOrBlank() && openChartAiSnap == null) Icons.Outlined.ErrorOutline else Icons.Outlined.AutoAwesome,
-                            contentDescription = "Open Chart AI Analysis",
-                            tint = aiAccent,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                    Text(
-                        text = when {
-                            isOpenChartAiBusy -> "SMC ${state.selectedSymbol}: ${state.openChartAiStatus}"
-                            openChartAiSnap != null ->
-                                "SMC Engine: ${openChartAiSnap.decision.label} · ${openChartAiSnap.dtf.timeframe}/${openChartAiSnap.etf.timeframe}/${openChartAiSnap.cetf.timeframe} · ${openChartAiSnap.allAnnotations.size} marks"
-                            !aiErr.isNullOrBlank() -> "SMC unavailable: $aiErr"
-                            else -> "SMC: ${state.openChartAiStatus}"
-                        },
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = aiAccent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (openChartAiSnap != null) {
-                        StatusPill(
-                            text = "NO ENTRY/SL/TP",
-                            color = CyanInfo,
-                            backgroundColor = CyanContainer
-                        )
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = { onRunOpenChartAi(state.selectedSymbol, true) },
-                        enabled = !isOpenChartAiBusy,
-                        modifier = Modifier.testTag("chart_ai_refresh_button")
-                    ) {
-                        Icon(
-                            Icons.Outlined.Refresh,
-                            contentDescription = "Run Open Chart Analysis (Key #1) and Drawings (Key #2) for ${state.selectedSymbol}",
-                            tint = aiAccent,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = { aiStripExpanded = !aiStripExpanded },
-                        modifier = Modifier.testTag("chart_ai_toggle_details")
-                    ) {
-                        Icon(
-                            if (aiStripExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                            contentDescription = if (aiStripExpanded) "Collapse AI analysis details" else "Expand AI analysis details",
-                            tint = TextSecondary
-                        )
-                    }
-                }
-            }
-            if (aiStripExpanded) {
-                if (!aiErr.isNullOrBlank()) {
-                    Text(
-                        text = aiErr,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = BearishRed,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(bottom = 4.dp)
-                    )
-                }
-                val drawErr = state.openChartDrawingsError?.takeIf { state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true) }
-                if (!drawErr.isNullOrBlank()) {
-                    Text(
-                        text = drawErr,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = AmberWarn,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(bottom = 4.dp)
-                    )
-                } else if (state.openChartDrawingsOmittedCount > 0 && state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true)) {
-                    Text(
-                        text = "Key #2 omitted ${state.openChartDrawingsOmittedCount} annotation(s) that could not be mapped to actual candle coordinates.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextTertiary,
-                        modifier = Modifier.padding(bottom = 2.dp)
-                    )
-                }
-                openChartAiSnap?.let { snap ->
-                    Text(
-                        text = "DTF ${snap.dtf.timeframe}: ${snap.dtf.bias.label} · ETF ${snap.etf.timeframe}: ${snap.etf.bias.label} · CETF ${snap.cetf.timeframe}: ${snap.cetf.bias.label}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextSecondary,
-                        modifier = Modifier.padding(bottom = 2.dp)
-                    )
-                    if (snap.summaryExplanation.isNotBlank()) {
-                        Text(
-                            text = snap.summaryExplanation,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextTertiary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(bottom = 2.dp)
-                        )
-                    }
-                    Text(
-                        text = "SMC Engine plots pure market structure and on-chart drawings. Confirmed Entry/SL/TP signals come exclusively from Watchlist AI.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = CyanInfo,
-                        modifier = Modifier.padding(bottom = 4.dp)
-                    )
-                }
-            }
-        }
-
         // Main Dual Live Charts Container (Adaptive side-by-side on wide screens, stacked on phones)
         BoxWithConstraints(
             modifier = Modifier
@@ -595,18 +416,11 @@ fun ChartScreen(
                     onDrawingCreated = { type, p1, t1, p2, t2 ->
                         handleSaveDrawing(state.directionTimeframe, type, p1, t1, p2, t2)
                     },
-                    aiAnnotations = aiAnnotationsForSymbol,
+                    aiAnnotations = emptyList(),
                     useTradingViewChart = useTradingViewChart,
                     onToggleChartStyle = { useTradingViewChart = !useTradingViewChart },
-                    onAnnotationTapped = { selectedAnnotation = it },
-                    aiPaneBias = openChartAiSnap?.let { snap ->
-                        when (state.directionTimeframe.code) {
-                            snap.dtf.timeframe -> snap.dtf.bias
-                            snap.etf.timeframe -> snap.etf.bias
-                            snap.cetf.timeframe -> snap.cetf.bias
-                            else -> snap.dtf.bias
-                        }
-                    },
+                    onAnnotationTapped = null,
+                    aiPaneBias = state.directionSmcResult?.bias,
                     modifier = paneMod.testTag("direction_chart_pane")
                 )
             }
@@ -649,18 +463,11 @@ fun ChartScreen(
                     onDrawingCreated = { type, p1, t1, p2, t2 ->
                         handleSaveDrawing(state.selectedTimeframe, type, p1, t1, p2, t2)
                     },
-                    aiAnnotations = aiAnnotationsForSymbol,
+                    aiAnnotations = emptyList(),
                     useTradingViewChart = useTradingViewChart,
                     onToggleChartStyle = { useTradingViewChart = !useTradingViewChart },
-                    onAnnotationTapped = { selectedAnnotation = it },
-                    aiPaneBias = openChartAiSnap?.let { snap ->
-                        when (state.selectedTimeframe.code) {
-                            snap.dtf.timeframe -> snap.dtf.bias
-                            snap.etf.timeframe -> snap.etf.bias
-                            snap.cetf.timeframe -> snap.cetf.bias
-                            else -> snap.cetf.bias
-                        }
-                    },
+                    onAnnotationTapped = null,
+                    aiPaneBias = state.smcResult?.bias,
                     modifier = paneMod.testTag("entry_chart_pane")
                 )
             }
@@ -800,28 +607,6 @@ fun ChartScreen(
         )
     }
 
-    selectedAnnotation?.let { ann ->
-        AlertDialog(
-            onDismissRequest = { selectedAnnotation = null },
-            title = { Text("[${ann.timeframeRole.shortLabel} ${ann.timeframe}] ${ann.label}") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Type: ${ann.annotationType.label}", style = MaterialTheme.typography.bodySmall)
-                    Text("Direction: ${ann.direction.label}", style = MaterialTheme.typography.bodySmall)
-                    Text("Price / Range: ${ann.displayPriceRange}", style = MaterialTheme.typography.bodySmall, color = GoldAccent)
-                    Text("Status: ${ann.status.label}", style = MaterialTheme.typography.bodySmall)
-                    Text("Confidence: ${ann.confidence}", style = MaterialTheme.typography.bodySmall)
-                    if (ann.explanation.isNotBlank()) {
-                        Spacer(Modifier.height(4.dp))
-                        Text(ann.explanation, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { selectedAnnotation = null }) { Text("Close") }
-            }
-        )
-    }
 }
 
 @Composable

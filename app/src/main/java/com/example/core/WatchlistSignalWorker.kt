@@ -13,6 +13,8 @@ import com.example.data.ai.GeminiSmcEngine
 import com.example.data.ai.GeminiDirectClient
 import com.example.data.ai.GeminiJobRole
 import com.example.data.ai.GeminiKeyStore
+import com.example.data.ai.OpenAiKeyStore
+import com.example.data.ai.WatchlistProviderRecycling
 import com.example.data.local.AiSignalStore
 import com.example.data.local.PreferencesStore
 import com.example.data.model.AssetClass
@@ -92,6 +94,8 @@ class WatchlistSignalWorker(
                 val geminiSmcEngine = GeminiSmcEngine()
                 val geminiDirectClient = GeminiDirectClient()
                 val geminiKeyStore = GeminiKeyStore(applicationContext)
+                val openAiKeyStore = OpenAiKeyStore(applicationContext)
+                val openAiClient = GeminiDirectClient()
                 val backupKeys = listOf(GeminiJobRole.CHART_ANALYSIS, GeminiJobRole.CHART_DRAWINGS)
                 for (sym in prefs.watchlistSymbols) {
                     val inst = SupportedInstruments.bySymbol(sym)
@@ -135,23 +139,38 @@ class WatchlistSignalWorker(
                         )
                     }.getOrNull()
 
-                    val primaryResult = geminiSmcEngine.analyzeThreeTimeframes(
-                        symbol = inst.symbol,
-                        config = cfg,
-                        dtfCandles = d,
-                        etfCandles = m,
-                        cetfCandles = e,
-                        quote = quotes[inst.symbol],
-                        calendarEvents = calendarEvents,
-                        recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
-                        deterministicComparison = legacyDiag,
-                        nowMs = now
-                    )
-                    var snapshot = primaryResult.getOrNull()
+                    var snapshot = if (WatchlistProviderRecycling.manager.canAttempt("firebase_gemini", now)) {
+                        val primaryResult = geminiSmcEngine.analyzeThreeTimeframes(
+                            symbol = inst.symbol,
+                            config = cfg,
+                            dtfCandles = d,
+                            etfCandles = m,
+                            cetfCandles = e,
+                            quote = quotes[inst.symbol],
+                            calendarEvents = calendarEvents,
+                            recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
+                            deterministicComparison = legacyDiag,
+                            nowMs = now
+                        )
+                        primaryResult.onFailure { WatchlistProviderRecycling.recordFailure("firebase_gemini", it) }
+                        val candidate = primaryResult.getOrNull()
+                        if (candidate != null && WatchlistProviderRecycling.isUsable(candidate)) {
+                            WatchlistProviderRecycling.manager.recordSuccess("firebase_gemini")
+                            candidate
+                        } else {
+                            if (candidate != null) WatchlistProviderRecycling.recordFailure(
+                                "firebase_gemini",
+                                IllegalStateException("Firebase Gemini candidate failed final SMC safety validation.")
+                            )
+                            null
+                        }
+                    } else null
                     // Sequentially fail over to user-configured Key #1 and Key #2 when the
                     // keyless primary is in cooldown or otherwise unavailable.
-                    for (role in backupKeys) {
+                    for ((backupIndex, role) in backupKeys.withIndex()) {
                         if (snapshot != null) break
+                        val providerId = "gemini_api_${backupIndex + 1}"
+                        if (!WatchlistProviderRecycling.manager.canAttempt(providerId, now)) continue
                         val backup = geminiKeyStore.load(role) ?: continue
                         val backupResult = geminiDirectClient.analyzeWatchlistSignal(
                             apiKey = backup.apiKey,
@@ -167,7 +186,67 @@ class WatchlistSignalWorker(
                             deterministicComparison = legacyDiag,
                             nowMs = now
                         )
-                        snapshot = backupResult.getOrNull()
+                        val backupAnalysis = backupResult.getOrNull()
+                        if (backupAnalysis == null) {
+                            backupResult.exceptionOrNull()?.let { WatchlistProviderRecycling.recordFailure(providerId, it) }
+                            continue
+                        }
+                        val drawingsResult = geminiDirectClient.generateChartDrawings(
+                            apiKey = backup.apiKey,
+                            modelId = backup.modelId,
+                            analysisSnapshot = backupAnalysis,
+                            dtfCandles = d,
+                            etfCandles = m,
+                            cetfCandles = e
+                        )
+                        val drawings = drawingsResult.getOrNull()
+                        if (drawings == null) {
+                            drawingsResult.exceptionOrNull()?.let { WatchlistProviderRecycling.recordFailure(providerId, it) }
+                            continue
+                        }
+                        val merged = GeminiDirectClient.mergeAndValidateDrawingsIntoSnapshot(
+                            original = backupAnalysis,
+                            drawings = drawings,
+                            config = cfg,
+                            dtfCandles = d,
+                            etfCandles = m,
+                            cetfCandles = e,
+                            quote = quotes[inst.symbol],
+                            recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
+                            nowMs = now
+                        ).copy(providerLabel = "AI Watchlist · Gemini Backup #${backupIndex + 1}")
+                        if (!WatchlistProviderRecycling.isUsable(merged)) {
+                            WatchlistProviderRecycling.recordFailure(
+                                providerId,
+                                IllegalStateException("Gemini backup candidate failed final SMC safety validation.")
+                            )
+                            continue
+                        }
+                        snapshot = merged
+                        WatchlistProviderRecycling.manager.recordSuccess(providerId)
+                    }
+                    // Final provider in the same full-workflow watchlist recycling chain.
+                    if (snapshot == null) {
+                        val openAi = openAiKeyStore.load()
+                        if (openAi != null && WatchlistProviderRecycling.manager.canAttempt("openai_watchlist", now)) {
+                            val openAiResult = openAiClient.analyzeWatchlistSignalWithOpenAi(
+                                apiKey = openAi.apiKey,
+                                modelId = openAi.modelId,
+                                symbol = inst.symbol,
+                                config = cfg,
+                                dtfCandles = d,
+                                etfCandles = m,
+                                cetfCandles = e,
+                                quote = quotes[inst.symbol],
+                                calendarEvents = calendarEvents,
+                                recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
+                                deterministicComparison = legacyDiag,
+                                nowMs = now
+                            )
+                            openAiResult.onSuccess { WatchlistProviderRecycling.manager.recordSuccess("openai_watchlist") }
+                                .onFailure { WatchlistProviderRecycling.recordFailure("openai_watchlist", it) }
+                            snapshot = openAiResult.getOrNull()
+                        }
                     }
 
                     if (snapshot != null) {

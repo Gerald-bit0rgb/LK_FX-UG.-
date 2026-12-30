@@ -1,5 +1,7 @@
 package com.example.data.ai
 
+import com.example.data.model.AiSmcAnalysisSnapshot
+
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -171,5 +173,33 @@ class AiProviderCooldownManager(
         private val PERMISSION_ERROR_CODES = setOf("permission_denied", "insufficient_permissions")
         private val RATE_LIMIT_ERROR_CODES = setOf("rate_limit_exceeded", "requests_per_minute")
         private val TRANSIENT_ERROR_CODES = setOf("server_error", "service_unavailable", "timeout")
+    }
+}
+
+
+/** Shared process-wide recycling state for the ordered AI Watchlist chain. */
+object WatchlistProviderRecycling {
+    val manager = AiProviderCooldownManager()
+
+    /** A provider result is acceptable only if a BUY/SELL passed the final validator. WAIT/NO_TRADE is a valid completed analysis. */
+    fun isUsable(snapshot: AiSmcAnalysisSnapshot): Boolean =
+        !snapshot.decision.isActionable || snapshot.isApprovedAiSignal
+
+    fun recordFailure(providerId: String, error: Throwable) {
+        val message = SecretRedactor.sanitize(error.message ?: error.javaClass.simpleName).take(500)
+        val lower = message.lowercase()
+        val status = Regex("HTTP\\s+(\\d{3})", RegexOption.IGNORE_CASE)
+            .find(message)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val appCheckTransient = lower.contains("app check") || lower.contains("attestation")
+        manager.recordFailure(
+            providerId,
+            AiProviderCooldownManager.Failure(
+                httpStatus = if (appCheckTransient) null else status,
+                message = message,
+                timedOut = error is java.net.SocketTimeoutException || lower.contains("timeout"),
+                networkError = appCheckTransient || error is java.io.IOException ||
+                    lower.contains("network") || lower.contains("connection reset")
+            )
+        )
     }
 }

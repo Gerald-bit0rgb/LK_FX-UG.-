@@ -229,6 +229,95 @@ class GeminiDirectClient(
         }
     }
 
+    /** OpenAI watchlist fallback: full DTF/ETF/CETF analysis plus a separate grounded drawings pass. */
+    suspend fun analyzeWatchlistSignalWithOpenAi(
+        apiKey: String, modelId: String, symbol: String, config: MtfConfig,
+        dtfCandles: List<Candle>, etfCandles: List<Candle>, cetfCandles: List<Candle>,
+        quote: MarketQuote? = null, calendarEvents: List<EconomicEvent> = emptyList(),
+        recentApprovedFingerprints: Set<String> = emptySet(),
+        deterministicComparison: MtfAnalysisResult? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Result<AiSmcAnalysisSnapshot> = withContext(Dispatchers.IO) {
+        val key = apiKey.trim()
+        if (!key.startsWith("sk-")) return@withContext Result.failure(IllegalArgumentException("OpenAI API key is invalid."))
+        val d = dtfCandles.filter { it.closed }.ifEmpty { dtfCandles.dropLast(1) }
+        val e = etfCandles.filter { it.closed }.ifEmpty { etfCandles.dropLast(1) }
+        val lower = cetfCandles.filter { it.closed }.ifEmpty { cetfCandles.dropLast(1) }
+        val fp = GeminiSmcEngine.buildCandleCloseFingerprint(symbol, config, d, e, lower)
+        val prompt = buildAnalysisPrompt(symbol, config, d, e, lower, quote, calendarEvents, nowMs)
+        val instruction = """
+            You are the OpenAI AI Watchlist provider. Analyze only the supplied closed candles
+            across DTF, ETF and CETF. Return strict JSON with exactly these timeframe keys:
+            direction_timeframe, entry_timeframe, confirmation_entry_timeframe.
+            Each timeframe object must include bias (BULLISH, BEARISH, RANGING, UNCLEAR),
+            structureSummary and keyEvidence (array). Also include decision (BUY, SELL, WAIT, NO_TRADE),
+            confidence, summaryExplanation, supportingEvidence, conflictingEvidence,
+            missingConfirmations, invalidatingConditions, and trade_plan.
+            trade_plan must contain entryLow, entryHigh, entryMid, stopLoss, takeProfit1,
+            takeProfit2 and invalidationCondition. Only issue BUY/SELL when DTF and ETF agree
+            and CETF confirms; require at least 1:2 risk/reward. Otherwise use WAIT and omit trade_plan.
+            Use only the supplied candles and quote. Never invent prices, levels or timestamps.
+        """.trimIndent()
+        val generated = OpenAiDirectClient().generateWatchlistJson(key, modelId, instruction, prompt)
+        val rawJson = generated.getOrElse { return@withContext Result.failure(it) }
+        val parsed = runCatching {
+            parseWatchlistSignalResponse(
+                jsonText = stripMarkdownFences(rawJson), symbol = symbol, config = config,
+                modelName = OpenAiKeyStore.normalizeModel(modelId), candleFingerprint = fp,
+                dtfCandles = d, etfCandles = e, cetfCandles = lower, quote = quote,
+                recentApprovedFingerprints = recentApprovedFingerprints,
+                deterministicComparison = deterministicComparison, nowMs = nowMs
+            )
+        }.getOrElse { return@withContext Result.failure(IllegalStateException(SecretRedactor.sanitize(it.message, key))) }
+        val drawings = generateOpenAiChartDrawings(key, modelId, parsed, d, e, lower)
+            .getOrElse { return@withContext Result.failure(it) }
+        val finalSnapshot = mergeAndValidateDrawingsIntoSnapshot(
+            original = parsed,
+            drawings = drawings,
+            config = config,
+            dtfCandles = d,
+            etfCandles = e,
+            cetfCandles = lower,
+            quote = quote,
+            recentApprovedFingerprints = recentApprovedFingerprints,
+            nowMs = nowMs
+        ).copy(providerLabel = "OpenAI Watchlist Backup #3")
+        if (!WatchlistProviderRecycling.isUsable(finalSnapshot)) {
+            return@withContext Result.failure(
+                IllegalStateException("OpenAI Watchlist candidate failed final SMC safety validation.")
+            )
+        }
+        Result.success(finalSnapshot)
+    }
+
+    private suspend fun generateOpenAiChartDrawings(
+        apiKey: String, modelId: String, snapshot: AiSmcAnalysisSnapshot,
+        dtfCandles: List<Candle>, etfCandles: List<Candle>, cetfCandles: List<Candle>
+    ): Result<ChartDrawingsResult> = withContext(Dispatchers.IO) {
+        val analysisJson = serializeAnalysisForDrawings(snapshot)
+        val prompt = buildDrawingsPrompt(
+            analysisSnapshot = snapshot, analysisJson = analysisJson,
+            dtfCandles = dtfCandles.takeLast(CANDLES_PER_TF_DTF),
+            etfCandles = etfCandles.takeLast(CANDLES_PER_TF_LOWER),
+            cetfCandles = cetfCandles.takeLast(CANDLES_PER_TF_LOWER)
+        )
+        val generated = OpenAiDirectClient().generateWatchlistJson(
+            apiKey = apiKey, modelId = modelId,
+            systemInstruction = CHART_DRAWINGS_SYSTEM_INSTRUCTION, prompt = prompt
+        )
+        val rawJson = generated.getOrElse { return@withContext Result.failure(it) }
+        runCatching {
+            parseAndGroundDrawings(
+                jsonText = stripMarkdownFences(rawJson), symbol = snapshot.symbol,
+                dtfTf = snapshot.dtf.timeframe, etfTf = snapshot.etf.timeframe, cetfTf = snapshot.cetf.timeframe,
+                dtfCandles = dtfCandles, etfCandles = etfCandles, cetfCandles = cetfCandles,
+                modelName = OpenAiKeyStore.normalizeModel(modelId)
+            )
+        }.fold(
+            onSuccess = { Result.success(it) },
+            onFailure = { Result.failure(IllegalStateException(SecretRedactor.sanitize(it.message, apiKey))) }
+        )
+    }
     suspend fun analyzeWatchlistSignal(
         apiKey: String,
         modelId: String,
@@ -950,5 +1039,60 @@ class GeminiDirectClient(
             providerLabel = "${original.providerLabel} + SMC Drawings",
             drawingsGeneratedByKey2 = true
         )
+
+        /**
+         * Re-run the shared safety validator after the separate drawings pass so
+         * candle-grounded CETF CHOCH/MSS/BOS evidence is included in approval.
+         */
+        fun mergeAndValidateDrawingsIntoSnapshot(
+            original: AiSmcAnalysisSnapshot,
+            drawings: ChartDrawingsResult,
+            config: MtfConfig,
+            dtfCandles: List<Candle>,
+            etfCandles: List<Candle>,
+            cetfCandles: List<Candle>,
+            quote: MarketQuote?,
+            recentApprovedFingerprints: Set<String>,
+            nowMs: Long
+        ): AiSmcAnalysisSnapshot {
+            val merged = mergeDrawingsIntoSnapshot(original, drawings)
+            val plan = merged.signalPlan
+            val candidateFingerprint = if (plan != null) {
+                AiSafetyValidator.buildSignalFingerprint(
+                    merged.symbol, plan.direction, plan.entryMid, plan.stopLoss, plan.takeProfit1
+                )
+            } else ""
+            val validation = AiSafetyValidator.validate(
+                symbol = merged.symbol,
+                config = config,
+                dtfCandles = dtfCandles,
+                etfCandles = etfCandles,
+                cetfCandles = cetfCandles,
+                decision = merged.decision,
+                dtfBias = merged.dtf.bias,
+                etfBias = merged.etf.bias,
+                cetfBias = merged.cetf.bias,
+                entryLow = plan?.entryLow,
+                entryHigh = plan?.entryHigh,
+                entryMid = plan?.entryMid,
+                stopLoss = plan?.stopLoss,
+                takeProfit1 = plan?.takeProfit1,
+                takeProfit2 = plan?.takeProfit2,
+                annotations = merged.allAnnotations,
+                quote = quote,
+                isAiGenerated = true,
+                minRiskReward = config.minRiskReward,
+                nowMs = nowMs,
+                recentApprovedFingerprints = recentApprovedFingerprints,
+                candidateFingerprint = candidateFingerprint,
+                expiresAtMs = merged.expiresAtMs
+            )
+            val lifecycle = if (validation.approved && plan != null) {
+                AiSignalLifecycleStatus.WAITING_FOR_ENTRY
+            } else {
+                AiSignalLifecycleStatus.REJECTED
+            }
+            return merged.copy(safetyValidation = validation, lifecycleStatus = lifecycle)
+        }
     }
 }

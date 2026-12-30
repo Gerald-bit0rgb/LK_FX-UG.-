@@ -28,26 +28,27 @@ private val Context.lkfxDataStore by preferencesDataStore(name = "lkfx_prefs")
 
 data class ChartOverlaySettings(
     val showVolume: Boolean = true,
-    val showSwings: Boolean = false,
-    val showStructure: Boolean = false,
-    val showFvg: Boolean = false,
-    val showOrderBlocks: Boolean = false,
+    // Native SMC overlays are enabled by default; advanced block types stay optional to keep charts readable.
+    val showSwings: Boolean = true,
+    val showStructure: Boolean = true,
+    val showFvg: Boolean = true,
+    val showOrderBlocks: Boolean = true,
     val showRejectionBlocks: Boolean = false,
     val showBreakerBlocks: Boolean = false,
-    val showLiquidity: Boolean = false,
-    val showPremiumDiscount: Boolean = false,
+    val showLiquidity: Boolean = true,
+    val showPremiumDiscount: Boolean = true,
     val showSessionLevels: Boolean = false,
-    // AI-powered three-timeframe chart annotation visibility controls (requires Key #2)
-    val showAiAnnotations: Boolean = true,
-    val showAiDtf: Boolean = true,
-    val showAiEtf: Boolean = true,
-    val showAiCetf: Boolean = true,
-    val showAiSwings: Boolean = true,
-    val showAiBosChoch: Boolean = true,
-    val showAiLiquidity: Boolean = true,
-    val showAiOrderBlocks: Boolean = true,
-    val showAiFvgs: Boolean = true,
-    val showAiPremiumDiscount: Boolean = true
+    // AI annotations are not used on the open chart. AI providers belong to Watchlist only.
+    val showAiAnnotations: Boolean = false,
+    val showAiDtf: Boolean = false,
+    val showAiEtf: Boolean = false,
+    val showAiCetf: Boolean = false,
+    val showAiSwings: Boolean = false,
+    val showAiBosChoch: Boolean = false,
+    val showAiLiquidity: Boolean = false,
+    val showAiOrderBlocks: Boolean = false,
+    val showAiFvgs: Boolean = false,
+    val showAiPremiumDiscount: Boolean = false
 )
 
 data class AppPreferences(
@@ -102,6 +103,7 @@ class PreferencesStore(private val context: Context) {
         val OV_AI_FVG = booleanPreferencesKey("ov_ai_fvg")
         val OV_AI_PD = booleanPreferencesKey("ov_ai_pd")
         val OV_AI_ONLY_MIGRATED = booleanPreferencesKey("ov_ai_only_migrated_v1")
+        val OV_SMC_ONLY_MIGRATED = booleanPreferencesKey("smc_only_chart_overlay_migrated_v1")
 
         val EXT_BARS = intPreferencesKey("smc_ext_bars")
         val INT_BARS = intPreferencesKey("smc_int_bars")
@@ -136,25 +138,25 @@ class PreferencesStore(private val context: Context) {
             watchlistSymbols = p[Keys.WATCHLIST] ?: emptySet(),
             overlays = ChartOverlaySettings(
                 showVolume = p[Keys.OV_VOL] ?: true,
-                showSwings = p[Keys.OV_SWINGS] ?: false,
-                showStructure = p[Keys.OV_STRUCT] ?: false,
-                showFvg = p[Keys.OV_FVG] ?: false,
-                showOrderBlocks = p[Keys.OV_OB] ?: false,
+                showSwings = p[Keys.OV_SWINGS] ?: true,
+                showStructure = p[Keys.OV_STRUCT] ?: true,
+                showFvg = p[Keys.OV_FVG] ?: true,
+                showOrderBlocks = p[Keys.OV_OB] ?: true,
                 showRejectionBlocks = p[Keys.OV_RB] ?: false,
                 showBreakerBlocks = p[Keys.OV_BB] ?: false,
-                showLiquidity = p[Keys.OV_LIQ] ?: false,
-                showPremiumDiscount = p[Keys.OV_PD] ?: false,
+                showLiquidity = p[Keys.OV_LIQ] ?: true,
+                showPremiumDiscount = p[Keys.OV_PD] ?: true,
                 showSessionLevels = p[Keys.OV_SESS] ?: false,
-                showAiAnnotations = p[Keys.OV_AI_ALL] ?: true,
-                showAiDtf = p[Keys.OV_AI_DTF] ?: true,
-                showAiEtf = p[Keys.OV_AI_ETF] ?: true,
-                showAiCetf = p[Keys.OV_AI_CETF] ?: true,
-                showAiSwings = p[Keys.OV_AI_SWINGS] ?: true,
-                showAiBosChoch = p[Keys.OV_AI_BOS] ?: true,
-                showAiLiquidity = p[Keys.OV_AI_LIQ] ?: true,
-                showAiOrderBlocks = p[Keys.OV_AI_OB] ?: true,
-                showAiFvgs = p[Keys.OV_AI_FVG] ?: true,
-                showAiPremiumDiscount = p[Keys.OV_AI_PD] ?: true
+                showAiAnnotations = p[Keys.OV_AI_ALL] ?: false,
+                showAiDtf = p[Keys.OV_AI_DTF] ?: false,
+                showAiEtf = p[Keys.OV_AI_ETF] ?: false,
+                showAiCetf = p[Keys.OV_AI_CETF] ?: false,
+                showAiSwings = p[Keys.OV_AI_SWINGS] ?: false,
+                showAiBosChoch = p[Keys.OV_AI_BOS] ?: false,
+                showAiLiquidity = p[Keys.OV_AI_LIQ] ?: false,
+                showAiOrderBlocks = p[Keys.OV_AI_OB] ?: false,
+                showAiFvgs = p[Keys.OV_AI_FVG] ?: false,
+                showAiPremiumDiscount = p[Keys.OV_AI_PD] ?: false
             ),
             smcConfig = SmcConfig(
                 externalLeftBars = ext,
@@ -246,33 +248,39 @@ class PreferencesStore(private val context: Context) {
         }
     }
 
-    suspend fun ensureAiOnlyChartOverlayDefaults() {
+    suspend fun ensureSmcOnlyChartOverlayDefaults() {
         val current = context.lkfxDataStore.data.first()
-        if (current[Keys.OV_AI_ONLY_MIGRATED] == true) return
-        val hasLegacyDiagnosticEnabled = listOf(
-            Keys.OV_SWINGS,
-            Keys.OV_STRUCT,
-            Keys.OV_FVG,
-            Keys.OV_OB,
-            Keys.OV_RB,
-            Keys.OV_BB,
-            Keys.OV_LIQ,
-            Keys.OV_PD,
-            Keys.OV_SESS
+        if (current[Keys.OV_SMC_ONLY_MIGRATED] == true) return
+        val hasAnySmcLayer = listOf(
+            Keys.OV_SWINGS, Keys.OV_STRUCT, Keys.OV_FVG, Keys.OV_OB,
+            Keys.OV_RB, Keys.OV_BB, Keys.OV_LIQ, Keys.OV_PD, Keys.OV_SESS
         ).any { current[it] == true }
-        if (!hasLegacyDiagnosticEnabled) return
         context.lkfxDataStore.edit { prefs ->
-            if (prefs[Keys.OV_AI_ONLY_MIGRATED] != true) {
-                prefs[Keys.OV_SWINGS] = false
-                prefs[Keys.OV_STRUCT] = false
-                prefs[Keys.OV_FVG] = false
-                prefs[Keys.OV_OB] = false
-                prefs[Keys.OV_RB] = false
-                prefs[Keys.OV_BB] = false
-                prefs[Keys.OV_LIQ] = false
-                prefs[Keys.OV_PD] = false
-                prefs[Keys.OV_SESS] = false
-                prefs[Keys.OV_AI_ONLY_MIGRATED] = true
+            if (prefs[Keys.OV_SMC_ONLY_MIGRATED] != true) {
+                // Preserve existing user selections. If all SMC layers are off, enable the core chart layers.
+                if (!hasAnySmcLayer) {
+                    prefs[Keys.OV_SWINGS] = true
+                    prefs[Keys.OV_STRUCT] = true
+                    prefs[Keys.OV_FVG] = true
+                    prefs[Keys.OV_OB] = true
+                    prefs[Keys.OV_LIQ] = true
+                    prefs[Keys.OV_PD] = true
+                    prefs[Keys.OV_RB] = false
+                    prefs[Keys.OV_BB] = false
+                    prefs[Keys.OV_SESS] = false
+                }
+                // Open Chart is SMC-engine-only: suppress legacy AI chart annotations.
+                prefs[Keys.OV_AI_ALL] = false
+                prefs[Keys.OV_AI_DTF] = false
+                prefs[Keys.OV_AI_ETF] = false
+                prefs[Keys.OV_AI_CETF] = false
+                prefs[Keys.OV_AI_SWINGS] = false
+                prefs[Keys.OV_AI_BOS] = false
+                prefs[Keys.OV_AI_LIQ] = false
+                prefs[Keys.OV_AI_OB] = false
+                prefs[Keys.OV_AI_FVG] = false
+                prefs[Keys.OV_AI_PD] = false
+                prefs[Keys.OV_SMC_ONLY_MIGRATED] = true
             }
         }
     }
@@ -280,6 +288,7 @@ class PreferencesStore(private val context: Context) {
     suspend fun updateOverlays(overlays: ChartOverlaySettings) {
         context.lkfxDataStore.edit {
             it[Keys.OV_AI_ONLY_MIGRATED] = true
+            it[Keys.OV_SMC_ONLY_MIGRATED] = true
             it[Keys.OV_VOL] = overlays.showVolume
             it[Keys.OV_SWINGS] = overlays.showSwings
             it[Keys.OV_STRUCT] = overlays.showStructure

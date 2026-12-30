@@ -387,18 +387,4 @@ class AiDualSystemsTest {
         assertNotEquals(fpEur, fpBtc)
     }
 
-    @Test
-    fun `onChartOpened uses Algorithmic SMC Engine without crashing`() {
-        val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = TradingViewModel(PreferencesStore(app), app)
-        try {
-            AiCircuitBreaker.recordFailure(IllegalStateException("Firebase App Check token is invalid."), nowMs = System.currentTimeMillis())
-
-            vm.onChartOpened("XAUUSD")
-            assertEquals("XAUUSD", vm.state.value.openChartAiSymbol)
-            assertTrue(vm.state.value.openChartAiStatus.contains("SMC") || vm.state.value.openChartAiStatus.contains("Analyzing"))
-        } finally {
-            vm.clearForTest()
-        }
-    }
 }
