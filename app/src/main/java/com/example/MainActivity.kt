@@ -337,7 +337,6 @@ private fun AuthenticatedTerminal(
 
     val marketState by tradingVm.state.collectAsStateWithLifecycle()
     val prefs by tradingVm.preferences.collectAsStateWithLifecycle()
-    val aiConfigs by tradingVm.aiConfigs.collectAsStateWithLifecycle()
     val guestDrawings by tradingVm.guestDrawings.collectAsStateWithLifecycle()
     val guestTrades by tradingVm.guestTrades.collectAsStateWithLifecycle()
     val guestAlerts by tradingVm.guestAlerts.collectAsStateWithLifecycle()
@@ -379,8 +378,20 @@ private fun AuthenticatedTerminal(
             }
         }
     }
+    LaunchedEffect(prefs.notificationsEnabled) {
+        if (prefs.notificationsEnabled &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !SignalNotificationHelper.hasNotificationPermission(context)
+        ) {
+            val permPrefs = context.getSharedPreferences("lkfx_notif_prompt", android.content.Context.MODE_PRIVATE)
+            if (!permPrefs.getBoolean("prompted_once_v1", false)) {
+                permPrefs.edit().putBoolean("prompted_once_v1", true).apply()
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
     val handleToggleWatchlist: (String) -> Unit = { sym ->
-        val adding = sym !in prefs.watchlistSymbols
+        val adding = sym.uppercase() !in prefs.manualWatchlistSymbols
         tradingVm.toggleWatchlist(sym)
         if (adding && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             !SignalNotificationHelper.hasNotificationPermission(context)
@@ -389,7 +400,7 @@ private fun AuthenticatedTerminal(
         }
         scope.launch {
             snackbarHostState.showSnackbar(
-                if (adding) "$sym added to Signal Watchlist." else "$sym removed from Signal Watchlist."
+                if (adding) "$sym pinned to Manual Watchlist." else "$sym unpinned from Manual Watchlist."
             )
         }
     }
@@ -440,13 +451,18 @@ private fun AuthenticatedTerminal(
         }
     }
 
-    // Primary approved AI SMC signal notifications (Gemini holds final decision authority)
+    // Approved deterministic 3-TF SMC signal notifications
     LaunchedEffect(tradingVm, userVm, prefs.timezoneId) {
         SignalNotificationHelper.ensureChannel(context)
-        tradingVm.aiSignalEvents.collect { snap ->
-            if (!snap.isApprovedAiSignal) return@collect
+        tradingVm.smcSignalEvents.collect { snap ->
+            if (!snap.isApprovedSignal) return@collect
             val plan = snap.signalPlan ?: return@collect
-            SignalNotificationHelper.notifyAiTradeSignal(context = context, snapshot = snap, tzId = prefs.timezoneId)
+            val posted = SignalNotificationHelper.notifySmcTradeSignal(context = context, snapshot = snap, tzId = prefs.timezoneId)
+            if (!posted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !SignalNotificationHelper.hasNotificationPermission(context)
+            ) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
             val entry = FormatUtils.formatPrice(plan.entryMid, snap.symbol)
             val sl = FormatUtils.formatPrice(plan.stopLoss, snap.symbol)
             val tp1 = FormatUtils.formatPrice(plan.takeProfit1, snap.symbol)
@@ -454,18 +470,18 @@ private fun AuthenticatedTerminal(
             val summary = "${plan.direction.label} Entry $entry · SL $sl · TP1 $tp1 · TP2 $tp2"
             userVm?.logSignalNotification(
                 symbol = snap.symbol,
-                title = "LK_FX — NEW ${plan.direction.label} SIGNAL (${snap.symbol})",
-                message = "$summary · AI APPROVED"
+                title = "LK_FX — ${snap.symbol} ${plan.direction.label} CONFIRMED",
+                message = "$summary · ${snap.dtf.timeframe}→${snap.etf.timeframe}→${snap.cetf.timeframe}"
             )
-            snackbarHostState.showSnackbar("AI ${snap.symbol}: $summary")
+            snackbarHostState.showSnackbar("SMC ${snap.symbol}: $summary")
         }
     }
 
-    // AI signal lifecycle notifications (Entry, TP1, Breakeven, TP2, SL, Expired, Invalidated)
+    // SMC signal lifecycle notifications (Entry, TP1, Breakeven, TP2, SL, Expired, Invalidated)
     LaunchedEffect(tradingVm, userVm, prefs.timezoneId) {
         SignalNotificationHelper.ensureChannel(context)
-        tradingVm.aiLifecycleEvents.collect { evt ->
-            SignalNotificationHelper.notifyAiLifecycleUpdate(
+        tradingVm.smcLifecycleEvents.collect { evt ->
+            SignalNotificationHelper.notifySmcLifecycleUpdate(
                 context = context,
                 snapshot = evt.snapshot,
                 newStatus = evt.newStatus,
@@ -476,28 +492,10 @@ private fun AuthenticatedTerminal(
             val msg = "${evt.newStatus.label} @ $liveStr"
             userVm?.logSignalNotification(
                 symbol = evt.snapshot.symbol,
-                title = "${evt.snapshot.symbol} AI · ${evt.newStatus.label}",
+                title = "${evt.snapshot.symbol} · ${evt.newStatus.label}",
                 message = msg
             )
-            snackbarHostState.showSnackbar("AI ${evt.snapshot.symbol}: $msg")
-        }
-    }
-
-    // Legacy diagnostic engine events do NOT issue final trading signal notifications
-    LaunchedEffect(tradingVm) {
-        tradingVm.signalEvents.collect { evt ->
-            val side = if (evt.plan.direction == MarketBias.BULLISH) "BUY" else "SELL"
-            snackbarHostState.showSnackbar("Diagnostic ${evt.symbol} ($side) — awaiting Gemini AI approval")
-        }
-    }
-
-    // Dispatch trade lifecycle alerts for legacy diagnostic tracking only when needed
-    LaunchedEffect(tradingVm, userVm) {
-        SignalNotificationHelper.ensureChannel(context)
-        tradingVm.lifecycleEvents.collect { evt ->
-            val liveStr = FormatUtils.formatPrice(evt.livePrice, evt.symbol)
-            val msg = "Diagnostic ${evt.milestone.label} @ $liveStr"
-            snackbarHostState.showSnackbar("${evt.symbol}: $msg")
+            snackbarHostState.showSnackbar("${evt.snapshot.symbol}: $msg")
         }
     }
 
@@ -561,14 +559,11 @@ private fun AuthenticatedTerminal(
     var selectedMoreTool by remember { mutableStateOf<MoreTool?>(null) }
     var riskCalcPrefill by remember { mutableStateOf<RiskCalcPrefill?>(null) }
 
-    // When a notification is touched, automatically navigate to Charts, load that pair, and show AI annotations
+    // When a notification is touched, navigate straight to the full-screen chart for that pair
     val pendingNavSymbol by MainActivity.pendingNavigationSymbol
     LaunchedEffect(pendingNavSymbol) {
         pendingNavSymbol?.let { sym ->
             tradingVm.selectInstrument(sym)
-            if (!prefs.overlays.showAiAnnotations) {
-                tradingVm.updateOverlays(prefs.overlays.copy(showAiAnnotations = true))
-            }
             currentTab = TerminalTab.CHARTS
             selectedMoreTool = null
             MainActivity.pendingNavigationSymbol.value = null
@@ -640,12 +635,14 @@ private fun AuthenticatedTerminal(
                     tzId = prefs.timezoneId,
                     overlays = prefs.overlays,
                     savedDrawings = savedDrawings,
-                    watchlistSymbols = prefs.watchlistSymbols,
+                    manualWatchlistSymbols = prefs.manualWatchlistSymbols,
+                    autoWatchlistSymbols = prefs.autoWatchlistSymbols,
                     defaultBalance = prefs.accountBalance,
                     defaultRiskPct = prefs.riskPercent,
                     onSelectSymbol = { tradingVm.selectInstrument(it) },
                     onSelectTimeframe = { tradingVm.selectTimeframe(it) },
                     onSelectDirectionTimeframe = { tradingVm.selectDirectionTimeframe(it) },
+                    onSelectCetfView = { tradingVm.loadCetfChart(force = false) },
                     onSyncChartsToMtf = { tradingVm.syncChartTimeframesWithMtf() },
                     onRefresh = { tradingVm.loadSelectedChart(force = true) },
                     onUpdateOverlays = { tradingVm.updateOverlays(it) },
@@ -690,18 +687,18 @@ private fun AuthenticatedTerminal(
                 TerminalTab.ANALYSIS -> AnalysisScreen(
                     state = marketState,
                     tzId = prefs.timezoneId,
+                    manualWatchlistCount = prefs.manualWatchlistSymbols.size,
+                    autoWatchlistCount = prefs.autoWatchlistSymbols.size,
                     defaultBalance = prefs.accountBalance,
                     defaultRiskPct = prefs.riskPercent,
                     onUpdateMtfConfig = { tradingVm.updateMtfConfig(it) },
                     onRunMtf = { tradingVm.runMtfAnalysis() },
-                    onRunAi = { tradingVm.runAiAnalysis(it) },
-                    onSendChat = { tradingVm.sendChatMessage(it) },
                     onArchiveAnalysis = {
                         if (userVm != null) {
                             userVm.saveAnalysis(it)
                         } else {
                             tradingVm.saveGuestAnalysis(it)
-                            scope.launch { snackbarHostState.showSnackbar("Analysis archived locally (Guest mode).") }
+                            scope.launch { snackbarHostState.showSnackbar("Snapshot archived locally (Guest mode).") }
                         }
                     },
                     onAddAlert = {
@@ -732,17 +729,22 @@ private fun AuthenticatedTerminal(
                         selectedMoreTool = MoreTool.ANALYSES
                         currentTab = TerminalTab.MORE
                     },
+                    onInspectSymbol = {
+                        tradingVm.selectInstrument(it)
+                        currentTab = TerminalTab.CHARTS
+                    },
                     onSendToRiskCalc = openRiskCalc,
-                    onToggleAutoAiMonitor = { enabled -> tradingVm.updateAutoAiMonitorEnabled(enabled) },
-                    onScanWatchlistAi = { force -> tradingVm.runWatchlistAiScan(force = force) }
+                    onToggleAutoSmcMonitor = { enabled -> tradingVm.updateAutoSmcMonitorEnabled(enabled) },
+                    onScanWatchlistSmc = { force -> tradingVm.runWatchlistSmcScan(force = force) }
                 )
                 TerminalTab.SIGNALS -> ScannerSignalsScreen(
                     state = marketState,
-                    watchlistSymbols = prefs.watchlistSymbols,
+                    manualWatchlistSymbols = prefs.manualWatchlistSymbols,
+                    autoWatchlistSymbols = prefs.autoWatchlistSymbols,
                     defaultBalance = prefs.accountBalance,
                     defaultRiskPct = prefs.riskPercent,
                     onRunScan = { tradingVm.runMarketScanner() },
-                    onCheckWatchlist = { tradingVm.runWatchlistAiScan(force = true) },
+                    onCheckWatchlist = { tradingVm.runWatchlistSmcScan(force = true) },
                     onToggleWatchlist = handleToggleWatchlist,
                     onInspectSymbol = {
                         tradingVm.selectInstrument(it)
@@ -770,7 +772,6 @@ private fun AuthenticatedTerminal(
                     },
                     marketState = marketState,
                     prefs = prefs,
-                    aiConfigs = aiConfigs,
                     tradesState = tradesState,
                     analysesState = analysesState,
                     alertsState = alertsState,
@@ -829,12 +830,6 @@ private fun AuthenticatedTerminal(
                     onRefreshNews = { tradingVm.fetchNews() },
                     onRefreshCalendar = { tradingVm.fetchEconomicCalendar(forceRefresh = true) },
                     riskPrefill = riskCalcPrefill,
-                    onSaveTauric = { s, u, m, k, e -> tradingVm.saveTauricProvider(s, u, m, k, e) },
-                    onSaveTestCustomGeminiKey = { role, key, model -> tradingVm.saveAndTestCustomGeminiKey(role, key, model) },
-                    onSaveTestOpenAiKey = { key, model -> tradingVm.saveAndTestOpenAiKey(key, model) },
-                    onClearOpenAiKey = { tradingVm.clearOpenAiKey() },
-                    onTestCustomGeminiKey = { role, key, model -> tradingVm.testCustomGeminiKey(role, key, model) },
-                    onClearCustomGeminiKey = { role -> tradingVm.clearCustomGeminiKey(role) },
                     onSaveOandaCredentials = { tok, acct, env -> tradingVm.saveAndTestOandaCredentials(tok, acct, env) },
                     onClearOandaCredentials = { tradingVm.clearOandaCredentials() },
                     onTimezoneChange = { tradingVm.updateTimezone(it) },

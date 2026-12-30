@@ -2,58 +2,50 @@ package com.example.ui.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.ai.AiOrchestrator
-import com.example.data.ai.AiCircuitBreaker
-import com.example.data.ai.CustomGeminiUiState
-import com.example.data.ai.CustomGeminiConfig
-import com.example.data.ai.GeminiDirectClient
-import com.example.data.ai.GeminiJobRole
-import com.example.data.ai.GeminiKeyStore
-import com.example.data.ai.GeminiSmcEngine
-import com.example.data.ai.OpenAiKeyStore
-import com.example.data.ai.OpenAiDirectClient
-import com.example.data.ai.OpenAiUiState
-import com.example.data.ai.WatchlistProviderRecycling
-import com.example.domain.engine.AlgorithmicSmcEngine
-import com.example.data.ai.SecretRedactor
-import com.example.data.local.AiSignalStore
+import com.example.core.FormatUtils
 import com.example.data.local.AppPreferences
 import com.example.data.local.ChartOverlaySettings
 import com.example.data.local.PreferencesStore
-import com.example.data.model.AiChatMessage
-import com.example.data.model.AiProviderConfig
-import com.example.data.model.AiProviderRunResult
-import com.example.data.model.AiProviderSlot
-import com.example.data.model.AiSignalLifecycleStatus
-import com.example.data.model.AiSmcAnalysisSnapshot
+import com.example.data.local.SignalStore
+import com.example.data.marketdata.ConnectionStatus
+import com.example.data.marketdata.DataFreshness
+import com.example.data.marketdata.PriceNormalizer
+import com.example.data.marketdata.ProviderId
 import com.example.data.model.AssetClass
 import com.example.data.model.AutoMonitorStatus
 import com.example.data.model.BreakMethod
 import com.example.data.model.Candle
 import com.example.data.model.FeedStatus
 import com.example.data.model.Instrument
+import com.example.data.model.JournalTrade
 import com.example.data.model.MarketQuote
 import com.example.data.model.MtfAnalysisResult
 import com.example.data.model.MtfConfig
+import com.example.data.model.PriceAlert
 import com.example.data.model.ProviderType
+import com.example.data.model.SavedAnalysis
 import com.example.data.model.SavedDrawing
 import com.example.data.model.SessionLevelSet
-import com.example.core.FormatUtils
 import com.example.data.model.SetupStatus
+import com.example.data.model.SignalLifecycleStatus
 import com.example.data.model.SmcAnalysisResult
 import com.example.data.model.SmcConfig
+import com.example.data.model.SmcSignalSnapshot
 import com.example.data.model.SupportedInstruments
 import com.example.data.model.Timeframe
 import com.example.data.model.TradePlan
+import com.example.data.model.WatchlistPairScanState
+import com.example.data.model.WatchlistPairStatus
 import com.example.data.network.EconomicEvent
 import com.example.data.network.MarketDataService
 import com.example.data.network.NewsArticle
-import com.example.domain.engine.AiSafetyValidator
 import com.example.domain.engine.KillzoneStatus
 import com.example.domain.engine.LifecycleNotificationEvent
 import com.example.domain.engine.MtfEngine
 import com.example.domain.engine.SessionEngine
 import com.example.domain.engine.SignalMilestone
+import com.example.domain.engine.SignalSafetyValidator
+import com.example.domain.engine.SmcDecisionEngine
 import com.example.domain.engine.SmcEngine
 import com.example.domain.engine.TradeLifecycleEngine
 import com.example.domain.engine.TradingSessionStatus
@@ -78,6 +70,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 data class ScannerRow(
     val instrument: Instrument,
@@ -91,9 +86,9 @@ data class SignalAlertEvent(
     val plan: TradePlan
 )
 
-data class AiLifecycleAlertEvent(
-    val snapshot: AiSmcAnalysisSnapshot,
-    val newStatus: AiSignalLifecycleStatus,
+data class SmcLifecycleAlertEvent(
+    val snapshot: SmcSignalSnapshot,
+    val newStatus: SignalLifecycleStatus,
     val livePrice: Double
 )
 
@@ -130,7 +125,7 @@ object DualChartTickUpdater {
                 closed = false
             )
         }
-        return updated.takeLast(200) to rolledNewCandle
+        return updated.takeLast(250) to rolledNewCandle
     }
 
     fun applyLiveCandleUpdate(
@@ -145,7 +140,7 @@ object DualChartTickUpdater {
         }
         val idx = updated.indexOfLast { it.openTimeMs == live.openTimeMs }
         if (idx >= 0) updated[idx] = live else updated.add(live)
-        return updated.takeLast(200) to (live.closed || rolledNewCandle)
+        return updated.takeLast(250) to (live.closed || rolledNewCandle)
     }
 }
 
@@ -167,6 +162,10 @@ data class MarketUiState(
     val directionCandlesError: String? = null,
     val directionSmcResult: SmcAnalysisResult? = null,
     val directionSessionLevels: SessionLevelSet = SessionLevelSet(),
+    val cetfCandles: List<Candle> = emptyList(),
+    val cetfCandlesLoading: Boolean = false,
+    val cetfCandlesError: String? = null,
+    val cetfSmcResult: SmcAnalysisResult? = null,
     val sessions: List<TradingSessionStatus> = SessionEngine.evaluateSessions(),
     val killzones: List<KillzoneStatus> = SessionEngine.evaluateKillzones(),
     val fxWeekendClosed: Boolean = SessionEngine.isFxWeekendClosed(),
@@ -178,11 +177,11 @@ data class MarketUiState(
     val scannerLoading: Boolean = false,
     val watchlistSignals: Map<String, MtfAnalysisResult> = emptyMap(),
     val watchlistChecking: Boolean = false,
-    val aiRunning: Boolean = false,
-    val aiResults: List<AiProviderRunResult> = emptyList(),
-    val aiError: String? = null,
-    val chatMessages: List<AiChatMessage> = emptyList(),
-    val chatStreaming: Boolean = false,
+    val smcSnapshot: SmcSignalSnapshot? = null,
+    val smcSnapshotsBySymbol: Map<String, SmcSignalSnapshot> = emptyMap(),
+    val smcHistory: List<SmcSignalSnapshot> = emptyList(),
+    val smcScanRunning: Boolean = false,
+    val smcScanError: String? = null,
     val news: List<NewsArticle> = emptyList(),
     val newsLoading: Boolean = false,
     val newsError: String? = null,
@@ -200,25 +199,8 @@ data class MarketUiState(
     val oandaTesting: Boolean = false,
     val oandaStatusMessage: String? = null,
     val oandaError: String? = null,
-    val providerStatuses: List<Pair<com.example.data.marketdata.ProviderId, com.example.data.marketdata.ConnectionStatus>> = emptyList(),
-    val sessionApiKeys: Map<AiProviderSlot, String> = emptyMap(),
+    val providerStatuses: List<Pair<ProviderId, ConnectionStatus>> = emptyList(),
     val sessionLevelsBySymbol: Map<String, SessionLevelSet> = emptyMap(),
-    // Gemini provider chain: keyless Firebase AI Logic Main Gemini first,
-    // then encrypted Backup #1 and Backup #2 as sequential full-workflow replacements.
-    // The legacy state property names below are retained for saved-settings compatibility.
-    val chartAnalysisKeyState: CustomGeminiUiState = CustomGeminiUiState(GeminiJobRole.CHART_ANALYSIS),
-    val chartDrawingsKeyState: CustomGeminiUiState = CustomGeminiUiState(GeminiJobRole.CHART_DRAWINGS),
-    val openAiKeyState: OpenAiUiState = OpenAiUiState(),
-    val aiSmcSnapshot: AiSmcAnalysisSnapshot? = null,
-    val aiSmcSnapshotsBySymbol: Map<String, AiSmcAnalysisSnapshot> = emptyMap(),
-    val openChartSnapshotsBySymbol: Map<String, AiSmcAnalysisSnapshot> = emptyMap(),
-    val aiSmcHistory: List<AiSmcAnalysisSnapshot> = emptyList(),
-    val aiSmcRunning: Boolean = false,
-    val aiSmcError: String? = null,
-    val openChartDrawingsError: String? = null,
-    val openChartDrawingsOmittedCount: Int = 0,
-    val openChartAiSymbol: String? = null,
-    val openChartAiStatus: String = "Idle",
     val autoMonitorStatus: AutoMonitorStatus = AutoMonitorStatus()
 ) {
     val selectedInstrument: Instrument get() = SupportedInstruments.bySymbol(selectedSymbol)
@@ -231,16 +213,10 @@ class TradingViewModel(
 ) : ViewModel() {
 
     private val appCtx = appContext?.applicationContext
-    private val marketService = MarketDataService(appContext)
-    private val aiOrchestrator = AiOrchestrator()
-    private val geminiSmcEngine = GeminiSmcEngine() // Main keyless Firebase AI Logic SMC engine
-    private val geminiKeyStore: GeminiKeyStore? = appCtx?.let { GeminiKeyStore(it) }
-    private val geminiDirectClient = GeminiDirectClient()
-    private val openAiKeyStore: OpenAiKeyStore? = appCtx?.let { OpenAiKeyStore(it) }
-    private val openAiDirectClient = OpenAiDirectClient()
-    private var aiSignalStore: AiSignalStore? = appCtx?.let { AiSignalStore(it, "guest") }
+    private val marketService = com.example.LkFxApplication.marketDataService(appContext)
+    private var signalStore: SignalStore? = appCtx?.let { SignalStore(it, "guest") }
     private var currentUserScopeId: String = "guest"
-    private val lifecyclePrefs = appContext?.applicationContext?.getSharedPreferences(
+    private val lifecyclePrefs = appCtx?.getSharedPreferences(
         "lkfx_vm_lifecycle_state",
         android.content.Context.MODE_PRIVATE
     )
@@ -251,19 +227,16 @@ class TradingViewModel(
     val preferences: StateFlow<AppPreferences> = preferencesStore.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), AppPreferences())
 
-    val aiConfigs: StateFlow<List<AiProviderConfig>> = preferencesStore.aiConfigsFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
-
     val guestDrawings: StateFlow<List<SavedDrawing>> = preferencesStore.guestDrawingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
-    val guestTrades: StateFlow<List<com.example.data.model.JournalTrade>> = preferencesStore.guestTradesFlow
+    val guestTrades: StateFlow<List<JournalTrade>> = preferencesStore.guestTradesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
-    val guestAlerts: StateFlow<List<com.example.data.model.PriceAlert>> = preferencesStore.guestAlertsFlow
+    val guestAlerts: StateFlow<List<PriceAlert>> = preferencesStore.guestAlertsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
-    val guestAnalyses: StateFlow<List<com.example.data.model.SavedAnalysis>> = preferencesStore.guestAnalysesFlow
+    val guestAnalyses: StateFlow<List<SavedAnalysis>> = preferencesStore.guestAnalysesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     private val _signalEvents = MutableSharedFlow<SignalAlertEvent>(extraBufferCapacity = 16)
@@ -272,27 +245,21 @@ class TradingViewModel(
     private val _lifecycleEvents = MutableSharedFlow<LifecycleNotificationEvent>(extraBufferCapacity = 16)
     val lifecycleEvents: SharedFlow<LifecycleNotificationEvent> = _lifecycleEvents.asSharedFlow()
 
-    private val _aiSignalEvents = MutableSharedFlow<AiSmcAnalysisSnapshot>(extraBufferCapacity = 16)
-    val aiSignalEvents: SharedFlow<AiSmcAnalysisSnapshot> = _aiSignalEvents.asSharedFlow()
+    private val _smcSignalEvents = MutableSharedFlow<SmcSignalSnapshot>(extraBufferCapacity = 16)
+    val smcSignalEvents: SharedFlow<SmcSignalSnapshot> = _smcSignalEvents.asSharedFlow()
 
-    private val _aiLifecycleEvents = MutableSharedFlow<AiLifecycleAlertEvent>(extraBufferCapacity = 16)
-    val aiLifecycleEvents: SharedFlow<AiLifecycleAlertEvent> = _aiLifecycleEvents.asSharedFlow()
+    private val _smcLifecycleEvents = MutableSharedFlow<SmcLifecycleAlertEvent>(extraBufferCapacity = 16)
+    val smcLifecycleEvents: SharedFlow<SmcLifecycleAlertEvent> = _smcLifecycleEvents.asSharedFlow()
 
-    // Key -> (fingerprint, lastNotifiedMs) to prevent duplicate alerts across sessions
     private val notifiedSignals = mutableMapOf<String, Pair<String, Long>>()
     private val notifiedMilestones = mutableSetOf<String>()
     private val filledFingerprints = mutableSetOf<String>()
     private val tp1HitFingerprints = mutableSetOf<String>()
     private val triggeredGuestAlertIds = mutableSetOf<String>()
-    private val aiCandleFingerprints = mutableMapOf<String, String>()
-    private val openChartCandleFingerprints = mutableMapOf<String, String>()
-    private var watchlistJob: Job? = null
-    // Two strictly independent AI analysis jobs:
-    // 1. openChartAiJob -> currently open pair on ChartScreen / AnalysisScreen
-    // 2. watchlistAiScanJob -> independent scan of EVERY active watchlist pair
-    private var openChartAiJob: Job? = null
-    private var watchlistAiScanJob: Job? = null
+    private val smcCandleFingerprints = mutableMapOf<String, String>()
 
+    private var watchlistJob: Job? = null
+    private var watchlistSmcScanJob: Job? = null
     private var wsJob: Job? = null
     private var dirWsJob: Job? = null
     private var oandaStreamJob: Job? = null
@@ -306,7 +273,7 @@ class TradingViewModel(
         val rawSig = sp.getString("notified_signals_json", null)
         if (!rawSig.isNullOrBlank()) {
             runCatching {
-                val obj = org.json.JSONObject(rawSig)
+                val obj = JSONObject(rawSig)
                 obj.keys().forEach { sym ->
                     val entry = obj.optJSONObject(sym) ?: return@forEach
                     val fp = entry.optString("fp")
@@ -319,9 +286,9 @@ class TradingViewModel(
 
     private fun persistLifecycleState() {
         val sp = lifecyclePrefs ?: return
-        val sigJson = org.json.JSONObject().apply {
+        val sigJson = JSONObject().apply {
             notifiedSignals.entries.toList().takeLast(60).forEach { (sym, pair) ->
-                put(sym, org.json.JSONObject().put("fp", pair.first).put("ts", pair.second))
+                put(sym, JSONObject().put("fp", pair.first).put("ts", pair.second))
             }
         }.toString()
         sp.edit()
@@ -336,44 +303,35 @@ class TradingViewModel(
         loadPersistedLifecycleState()
         viewModelScope.launch {
             runCatching { preferencesStore.ensureSmcOnlyChartOverlayDefaults() }
+            runCatching { preferencesStore.migrateWatchlistSplitIfNeeded() }
             val savedPrefs = runCatching { preferencesStore.preferencesFlow.first() }.getOrNull()
             if (savedPrefs != null) {
                 lastSmcConfig = savedPrefs.smcConfig
                 val restoredInst = SupportedInstruments.bySymbol(savedPrefs.defaultSymbol)
                 _state.update { st ->
-                    val entryCandidate = savedPrefs.mtfConfig.entryTf
-                    val dirCandidate = savedPrefs.mtfConfig.directionTf
-                    val entryTf = if (entryCandidate in restoredInst.supportedTimeframes) {
-                        entryCandidate
-                    } else {
-                        restoredInst.supportedTimeframes.firstOrNull() ?: Timeframe.M15
-                    }
-                    val dirTf = if (dirCandidate in restoredInst.supportedTimeframes) {
-                        dirCandidate
-                    } else {
-                        restoredInst.supportedTimeframes.lastOrNull() ?: Timeframe.H4
-                    }
+                    val entryTf = savedPrefs.mtfConfig.middleTf.takeIf { it in restoredInst.supportedTimeframes }
+                        ?: restoredInst.supportedTimeframes.firstOrNull { it != Timeframe.M1 } ?: Timeframe.M15
+                    val dirTf = savedPrefs.mtfConfig.directionTf.takeIf { it in restoredInst.supportedTimeframes }
+                        ?: restoredInst.supportedTimeframes.lastOrNull() ?: Timeframe.H4
                     st.copy(
                         selectedSymbol = restoredInst.symbol,
                         selectedTimeframe = entryTf,
                         directionTimeframe = dirTf,
                         mtfConfig = savedPrefs.mtfConfig,
                         autoMonitorStatus = st.autoMonitorStatus.copy(
-                            enabled = savedPrefs.autoAiMonitorEnabled,
+                            enabled = savedPrefs.autoSmcMonitorEnabled,
                             monitoredSymbols = savedPrefs.watchlistSymbols.ifEmpty { setOf(restoredInst.symbol) }.toList()
                         )
                     )
                 }
             }
-            reloadAiStoreState()
+            reloadSignalStoreState()
             syncOandaCredentialState()
-            syncCustomGeminiKeyStates()
-            syncOpenAiKeyState()
             if (marketService.oandaProxyClient.isConfigured()) {
                 marketService.clientWsManager.start(listOf(_state.value.selectedSymbol))
                 viewModelScope.launch {
                     marketService.clientWsManager.quoteUpdates.collect { nq ->
-                        val mq = com.example.data.marketdata.PriceNormalizer.toMarketQuote(nq)
+                        val mq = PriceNormalizer.toMarketQuote(nq)
                         _state.update { st ->
                             st.copy(
                                 quotes = st.quotes + (mq.symbol to mq),
@@ -396,8 +354,8 @@ class TradingViewModel(
         viewModelScope.launch {
             refreshQuotes(silent = false)
             delay(2_000L)
-            if (preferences.value.autoAiMonitorEnabled && preferences.value.watchlistSymbols.isNotEmpty()) {
-                runWatchlistAiScan(force = false)
+            if (preferences.value.autoSmcMonitorEnabled && preferences.value.watchlistSymbols.isNotEmpty()) {
+                runWatchlistSmcScan(force = false)
             }
             var tick = 0
             while (isActive) {
@@ -411,14 +369,8 @@ class TradingViewModel(
                     )
                 }
                 refreshQuotes(silent = true)
-                val cdRem = com.example.data.ai.AiCircuitBreaker.remainingCooldownMs() / 1000L
-                if (cdRem != _state.value.autoMonitorStatus.cooldownRemainingSec) {
-                    _state.update { it.copy(autoMonitorStatus = it.autoMonitorStatus.copy(cooldownRemainingSec = cdRem)) }
-                }
-                if (tick % 3 == 0) {
-                    if (preferences.value.autoAiMonitorEnabled && preferences.value.watchlistSymbols.isNotEmpty()) {
-                        runWatchlistAiScan(force = false)
-                    }
+                if (tick % 3 == 0 && preferences.value.autoSmcMonitorEnabled && preferences.value.watchlistSymbols.isNotEmpty()) {
+                    runWatchlistSmcScan(force = false)
                 }
             }
         }
@@ -458,28 +410,18 @@ class TradingViewModel(
 
     fun selectInstrument(symbol: String) {
         val inst = SupportedInstruments.bySymbol(symbol)
-        val validEntryTf = if (_state.value.selectedTimeframe in inst.supportedTimeframes) {
-            _state.value.selectedTimeframe
-        } else {
-            inst.supportedTimeframes.firstOrNull() ?: Timeframe.M15
-        }
-        val validDirTf = if (_state.value.directionTimeframe in inst.supportedTimeframes) {
-            _state.value.directionTimeframe
-        } else {
-            inst.supportedTimeframes.lastOrNull() ?: Timeframe.H4
-        }
+        val validEntryTf = _state.value.selectedTimeframe.takeIf { it in inst.supportedTimeframes }
+            ?: inst.supportedTimeframes.firstOrNull { it != Timeframe.M1 } ?: Timeframe.M15
+        val validDirTf = _state.value.directionTimeframe.takeIf { it in inst.supportedTimeframes }
+            ?: inst.supportedTimeframes.lastOrNull() ?: Timeframe.H4
         oandaStreamJob?.cancel()
         _state.update {
             it.copy(
                 selectedSymbol = inst.symbol,
                 selectedTimeframe = validEntryTf,
                 directionTimeframe = validDirTf,
-                aiResults = emptyList(),
-                aiError = null,
-                aiSmcSnapshot = it.openChartSnapshotsBySymbol[inst.symbol.uppercase()],
-                aiSmcError = null,
-                openChartDrawingsError = null,
-                openChartDrawingsOmittedCount = 0
+                smcSnapshot = it.smcSnapshotsBySymbol[inst.symbol.uppercase()],
+                smcScanError = null
             )
         }
         viewModelScope.launch { preferencesStore.setDefaultSymbol(inst.symbol) }
@@ -503,8 +445,8 @@ class TradingViewModel(
     fun syncChartTimeframesWithMtf() {
         val inst = _state.value.selectedInstrument
         val cfg = _state.value.mtfConfig
-        val dirTf = if (cfg.directionTf in inst.supportedTimeframes) cfg.directionTf else _state.value.directionTimeframe
-        val entryTf = if (cfg.entryTf in inst.supportedTimeframes) cfg.entryTf else _state.value.selectedTimeframe
+        val dirTf = cfg.directionTf.takeIf { it in inst.supportedTimeframes } ?: _state.value.directionTimeframe
+        val entryTf = cfg.middleTf.takeIf { it in inst.supportedTimeframes } ?: _state.value.selectedTimeframe
         _state.update { it.copy(directionTimeframe = dirTf, selectedTimeframe = entryTf) }
         loadSelectedChart(force = true)
     }
@@ -512,6 +454,41 @@ class TradingViewModel(
     fun loadSelectedChart(force: Boolean = false) {
         loadDirectionChart(force)
         loadEntryChart(force)
+        if (_state.value.cetfCandles.isNotEmpty() || force) {
+            loadCetfChart(force)
+        }
+    }
+
+    fun loadCetfChart(force: Boolean = false) {
+        val inst = _state.value.selectedInstrument
+        val tf = _state.value.mtfConfig.entryTf.takeIf { it in inst.supportedTimeframes } ?: _state.value.selectedTimeframe
+        _state.update { it.copy(cetfCandlesLoading = true, cetfCandlesError = null) }
+        viewModelScope.launch {
+            val res = marketService.fetchCandles(inst, tf, limit = 250, forceRefresh = force)
+            res.onSuccess { candles ->
+                val merged = mergeTwoSessionLevels(_state.value.directionSessionLevels, _state.value.sessionLevels)
+                val smc = SmcEngine.analyze(inst.symbol, tf.code, candles, lastSmcConfig, sessionLevels = merged)
+                _state.update {
+                    if (it.selectedSymbol != inst.symbol) return@update it
+                    it.copy(
+                        cetfCandles = candles,
+                        cetfCandlesLoading = false,
+                        cetfCandlesError = null,
+                        cetfSmcResult = smc
+                    )
+                }
+            }.onFailure { err ->
+                _state.update {
+                    if (it.selectedSymbol != inst.symbol) return@update it
+                    it.copy(
+                        cetfCandles = emptyList(),
+                        cetfCandlesLoading = false,
+                        cetfCandlesError = err.localizedMessage ?: "Unable to load CETF candles for ${inst.symbol}.",
+                        cetfSmcResult = null
+                    )
+                }
+            }
+        }
     }
 
     fun loadDirectionChart(force: Boolean = false) {
@@ -525,13 +502,12 @@ class TradingViewModel(
                 directionWsConnected = false
             )
         }
-
         viewModelScope.launch {
             val res = marketService.fetchCandles(inst, tf, limit = 250, forceRefresh = force)
             res.onSuccess { candles ->
                 val rawDirSess = SessionEngine.computeSessionLevels(candles)
-                val mergedForSymbol = mergeTwoSessionLevels(rawDirSess, _state.value.sessionLevels)
-                val smc = SmcEngine.analyze(inst.symbol, tf.code, candles, lastSmcConfig, sessionLevels = mergedForSymbol)
+                val merged = mergeTwoSessionLevels(rawDirSess, _state.value.sessionLevels)
+                val smc = SmcEngine.analyze(inst.symbol, tf.code, candles, lastSmcConfig, sessionLevels = merged)
                 _state.update {
                     if (it.selectedSymbol != inst.symbol || it.directionTimeframe != tf) return@update it
                     val combined = mergeTwoSessionLevels(rawDirSess, it.sessionLevels)
@@ -569,13 +545,12 @@ class TradingViewModel(
         val tf = _state.value.selectedTimeframe
         wsJob?.cancel()
         _state.update { it.copy(candlesLoading = true, candlesError = null, wsConnected = false) }
-
         viewModelScope.launch {
             val res = marketService.fetchCandles(inst, tf, limit = 250, forceRefresh = force)
             res.onSuccess { candles ->
                 val rawEntrySess = SessionEngine.computeSessionLevels(candles)
-                val mergedSess = mergeTwoSessionLevels(_state.value.directionSessionLevels, rawEntrySess)
-                val smc = SmcEngine.analyze(inst.symbol, tf.code, candles, lastSmcConfig, sessionLevels = mergedSess)
+                val merged = mergeTwoSessionLevels(_state.value.directionSessionLevels, rawEntrySess)
+                val smc = SmcEngine.analyze(inst.symbol, tf.code, candles, lastSmcConfig, sessionLevels = merged)
                 val chartPlan = MtfEngine.buildChartTradePlan(
                     symbol = inst.symbol,
                     smc = smc,
@@ -584,15 +559,15 @@ class TradingViewModel(
                 )
                 _state.update {
                     if (it.selectedSymbol != inst.symbol || it.selectedTimeframe != tf) return@update it
-                    val finalMerged = mergeTwoSessionLevels(it.directionSessionLevels, rawEntrySess)
+                    val combined = mergeTwoSessionLevels(it.directionSessionLevels, rawEntrySess)
                     it.copy(
                         candles = candles,
                         candlesLoading = false,
                         candlesError = null,
                         smcResult = smc,
                         chartSignalPlan = chartPlan,
-                        sessionLevels = finalMerged,
-                        sessionLevelsBySymbol = it.sessionLevelsBySymbol + (inst.symbol to finalMerged)
+                        sessionLevels = combined,
+                        sessionLevelsBySymbol = it.sessionLevelsBySymbol + (inst.symbol to combined)
                     )
                 }
                 startLiveWebSocket(inst, tf)
@@ -611,8 +586,8 @@ class TradingViewModel(
         }
     }
 
-    private fun mergeTwoSessionLevels(dirLevels: SessionLevelSet, entryLevels: SessionLevelSet): SessionLevelSet {
-        return entryLevels.copy(
+    private fun mergeTwoSessionLevels(dirLevels: SessionLevelSet, entryLevels: SessionLevelSet): SessionLevelSet =
+        entryLevels.copy(
             previousDayHigh = entryLevels.previousDayHigh ?: dirLevels.previousDayHigh,
             previousDayLow = entryLevels.previousDayLow ?: dirLevels.previousDayLow,
             previousWeekHigh = entryLevels.previousWeekHigh ?: dirLevels.previousWeekHigh,
@@ -624,7 +599,6 @@ class TradingViewModel(
             newYorkHigh = entryLevels.newYorkHigh ?: dirLevels.newYorkHigh,
             newYorkLow = entryLevels.newYorkLow ?: dirLevels.newYorkLow
         )
-    }
 
     private fun ensureOandaDualStream(inst: Instrument) {
         if (oandaStreamJob?.isActive == true && _state.value.selectedSymbol == inst.symbol) return
@@ -634,66 +608,49 @@ class TradingViewModel(
         oandaStreamJob = viewModelScope.launch {
             marketService.oandaDirectClient.streamLivePrice(inst).collect { nq ->
                 val px = nq.mid ?: return@collect
-                val mq = com.example.data.marketdata.PriceNormalizer.toMarketQuote(nq)
-                var oandaDidRoll = false
-                var oandaClosedCandle: Candle? = null
+                val mq = PriceNormalizer.toMarketQuote(nq)
+                var rolled = false
                 _state.update { st ->
                     if (st.selectedSymbol != inst.symbol) return@update st
-
-                    // 1. Bucket ticks for both Entry & Direction timeframes
                     val (entryUpdated, entryRolled) = DualChartTickUpdater.applyTickToCandles(
                         st.candles, px, nq.timestampMs, st.selectedTimeframe
                     )
-                    if (entryRolled) {
-                        oandaDidRoll = true
-                        oandaClosedCandle = entryUpdated.dropLast(1).lastOrNull()
-                    }
+                    if (entryRolled) rolled = true
                     val (dirUpdated, dirRolled) = DualChartTickUpdater.applyTickToCandles(
                         st.directionCandles, px, nq.timestampMs, st.directionTimeframe
                     )
-                    val entryRecompute = entryUpdated.isNotEmpty() &&
-                        (entryRolled || st.smcResult == null || st.chartSignalPlan == null)
+                    val entryRecompute = entryUpdated.isNotEmpty() && (entryRolled || st.smcResult == null || st.chartSignalPlan == null)
                     val dirRecompute = dirUpdated.isNotEmpty() && (dirRolled || st.directionSmcResult == null)
-
                     val rawEntrySess = if (entryRecompute) SessionEngine.computeSessionLevels(entryUpdated) else st.sessionLevels
                     val rawDirSess = if (dirRecompute) SessionEngine.computeSessionLevels(dirUpdated) else st.directionSessionLevels
-                    val combinedSess = mergeTwoSessionLevels(rawDirSess, rawEntrySess)
-
+                    val combined = mergeTwoSessionLevels(rawDirSess, rawEntrySess)
                     val entrySmc = if (entryRecompute) {
-                        SmcEngine.analyze(inst.symbol, st.selectedTimeframe.code, entryUpdated, lastSmcConfig, sessionLevels = combinedSess)
+                        SmcEngine.analyze(inst.symbol, st.selectedTimeframe.code, entryUpdated, lastSmcConfig, sessionLevels = combined)
                     } else st.smcResult
                     val entryPlan = if (entrySmc != null && entryRecompute) {
-                        MtfEngine.buildChartTradePlan(
-                            symbol = inst.symbol,
-                            smc = entrySmc,
-                            quote = mq,
-                            minRiskReward = preferences.value.minRiskReward
-                        )
+                        MtfEngine.buildChartTradePlan(inst.symbol, entrySmc, mq, preferences.value.minRiskReward)
                     } else st.chartSignalPlan
                     val dirSmc = if (dirRecompute) {
-                        SmcEngine.analyze(inst.symbol, st.directionTimeframe.code, dirUpdated, lastSmcConfig, sessionLevels = combinedSess)
+                        SmcEngine.analyze(inst.symbol, st.directionTimeframe.code, dirUpdated, lastSmcConfig, sessionLevels = combined)
                     } else st.directionSmcResult
-
                     st.copy(
                         candles = entryUpdated,
                         smcResult = entrySmc,
                         chartSignalPlan = entryPlan,
-                        sessionLevels = combinedSess,
+                        sessionLevels = combined,
                         wsConnected = entryUpdated.isNotEmpty(),
                         directionCandles = dirUpdated,
                         directionSmcResult = dirSmc,
-                        directionSessionLevels = combinedSess,
+                        directionSessionLevels = combined,
                         directionWsConnected = dirUpdated.isNotEmpty(),
                         quotes = st.quotes + (inst.symbol to mq),
-                        sessionLevelsBySymbol = st.sessionLevelsBySymbol + (inst.symbol to combinedSess)
+                        sessionLevelsBySymbol = st.sessionLevelsBySymbol + (inst.symbol to combined)
                     )
                 }
                 evaluateLifecycles(_state.value.quotes)
-                if (oandaDidRoll) {
-                    refreshActiveAnnotationsOnCandleClose(inst.symbol, oandaClosedCandle)
-                    if (preferences.value.autoAiMonitorEnabled) {
-                        runWatchlistAiScan(force = false)
-                    }
+                if (rolled) {
+                    runMtfAnalysis()
+                    if (preferences.value.autoSmcMonitorEnabled) runWatchlistSmcScan(force = false)
                 }
             }
         }
@@ -718,16 +675,16 @@ class TradingViewModel(
                     val rawDirSess = if (recompute || st.directionSmcResult == null) {
                         SessionEngine.computeSessionLevels(trimmed)
                     } else st.directionSessionLevels
-                    val combinedSess = mergeTwoSessionLevels(rawDirSess, st.sessionLevels)
+                    val combined = mergeTwoSessionLevels(rawDirSess, st.sessionLevels)
                     val newSmc = if (recompute || st.directionSmcResult == null) {
-                        SmcEngine.analyze(inst.symbol, tf.code, trimmed, lastSmcConfig, sessionLevels = combinedSess)
+                        SmcEngine.analyze(inst.symbol, tf.code, trimmed, lastSmcConfig, sessionLevels = combined)
                     } else st.directionSmcResult
                     st.copy(
                         directionCandles = trimmed,
                         directionSmcResult = newSmc,
-                        directionSessionLevels = combinedSess,
+                        directionSessionLevels = combined,
                         directionWsConnected = true,
-                        sessionLevelsBySymbol = st.sessionLevelsBySymbol + (inst.symbol to combinedSess)
+                        sessionLevelsBySymbol = st.sessionLevelsBySymbol + (inst.symbol to combined)
                     )
                 }
             }
@@ -755,45 +712,32 @@ class TradingViewModel(
                         price = live.close,
                         feedStatus = FeedStatus.LIVE,
                         updatedAtMs = System.currentTimeMillis(),
-                        connectionStatus = if (existing.isBackupProvider) {
-                            com.example.data.marketdata.ConnectionStatus.BACKUP_PROVIDER
-                        } else {
-                            com.example.data.marketdata.ConnectionStatus.LIVE
-                        },
-                        freshness = com.example.data.marketdata.DataFreshness.REALTIME
+                        connectionStatus = if (existing.isBackupProvider) ConnectionStatus.BACKUP_PROVIDER else ConnectionStatus.LIVE,
+                        freshness = DataFreshness.REALTIME
                     )
                     val quotes = if (liveQuote != null) st.quotes + (inst.symbol to liveQuote) else st.quotes
-                    val rawEntrySess = if (recompute || st.smcResult == null) {
-                        SessionEngine.computeSessionLevels(trimmed)
-                    } else st.sessionLevels
-                    val combinedSess = mergeTwoSessionLevels(st.directionSessionLevels, rawEntrySess)
+                    val rawEntrySess = if (recompute || st.smcResult == null) SessionEngine.computeSessionLevels(trimmed) else st.sessionLevels
+                    val combined = mergeTwoSessionLevels(st.directionSessionLevels, rawEntrySess)
                     val newSmc = if (recompute || st.smcResult == null) {
-                        SmcEngine.analyze(inst.symbol, tf.code, trimmed, lastSmcConfig, sessionLevels = combinedSess)
+                        SmcEngine.analyze(inst.symbol, tf.code, trimmed, lastSmcConfig, sessionLevels = combined)
                     } else st.smcResult
                     val newChartPlan = if (newSmc != null && (recompute || st.chartSignalPlan == null)) {
-                        MtfEngine.buildChartTradePlan(
-                            symbol = inst.symbol,
-                            smc = newSmc,
-                            quote = liveQuote ?: st.quotes[inst.symbol],
-                            minRiskReward = preferences.value.minRiskReward
-                        )
+                        MtfEngine.buildChartTradePlan(inst.symbol, newSmc, liveQuote ?: st.quotes[inst.symbol], preferences.value.minRiskReward)
                     } else st.chartSignalPlan
                     st.copy(
                         candles = trimmed,
                         quotes = quotes,
                         smcResult = newSmc,
                         chartSignalPlan = newChartPlan,
-                        sessionLevels = combinedSess,
-                        sessionLevelsBySymbol = st.sessionLevelsBySymbol + (inst.symbol to combinedSess),
+                        sessionLevels = combined,
+                        sessionLevelsBySymbol = st.sessionLevelsBySymbol + (inst.symbol to combined),
                         wsConnected = true
                     )
                 }
                 evaluateLifecycles(_state.value.quotes)
                 if (live.closed) {
-                    refreshActiveAnnotationsOnCandleClose(inst.symbol, live)
-                    if (preferences.value.autoAiMonitorEnabled) {
-                        runWatchlistAiScan(force = false)
-                    }
+                    runMtfAnalysis()
+                    if (preferences.value.autoSmcMonitorEnabled) runWatchlistSmcScan(force = false)
                 }
             }
         }
@@ -803,21 +747,25 @@ class TradingViewModel(
         _state.update {
             it.copy(
                 mtfConfig = config,
-                mtfError = if (MtfEngine.isValidHierarchy(config)) null else "Timeframes must be ordered strictly: DTF > ETF > CETF."
+                mtfError = if (SmcDecisionEngine.isValidHierarchy(config)) null else "Timeframes must be ordered strictly: DTF > ETF > CETF."
             )
         }
-        if (MtfEngine.isValidHierarchy(config)) {
+        if (SmcDecisionEngine.isValidHierarchy(config)) {
             viewModelScope.launch { preferencesStore.updateMtfConfig(config) }
             runMtfAnalysis()
             if (preferences.value.watchlistSymbols.isNotEmpty()) {
-                checkWatchlistSignals(silent = true)
+                runWatchlistSmcScan(force = true)
             }
         }
     }
 
+    /**
+     * Evaluates the currently open instrument using the SAME unified deterministic 3-TF SMC
+     * decision engine (`SmcDecisionEngine`) used by the watchlist scanner and background monitor.
+     */
     fun runMtfAnalysis() {
         val inst = _state.value.selectedInstrument
-        val cfg = _state.value.mtfConfig
+        val cfg = _state.value.mtfConfig.copy(minRiskReward = preferences.value.minRiskReward)
         if (inst.provider != ProviderType.BINANCE_PUBLIC &&
             inst.provider != ProviderType.OANDA_PROXY &&
             inst.provider != ProviderType.DERIV_PUBLIC
@@ -826,179 +774,155 @@ class TradingViewModel(
                 it.copy(
                     mtfLoading = false,
                     mtfResult = null,
-                    mtfError = "${inst.symbol} uses ${inst.provider.displayName} (intraday candles required for multi-timeframe SMC analysis)."
+                    mtfError = "${inst.symbol} uses ${inst.provider.displayName} (intraday candles required for 3-TF SMC analysis)."
                 )
             }
             return
         }
-        if (!MtfEngine.isValidHierarchy(cfg)) {
+        if (!SmcDecisionEngine.isValidHierarchy(cfg)) {
             _state.update { it.copy(mtfError = "Select DTF > ETF > CETF in descending order.") }
             return
         }
 
         viewModelScope.launch {
-            _state.update { it.copy(mtfLoading = true, mtfError = null) }
+            _state.update { it.copy(mtfLoading = true, mtfError = null, smcScanError = null) }
             val dtfRes = marketService.fetchCandles(inst, cfg.directionTf, limit = 250)
-            val mtfRes = marketService.fetchCandles(inst, cfg.middleTf, limit = 250)
-            val etfRes = marketService.fetchCandles(inst, cfg.entryTf, limit = 250)
+            val etfRes = marketService.fetchCandles(inst, cfg.middleTf, limit = 250)
+            val cetfRes = marketService.fetchCandles(inst, cfg.entryTf, limit = 250)
 
-            val err = dtfRes.exceptionOrNull() ?: mtfRes.exceptionOrNull() ?: etfRes.exceptionOrNull()
+            val err = dtfRes.exceptionOrNull() ?: etfRes.exceptionOrNull() ?: cetfRes.exceptionOrNull()
             if (err != null) {
-                _state.update { it.copy(mtfLoading = false, mtfError = err.localizedMessage ?: "Failed to load multi-timeframe candles.") }
+                _state.update {
+                    it.copy(
+                        mtfLoading = false,
+                        mtfError = err.localizedMessage ?: "Failed to load 3-TF candles.",
+                        smcScanError = err.localizedMessage ?: "Failed to load 3-TF candles."
+                    )
+                }
                 return@launch
             }
             val now = System.currentTimeMillis()
             val dtfCandles = dtfRes.getOrThrow()
-            val mtfCandles = mtfRes.getOrThrow()
             val etfCandles = etfRes.getOrThrow()
-            val sessionLevels = mergeSessionLevels(dtfCandles, mtfCandles, now)
+            val cetfCandles = cetfRes.getOrThrow()
+            val sessionLevels = mergeSessionLevels(dtfCandles, etfCandles, now)
+            val quote = _state.value.quotes[inst.symbol]
             val dtfSmc = SmcEngine.analyze(inst.symbol, cfg.directionTf.code, dtfCandles, lastSmcConfig, now, sessionLevels)
-            val mtfSmc = SmcEngine.analyze(inst.symbol, cfg.middleTf.code, mtfCandles, lastSmcConfig, now, sessionLevels)
-            val etfSmc = SmcEngine.analyze(inst.symbol, cfg.entryTf.code, etfCandles, lastSmcConfig, now, sessionLevels)
-            val result = MtfEngine.analyze(inst.symbol, cfg, dtfSmc, mtfSmc, etfSmc, quote = _state.value.quotes[inst.symbol])
-            _state.update {
+            val etfSmc = SmcEngine.analyze(inst.symbol, cfg.middleTf.code, etfCandles, lastSmcConfig, now, sessionLevels)
+            val cetfSmc = SmcEngine.analyze(inst.symbol, cfg.entryTf.code, cetfCandles, lastSmcConfig, now, sessionLevels)
+
+            val mtfResult = MtfEngine.analyze(inst.symbol, cfg, dtfSmc, etfSmc, cetfSmc, quote = quote)
+            val snap = SmcDecisionEngine.evaluateAnalyzed(
+                symbol = inst.symbol,
+                config = cfg,
+                dtfCandles = dtfCandles.filter { it.closed }.ifEmpty { dtfCandles.dropLast(1) },
+                etfCandles = etfCandles.filter { it.closed }.ifEmpty { etfCandles.dropLast(1) },
+                cetfCandles = cetfCandles.filter { it.closed }.ifEmpty { cetfCandles.dropLast(1) },
+                dtfSmc = dtfSmc,
+                etfSmc = etfSmc,
+                cetfSmc = cetfSmc,
+                quote = quote,
+                recentApprovedEventKeys = signalStore?.getRecentApprovedEventKeys().orEmpty(),
+                nowMs = now
+            )
+
+            persistAndEmitIfNewApproved(snap)
+
+            _state.update { st ->
+                val history = signalStore?.loadHistory() ?: st.smcHistory
+                val latestBySym = st.smcSnapshotsBySymbol + (inst.symbol.uppercase() to snap)
                 val updatedWatch = if (inst.symbol in preferences.value.watchlistSymbols) {
-                    it.watchlistSignals + (inst.symbol to result)
-                } else it.watchlistSignals
-                it.copy(
+                    st.watchlistSignals + (inst.symbol to mtfResult)
+                } else st.watchlistSignals
+                st.copy(
                     mtfLoading = false,
-                    mtfResult = result,
+                    mtfResult = mtfResult,
                     mtfError = null,
+                    cetfCandles = cetfCandles,
+                    cetfCandlesLoading = false,
+                    cetfCandlesError = null,
+                    cetfSmcResult = cetfSmc,
+                    smcSnapshot = snap,
+                    smcSnapshotsBySymbol = latestBySym,
+                    smcHistory = history,
                     watchlistSignals = updatedWatch,
-                    sessionLevelsBySymbol = it.sessionLevelsBySymbol + (inst.symbol to sessionLevels)
+                    sessionLevelsBySymbol = st.sessionLevelsBySymbol + (inst.symbol to sessionLevels),
+                    autoMonitorStatus = st.autoMonitorStatus.copy(
+                        detectedSetupsCount = history.count { it.decision.isActionable },
+                        approvedSignalsCount = history.count { it.isApprovedSignal },
+                        rejectedSetupsCount = history.count { it.decision.isActionable && !it.safetyValidation.approved }
+                    )
                 )
             }
         }
     }
 
+    /**
+     * Toggles a symbol in the user's MANUAL watchlist. Scanner never removes manual entries.
+     */
     fun toggleWatchlist(symbol: String) {
         viewModelScope.launch {
             val clean = symbol.trim().uppercase()
-            val added = preferencesStore.toggleWatchlistSymbol(clean)
+            val added = preferencesStore.toggleManualWatchlistSymbol(clean)
             if (added) {
-                if (preferences.value.autoAiMonitorEnabled) {
-                    runWatchlistAiScan(force = false)
+                if (preferences.value.autoSmcMonitorEnabled) {
+                    runWatchlistSmcScan(force = false)
                 }
             } else {
-                _state.update { it.copy(watchlistSignals = it.watchlistSignals - clean) }
-                notifiedSignals.remove(clean)
-                persistLifecycleState()
+                val stillAuto = clean in preferences.value.autoWatchlistSymbols
+                if (!stillAuto) {
+                    _state.update { it.copy(watchlistSignals = it.watchlistSignals - clean) }
+                    notifiedSignals.remove(clean)
+                    persistLifecycleState()
+                }
             }
+        }
+    }
+
+    fun removeManualWatchlistSymbol(symbol: String) {
+        viewModelScope.launch {
+            val clean = symbol.trim().uppercase()
+            preferencesStore.removeManualWatchlistSymbol(clean)
         }
     }
 
     fun checkWatchlistSignals(silent: Boolean = false, onlySymbol: String? = null) {
-        val watched = preferences.value.watchlistSymbols
-        if (watched.isEmpty()) {
-            _state.update { it.copy(watchlistSignals = emptyMap(), watchlistChecking = false) }
-            return
-        }
-        val targets = if (onlySymbol != null) listOf(onlySymbol) else watched.toList()
-        if (onlySymbol == null && watchlistJob?.isActive == true) return
-        val job = viewModelScope.launch {
-            if (!silent) _state.update { it.copy(watchlistChecking = true) }
-            val cfg = _state.value.mtfConfig
-            val quotesSnap = _state.value.quotes
-            val semaphore = Semaphore(3)
-            val checkedResults = coroutineScope {
-                targets.map { sym ->
-                    async {
-                        semaphore.withPermit {
-                            val inst = SupportedInstruments.bySymbol(sym)
-                            if (inst.provider != ProviderType.BINANCE_PUBLIC &&
-                                inst.provider != ProviderType.DERIV_PUBLIC &&
-                                inst.provider != ProviderType.OANDA_PROXY
-                            ) return@withPermit null
-                            val d = marketService.fetchCandles(inst, cfg.directionTf, 220).getOrNull() ?: return@withPermit null
-                            val m = marketService.fetchCandles(inst, cfg.middleTf, 220).getOrNull() ?: return@withPermit null
-                            val e = marketService.fetchCandles(inst, cfg.entryTf, 220).getOrNull() ?: return@withPermit null
-                            val now = System.currentTimeMillis()
-                            val sessionLevels = mergeSessionLevels(d, m, now)
-                            val res = MtfEngine.analyze(
-                                inst.symbol,
-                                cfg,
-                                SmcEngine.analyze(inst.symbol, cfg.directionTf.code, d, lastSmcConfig, now, sessionLevels),
-                                SmcEngine.analyze(inst.symbol, cfg.middleTf.code, m, lastSmcConfig, now, sessionLevels),
-                                SmcEngine.analyze(inst.symbol, cfg.entryTf.code, e, lastSmcConfig, now, sessionLevels),
-                                quote = quotesSnap[inst.symbol]
-                            )
-                            Triple(inst.symbol, sessionLevels, res)
-                        }
-                    }
-                }.awaitAll().filterNotNull()
-            }
-            val updatedMap = _state.value.watchlistSignals.filterKeys { it in watched }.toMutableMap()
-            val updatedSessions = _state.value.sessionLevelsBySymbol.toMutableMap()
-            checkedResults.forEach { (sym, sess, res) ->
-                updatedSessions[sym] = sess
-                updatedMap[sym] = res
-            }
-            _state.update {
-                it.copy(
-                    watchlistSignals = updatedMap,
-                    watchlistChecking = false,
-                    sessionLevelsBySymbol = updatedSessions
-                )
-            }
-        }
-        if (onlySymbol == null) watchlistJob = job
-    }
-
-    private fun mergeSessionLevels(dtfCandles: List<Candle>, mtfCandles: List<Candle>, nowMs: Long): SessionLevelSet {
-        val dtfLevels = SessionEngine.computeSessionLevels(dtfCandles, nowMs = nowMs)
-        val mtfLevels = SessionEngine.computeSessionLevels(mtfCandles, nowMs = nowMs)
-        return mtfLevels.copy(
-            previousDayHigh = mtfLevels.previousDayHigh ?: dtfLevels.previousDayHigh,
-            previousDayLow = mtfLevels.previousDayLow ?: dtfLevels.previousDayLow,
-            previousWeekHigh = mtfLevels.previousWeekHigh ?: dtfLevels.previousWeekHigh,
-            previousWeekLow = mtfLevels.previousWeekLow ?: dtfLevels.previousWeekLow
+        runWatchlistSmcScan(
+            force = !silent,
+            symbolsOverride = if (onlySymbol != null) setOf(onlySymbol.uppercase()) else null
         )
     }
 
-    private fun isImminentNews(warning: String): Boolean {
-        if (warning.contains("released", ignoreCase = true)) return true
-        val match = Regex("news in (\\d+)m").find(warning) ?: return false
-        val minutes = match.groupValues.getOrNull(1)?.toIntOrNull() ?: return false
-        return minutes <= 30
+    private fun mergeSessionLevels(dtfCandles: List<Candle>, etfCandles: List<Candle>, nowMs: Long): SessionLevelSet {
+        val dtfLevels = SessionEngine.computeSessionLevels(dtfCandles, nowMs = nowMs)
+        val etfLevels = SessionEngine.computeSessionLevels(etfCandles, nowMs = nowMs)
+        return etfLevels.copy(
+            previousDayHigh = etfLevels.previousDayHigh ?: dtfLevels.previousDayHigh,
+            previousDayLow = etfLevels.previousDayLow ?: dtfLevels.previousDayLow,
+            previousWeekHigh = etfLevels.previousWeekHigh ?: dtfLevels.previousWeekHigh,
+            previousWeekLow = etfLevels.previousWeekLow ?: dtfLevels.previousWeekLow
+        )
     }
 
-    private fun maybeNotifyIfWatched(result: MtfAnalysisResult) {
-        if (result.symbol !in preferences.value.watchlistSymbols) return
-        if (!preferences.value.notificationsEnabled) return
-        val plan = result.tradePlan ?: return
-        if (result.status != SetupStatus.CONFIRMED) return
-
-        val now = System.currentTimeMillis()
-        val inst = SupportedInstruments.bySymbol(result.symbol)
-        val is24x7 = inst.assetClass == AssetClass.CRYPTO || inst.assetClass == AssetClass.DERIV
-        if (SessionEngine.isFxWeekendClosed(now) && !is24x7) return
-        if (plan.riskReward < preferences.value.minRiskReward) return
-        if (plan.spreadWarning?.contains("Wide live spread", ignoreCase = true) == true) return
-        val newsWarn = TradeLifecycleEngine.findUpcomingNewsWarning(result.symbol, _state.value.calendarEvents, now)
-        if (newsWarn != null && isImminentNews(newsWarn)) return
-
-        val fingerprint = "${plan.direction.name}_${FormatUtils.formatPrice(plan.entryMid, result.symbol)}_${FormatUtils.formatPrice(plan.stopLoss, result.symbol)}_${FormatUtils.formatPrice(plan.takeProfit1, result.symbol)}"
-        val prev = notifiedSignals[result.symbol]
-        if (prev != null && (prev.first == fingerprint || now - prev.second < 30 * 60_000L)) {
-            return
-        }
-        notifiedSignals[result.symbol] = fingerprint to now
-        persistLifecycleState()
-        _signalEvents.tryEmit(SignalAlertEvent(result.symbol, result.status, plan))
-    }
-
-    fun runMarketScanner(autoSendAlignedToWatchlist: Boolean = true) {
+    /**
+     * Scans all supported instruments for DTF+ETF directional alignment.
+     * - Automatically adds aligned pairs to `autoWatchlistSymbols`.
+     * - Automatically removes misaligned pairs from `autoWatchlistSymbols`.
+     * - NEVER removes entries from `manualWatchlistSymbols`.
+     * - Runs the same unified 3-TF SMC decision engine across the combined watchlist.
+     */
+    fun runMarketScanner(autoSyncAutoWatchlist: Boolean = true) {
         viewModelScope.launch {
             _state.update { it.copy(scannerLoading = true) }
             try {
-                val cfg = _state.value.mtfConfig
+                val cfg = _state.value.mtfConfig.copy(minRiskReward = preferences.value.minRiskReward)
                 val prefsSnapshot = preferencesStore.preferencesFlow.first()
-                val watched = prefsSnapshot.watchlistSymbols
                 val scannerSmcConfig = prefsSnapshot.smcConfig
                 val quotesSnapshot = _state.value.quotes
                 val semaphore = Semaphore(4)
-                val scanErrors = java.util.concurrent.atomic.AtomicInteger(0)
-                val alignedSymbols = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                val scanErrors = AtomicInteger(0)
+                val alignedSymbols = ConcurrentHashMap.newKeySet<String>()
+                val evaluatedSymbols = ConcurrentHashMap.newKeySet<String>()
 
                 val scanned = coroutineScope {
                     SupportedInstruments.scannerSymbols.map { inst ->
@@ -1014,16 +938,16 @@ class TradingViewModel(
                                 val sessionLevels = mergeSessionLevels(d, m, now)
                                 val dClosed = d.filter { it.closed }.ifEmpty { d.dropLast(1) }
                                 val mClosed = m.filter { it.closed }.ifEmpty { m.dropLast(1) }
-                                if (dClosed.size < 40 || mClosed.size < 40) {
+                                if (dClosed.size < 30 || mClosed.size < 30) {
                                     scanErrors.incrementAndGet()
                                     return@withPermit null
                                 }
+                                evaluatedSymbols.add(inst.symbol.uppercase())
                                 val dtfSmc = SmcEngine.analyze(inst.symbol, cfg.directionTf.code, dClosed, scannerSmcConfig, now, sessionLevels)
                                 val etfSmc = SmcEngine.analyze(inst.symbol, cfg.middleTf.code, mClosed, scannerSmcConfig, now, sessionLevels)
 
-                                // DTF/ETF alignment is sufficient for discovery. CETF is only for the AI entry check.
-                                if (AlgorithmicSmcEngine.isDtfEtfAligned(dtfSmc.bias, etfSmc.bias)) {
-                                    alignedSymbols.add(inst.symbol)
+                                if (SmcDecisionEngine.isDtfEtfAligned(dtfSmc.bias, etfSmc.bias)) {
+                                    alignedSymbols.add(inst.symbol.uppercase())
                                 }
 
                                 val e = marketService.fetchCandles(inst, cfg.entryTf, 160).getOrNull()
@@ -1033,31 +957,57 @@ class TradingViewModel(
                                 }
                                 val eClosed = e.filter { it.closed }.ifEmpty { e.dropLast(1) }
                                 val cetfSmc = SmcEngine.analyze(inst.symbol, cfg.entryTf.code, eClosed, scannerSmcConfig, now, sessionLevels)
-                                val res = MtfEngine.analyze(
-                                    inst.symbol, cfg, dtfSmc, etfSmc, cetfSmc,
-                                    quote = quotesSnapshot[inst.symbol]
+                                val mtfRes = MtfEngine.analyze(inst.symbol, cfg, dtfSmc, etfSmc, cetfSmc, quote = quotesSnapshot[inst.symbol])
+                                val snap = SmcDecisionEngine.evaluateAnalyzed(
+                                    symbol = inst.symbol,
+                                    config = cfg,
+                                    dtfCandles = dClosed,
+                                    etfCandles = mClosed,
+                                    cetfCandles = eClosed,
+                                    dtfSmc = dtfSmc,
+                                    etfSmc = etfSmc,
+                                    cetfSmc = cetfSmc,
+                                    quote = quotesSnapshot[inst.symbol],
+                                    recentApprovedEventKeys = signalStore?.getRecentApprovedEventKeys().orEmpty(),
+                                    nowMs = now
                                 )
-                                Triple(ScannerRow(inst, quotesSnapshot[inst.symbol], res), sessionLevels, res)
+                                Triple(ScannerRow(inst, quotesSnapshot[inst.symbol], mtfRes), sessionLevels, snap)
                             }
                         }
                     }.awaitAll().filterNotNull()
                 }
-                val rows = scanned.map { it.first }
-                val watchMap = _state.value.watchlistSignals.toMutableMap()
-                val updatedSessions = _state.value.sessionLevelsBySymbol.toMutableMap()
-                scanned.forEach { (_, sess, res) ->
-                    updatedSessions[res.symbol] = sess
-                    if (res.symbol in watched) watchMap[res.symbol] = res
+
+                // Preserve auto-managed pairs that couldn't be fetched during a partial transient failure
+                val prevAuto = prefsSnapshot.autoWatchlistSymbols
+                val nextAuto = if (autoSyncAutoWatchlist) {
+                    val unchangedAuto = prevAuto.filter { it !in evaluatedSymbols }.toSet()
+                    unchangedAuto + alignedSymbols
+                } else {
+                    prevAuto
                 }
 
-                var finalWatchlist = watched
-                if (autoSendAlignedToWatchlist && alignedSymbols.isNotEmpty()) {
-                    finalWatchlist = watched + alignedSymbols
-                    preferencesStore.updateWatchlistSymbols(finalWatchlist)
+                if (autoSyncAutoWatchlist) {
+                    preferencesStore.updateAutoWatchlistSymbols(nextAuto)
+                }
+
+                val combinedWatchlist = prefsSnapshot.manualWatchlistSymbols + nextAuto
+                val rows = scanned.map { it.first }
+                val updatedSessions = _state.value.sessionLevelsBySymbol.toMutableMap()
+                val updatedSnaps = _state.value.smcSnapshotsBySymbol.toMutableMap()
+                val updatedWatch = _state.value.watchlistSignals.toMutableMap()
+
+                scanned.forEach { (row, sess, snap) ->
+                    updatedSessions[row.instrument.symbol] = sess
+                    updatedSnaps[row.instrument.symbol.uppercase()] = snap
+                    if (row.instrument.symbol.uppercase() in combinedWatchlist) {
+                        updatedWatch[row.instrument.symbol] = row.mtf
+                        persistAndEmitIfNewApproved(snap)
+                    }
                 }
 
                 val sorted = rows.sortedWith(
                     compareBy<ScannerRow>(
+                        { updatedSnaps[it.instrument.symbol.uppercase()]?.isApprovedSignal != true },
                         { it.mtf.tradePlan == null },
                         {
                             when (it.mtf.status) {
@@ -1070,21 +1020,27 @@ class TradingViewModel(
                         }
                     )
                 )
+
+                val history = signalStore?.loadHistory() ?: _state.value.smcHistory
                 _state.update {
                     it.copy(
                         scannerRows = sorted,
-                        watchlistSignals = watchMap,
+                        watchlistSignals = updatedWatch,
+                        smcSnapshotsBySymbol = updatedSnaps,
+                        smcHistory = history,
                         sessionLevelsBySymbol = updatedSessions,
-                        scannerLoading = false
+                        scannerLoading = false,
+                        autoMonitorStatus = it.autoMonitorStatus.copy(
+                            monitoredSymbols = combinedWatchlist.toList(),
+                            detectedSetupsCount = history.count { s -> s.decision.isActionable },
+                            approvedSignalsCount = history.count { s -> s.isApprovedSignal },
+                            rejectedSetupsCount = history.count { s -> s.decision.isActionable && !s.safetyValidation.approved }
+                        )
                     )
                 }
 
-                // Always hand off the persisted watchlist to AI, including pairs added on earlier scans.
-                if (autoSendAlignedToWatchlist && finalWatchlist.isNotEmpty()) {
-                    runWatchlistAiScan(force = false, symbolsOverride = finalWatchlist)
-                }
                 if (scanErrors.get() > 0) {
-                    _state.update { it.copy(mtfError = "Scanner partially completed: ${scanErrors.get()} pair(s) had missing timeframe data.") }
+                    _state.update { it.copy(mtfError = "Scanner partially completed: ${scanErrors.get()} pair(s) lacked timeframe data.") }
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1096,268 +1052,34 @@ class TradingViewModel(
         }
     }
 
-    fun runAiAnalysis(compareAll: Boolean = false) {
-        val mtf = _state.value.mtfResult
-        if (mtf == null) {
-            _state.update { it.copy(aiError = "Run Multi-Timeframe analysis on a live instrument first.") }
-            return
-        }
-        viewModelScope.launch {
-            _state.update { it.copy(aiRunning = true, aiError = null, aiResults = emptyList()) }
-            val results = mutableListOf<AiProviderRunResult>()
-            val liveQuote = _state.value.quotes[_state.value.selectedSymbol]
-            val newsEvents = _state.value.calendarEvents
-            val gemini = aiOrchestrator.analyzeWithGemini(mtf, quote = liveQuote, calendarEvents = newsEvents)
-            results += gemini
-
-            if (compareAll) {
-                val configs = aiConfigs.value.filter { it.slot != AiProviderSlot.GEMINI && it.enabled }
-                val keys = _state.value.sessionApiKeys
-                configs.forEach { cfg ->
-                    val key = keys[cfg.slot].orEmpty()
-                    if (key.isNotBlank()) {
-                        results += aiOrchestrator.analyzeWithTauric(cfg, key, mtf, quote = liveQuote, calendarEvents = newsEvents)
-                    } else {
-                        results += AiProviderRunResult(
-                            slot = cfg.slot,
-                            success = false,
-                            error = "Session API key not entered for ${cfg.slot.displayName}."
-                        )
-                    }
-                }
-            }
-
-            _state.update {
-                it.copy(
-                    aiRunning = false,
-                    aiResults = results,
-                    aiError = if (results.none { r -> r.success }) results.firstOrNull()?.error else null
-                )
-            }
-        }
-    }
-
-    fun sendChatMessage(question: String) {
-        val smc = _state.value.smcResult ?: return
-        val trimmed = question.trim()
-        if (trimmed.isEmpty() || _state.value.chatStreaming) return
-        val now = System.currentTimeMillis()
-        val userMsg = AiChatMessage("u_$now", fromUser = true, text = trimmed, timestampMs = now)
-        val placeholderId = "m_$now"
-        val modelMsg = AiChatMessage(placeholderId, fromUser = false, text = "Analyzing chart evidence...", timestampMs = now)
-        val priorHistory = _state.value.chatMessages.map { it.fromUser to it.text }
-
-        _state.update {
-            it.copy(
-                chatMessages = it.chatMessages + userMsg + modelMsg,
-                chatStreaming = true
-            )
-        }
-
-        viewModelScope.launch {
-            val res = aiOrchestrator.askChartQuestion(
-                question = trimmed,
-                smcContext = smc,
-                mtfContext = _state.value.mtfResult,
-                history = priorHistory,
-                quote = _state.value.quotes[_state.value.selectedSymbol],
-                calendarEvents = _state.value.calendarEvents,
-                directionSmcContext = _state.value.directionSmcResult,
-                onStreamChunk = { partial ->
-                    _state.update { st ->
-                        st.copy(chatMessages = st.chatMessages.map {
-                            if (it.id == placeholderId) it.copy(text = partial) else it
-                        })
-                    }
-                }
-            )
-            res.onFailure { err ->
-                _state.update { st ->
-                    st.copy(
-                        chatMessages = st.chatMessages.map {
-                            if (it.id == placeholderId) it.copy(text = "Error: ${err.localizedMessage ?: "Failed to query Gemini"}") else it
-                        },
-                        chatStreaming = false
-                    )
-                }
-            }.onSuccess { finalText ->
-                _state.update { st ->
-                    st.copy(
-                        chatMessages = st.chatMessages.map {
-                            if (it.id == placeholderId) it.copy(text = finalText) else it
-                        },
-                        chatStreaming = false
-                    )
-                }
-            }
-        }
-    }
-
-    private fun evaluateLifecycles(quotes: Map<String, MarketQuote>) {
-        if (!preferences.value.notificationsEnabled) return
-        val watched = preferences.value.watchlistSymbols
-        if (watched.isEmpty()) return
-
-        _state.value.watchlistSignals.forEach { (sym, mtf) ->
-            if (sym !in watched) return@forEach
-            val plan = mtf.tradePlan ?: return@forEach
-            val live = quotes[sym]?.price ?: return@forEach
-            val baseFp = "${sym}_${plan.direction.name}_${FormatUtils.formatPrice(plan.entryMid, sym)}"
-            val isFilled = baseFp in filledFingerprints
-            val tp1Done = baseFp in tp1HitFingerprints
-            val milestone = TradeLifecycleEngine.evaluateStatefulMilestone(
-                plan = plan,
-                livePrice = live,
-                entryFilled = isFilled,
-                tp1AlreadyHit = tp1Done
-            ) ?: return@forEach
-            var changed = false
-            when (milestone) {
-                SignalMilestone.ENTRY_TRIGGERED -> changed = filledFingerprints.add(baseFp)
-                SignalMilestone.TP1_HIT -> changed = tp1HitFingerprints.add(baseFp)
-                else -> Unit
-            }
-            if (filledFingerprints.size > 200) filledFingerprints.clear()
-            if (tp1HitFingerprints.size > 200) tp1HitFingerprints.clear()
-            val fp = "${baseFp}_${milestone.name}"
-            if (notifiedMilestones.add(fp)) {
-                if (notifiedMilestones.size > 200) notifiedMilestones.clear()
-                persistLifecycleState()
-                _lifecycleEvents.tryEmit(LifecycleNotificationEvent(sym, milestone, live, plan))
-            } else if (changed) {
-                persistLifecycleState()
-            }
-        }
-
-        // Also track lifecycle transitions for approved AI-generated 3-TF SMC signals (Watchlist + Open Chart Key #1)
-        val now = System.currentTimeMillis()
-        val store = aiSignalStore
-        val historySnapshot = store?.loadHistory()?.ifEmpty { _state.value.aiSmcHistory } ?: _state.value.aiSmcHistory
-        var updatedHistory = historySnapshot
-        var anyHistoryUpdated = false
-        if (historySnapshot.isNotEmpty()) {
-            updatedHistory = historySnapshot.map { snap ->
-                if (!snap.isApprovedAiSignal) return@map snap
-                val live = quotes[snap.symbol]?.price ?: return@map snap
-                val next = AiSafetyValidator.evaluateLifecycleTransition(snap, live, now) ?: return@map snap
-                anyHistoryUpdated = true
-                store?.updateLifecycle(snap.id, next, live, now)
-                val shouldNotify = store?.markLifecycleNotificationSent(snap.id, next) ?: true
-                if (shouldNotify) {
-                    _aiLifecycleEvents.tryEmit(AiLifecycleAlertEvent(snap, next, live))
-                }
-                snap.copy(lifecycleStatus = next, lastOutcomePrice = live, lastOutcomeAtMs = now)
-            }
-        }
-
-        if (anyHistoryUpdated) {
-            val updatedMap = updatedHistory.groupBy { it.symbol.uppercase() }
-                .mapValues { it.value.maxBy { s -> s.generatedAtMs } }
-            _state.update { st ->
-                st.copy(
-                    aiSmcHistory = updatedHistory,
-                    aiSmcSnapshotsBySymbol = updatedMap
-                )
-            }
-        }
-    }
-
-    fun setUserScope(uid: String?) {
-        val clean = uid?.takeIf { it.isNotBlank() } ?: "guest"
-        if (clean == currentUserScopeId && aiSignalStore != null) return
-        currentUserScopeId = clean
-        aiSignalStore = appCtx?.let { AiSignalStore(it, clean) }
-        reloadAiStoreState()
-    }
-
-    private fun reloadAiStoreState() {
-        val store = aiSignalStore ?: return
-        val history = store.loadHistory()
-        val latestBySym = store.loadLatestBySymbol()
-        val openLatestBySym = store.loadLatestOpenChartBySymbol()
-        // Preserve candle-grounded drawings regardless of which provider generated them.
-        // The legacy drawingsGeneratedByKey2 flag is retained for stored-data compatibility only.
-        val sanitizedOpenLatest = openLatestBySym
-        val approvedCount = history.count { it.isApprovedAiSignal }
-        val rejectedCount = history.count { it.isAiGenerated && it.decision.isActionable && !it.safetyValidation.approved }
-        _state.update { st ->
-            st.copy(
-                aiSmcHistory = history,
-                aiSmcSnapshotsBySymbol = latestBySym,
-                openChartSnapshotsBySymbol = sanitizedOpenLatest,
-                aiSmcSnapshot = sanitizedOpenLatest[st.selectedSymbol.uppercase()],
-                autoMonitorStatus = st.autoMonitorStatus.copy(
-                    detectedSetupsCount = history.count { it.isAiGenerated && it.decision.isActionable },
-                    approvedSignalsCount = approvedCount,
-                    rejectedSetupsCount = rejectedCount
-                )
-            )
-        }
-    }
-
-    private fun refreshActiveAnnotationsOnCandleClose(symbol: String, closedCandle: Candle?) {
-        val c = closedCandle ?: return
-        val key = symbol.uppercase()
-        val refreshList: (List<com.example.data.model.AiChartAnnotation>) -> List<com.example.data.model.AiChartAnnotation> = { list ->
-            list.map { AiSafetyValidator.refreshAnnotationStatus(it, c.close, c.high, c.low) }
-        }
-        _state.value.openChartSnapshotsBySymbol[key]?.let { openSnap ->
-            if (openSnap.allAnnotations.isNotEmpty()) {
-                val updatedOpen = openSnap.copy(
-                    dtf = openSnap.dtf.copy(annotations = refreshList(openSnap.dtf.annotations)),
-                    etf = openSnap.etf.copy(annotations = refreshList(openSnap.etf.annotations)),
-                    cetf = openSnap.cetf.copy(annotations = refreshList(openSnap.cetf.annotations))
-                )
-                if (updatedOpen != openSnap) {
-                    aiSignalStore?.saveOpenChartSnapshot(updatedOpen)
-                    _state.update { st ->
-                        st.copy(
-                            openChartSnapshotsBySymbol = st.openChartSnapshotsBySymbol + (key to updatedOpen),
-                            aiSmcSnapshot = if (st.selectedSymbol.uppercase() == key) updatedOpen else st.aiSmcSnapshot
-                        )
-                    }
-                }
-            }
-        }
-        val snap = _state.value.aiSmcSnapshotsBySymbol[key] ?: return
-        val updatedSnap = snap.copy(
-            dtf = snap.dtf.copy(annotations = refreshList(snap.dtf.annotations)),
-            etf = snap.etf.copy(annotations = refreshList(snap.etf.annotations)),
-            cetf = snap.cetf.copy(annotations = refreshList(snap.cetf.annotations))
-        )
-        if (updatedSnap != snap) {
-            aiSignalStore?.saveSnapshot(updatedSnap)
-            _state.update { st ->
-                val newMap = st.aiSmcSnapshotsBySymbol + (key to updatedSnap)
-                val newHist = st.aiSmcHistory.map { if (it.id == updatedSnap.id) updatedSnap else it }
-                st.copy(
-                    aiSmcSnapshotsBySymbol = newMap,
-                    aiSmcHistory = newHist
-                )
-            }
-        }
-    }
-
-
-    fun runWatchlistAiScan(force: Boolean = false, symbolsOverride: Set<String>? = null) {
-        val watched = (symbolsOverride ?: preferences.value.watchlistSymbols).toList()
+    /**
+     * Runs the unified deterministic 3-TF SMC decision engine across every instrument in the
+     * combined watchlist (manual + scanner-managed auto).
+     */
+    fun runWatchlistSmcScan(force: Boolean = false, symbolsOverride: Set<String>? = null) {
+        val prefsSnap = preferences.value
+        val manualSet = prefsSnap.manualWatchlistSymbols
+        val autoSet = prefsSnap.autoWatchlistSymbols
+        val watched = (symbolsOverride ?: (manualSet + autoSet)).toList()
         if (watched.isEmpty()) {
             _state.update {
                 it.copy(
+                    smcScanRunning = false,
                     autoMonitorStatus = it.autoMonitorStatus.copy(
                         scanningNow = false,
                         monitoredSymbols = emptyList(),
-                        geminiStatus = "Add watchlist pairs",
+                        engineStatus = "Add watchlist pairs",
                         pairStatuses = emptyMap()
                     )
                 )
             }
             return
         }
-        val cfg = _state.value.mtfConfig.copy(minRiskReward = preferences.value.minRiskReward)
-        if (!MtfEngine.isValidHierarchy(cfg)) {
+        val cfg = _state.value.mtfConfig.copy(minRiskReward = prefsSnap.minRiskReward)
+        if (!SmcDecisionEngine.isValidHierarchy(cfg)) {
             _state.update {
                 it.copy(
+                    smcScanRunning = false,
                     autoMonitorStatus = it.autoMonitorStatus.copy(
                         scanningNow = false,
                         lastError = "Timeframes must be ordered strictly: DTF > ETF > CETF."
@@ -1366,433 +1088,264 @@ class TradingViewModel(
             }
             return
         }
-        if (!force && watchlistAiScanJob?.isActive == true) return
-        if (force) {
-            watchlistAiScanJob?.cancel()
-            com.example.data.ai.AiCircuitBreaker.clear()
-        }
-        // Do not abort the whole watchlist when Firebase is cooling down.
-        // executeThreeTfAiForSymbol skips that provider and continues through Gemini/OpenAI backups.
+        if (!force && watchlistSmcScanJob?.isActive == true) return
+        if (force) watchlistSmcScanJob?.cancel()
 
-        watchlistAiScanJob = viewModelScope.launch {
-            val nowStart = System.currentTimeMillis()
+        watchlistSmcScanJob = viewModelScope.launch {
             val pairMap = _state.value.autoMonitorStatus.pairStatuses.filterKeys { it in watched }.toMutableMap()
             watched.forEach { sym ->
-                pairMap.putIfAbsent(
-                    sym,
-                    com.example.data.model.WatchlistPairAiStatus(
-                        symbol = sym,
-                        state = com.example.data.model.WatchlistPairScanState.IDLE,
-                        detail = "Queued",
-                        updatedAtMs = nowStart
-                    )
-                )
-            }
-            _state.update { st ->
-                st.copy(
-                    autoMonitorStatus = st.autoMonitorStatus.copy(
-                        scanningNow = true,
-                        monitoredSymbols = watched,
-                        geminiStatus = "Scanning ${watched.size} pairs…",
-                        pairStatuses = pairMap.toMap()
-                    )
-                )
-            }
-
-            var analyzedCount = 0
-            var approvedCount = 0
-            var errorCount = 0
-            var lastErr: String? = null
-            var trippedCooldown = false
-            val fxClosed = SessionEngine.isFxWeekendClosed(nowStart)
-
-            for ((index, sym) in watched.withIndex()) {
-                if (!isActive) break
-                val inst = SupportedInstruments.bySymbol(sym)
-                val is24x7 = inst.assetClass == AssetClass.CRYPTO || inst.assetClass == AssetClass.DERIV
-                if (fxClosed && !is24x7) {
-                    pairMap[sym] = com.example.data.model.WatchlistPairAiStatus(
-                        symbol = sym,
-                        state = com.example.data.model.WatchlistPairScanState.SKIPPED,
-                        detail = "FX weekend closed",
-                        updatedAtMs = System.currentTimeMillis()
-                    )
-                    continue
-                }
-
-                pairMap[sym] = com.example.data.model.WatchlistPairAiStatus(
+                val prev = pairMap[sym]
+                pairMap[sym] = WatchlistPairStatus(
                     symbol = sym,
-                    state = com.example.data.model.WatchlistPairScanState.SCANNING,
-                    detail = "Checking ${cfg.directionTf.code}/${cfg.middleTf.code}/${cfg.entryTf.code}",
-                    updatedAtMs = System.currentTimeMillis()
+                    state = WatchlistPairScanState.SCANNING,
+                    detail = "Evaluating ${cfg.directionTf.code}→${cfg.middleTf.code}→${cfg.entryTf.code}...",
+                    updatedAtMs = prev?.updatedAtMs ?: 0L,
+                    isAutoManaged = sym in autoSet && sym !in manualSet
                 )
-                _state.update { st ->
-                    st.copy(
-                        autoMonitorStatus = st.autoMonitorStatus.copy(
-                            geminiStatus = "Scanning ${index + 1}/${watched.size}: $sym",
-                            pairStatuses = pairMap.toMap()
-                        )
+            }
+            _state.update {
+                it.copy(
+                    smcScanRunning = true,
+                    smcScanError = null,
+                    autoMonitorStatus = it.autoMonitorStatus.copy(
+                        scanningNow = true,
+                        engineStatus = "Scanning ${watched.size} pair(s)...",
+                        monitoredSymbols = watched,
+                        pairStatuses = pairMap.toMap(),
+                        lastError = null
                     )
-                }
+                )
+            }
 
-                val outcome = try {
-                    executeThreeTfAiForSymbol(
-                        sym = sym,
-                        cfg = cfg,
-                        force = force,
-                        ignoreCooldown = force && index == 0
-                    )
-                } catch (ce: kotlinx.coroutines.CancellationException) {
-                    throw ce
-                } catch (pairErr: Exception) {
-                    AiSingleOutcome.Failure(
-                        com.example.data.ai.SecretRedactor.sanitize(
-                            pairErr.localizedMessage ?: "Pair scan error"
-                        )
-                    )
-                }
+            var updatedAny = false
+            var firstError: String? = null
+            val semaphore = Semaphore(3)
 
-                val nowItem = System.currentTimeMillis()
-                when (outcome) {
-                    is AiSingleOutcome.Skipped -> {
-                        pairMap[sym] = com.example.data.model.WatchlistPairAiStatus(
-                            symbol = sym,
-                            state = if ("closed" in outcome.reason.lowercase() || "unchanged" in outcome.reason.lowercase()) {
-                                com.example.data.model.WatchlistPairScanState.WAITING_CLOSE
-                            } else {
-                                com.example.data.model.WatchlistPairScanState.SKIPPED
-                            },
-                            decision = _state.value.aiSmcSnapshotsBySymbol[sym.uppercase()]?.decision,
-                            detail = outcome.reason,
-                            updatedAtMs = nowItem
-                        )
-                    }
-                    is AiSingleOutcome.Success -> {
-                        analyzedCount++
-                        val snap = outcome.snapshot
-                        if (snap.isApprovedAiSignal) approvedCount++
-                        pairMap[sym] = com.example.data.model.WatchlistPairAiStatus(
-                            symbol = sym,
-                            state = if (snap.isApprovedAiSignal) {
-                                com.example.data.model.WatchlistPairScanState.APPROVED
-                            } else {
-                                com.example.data.model.WatchlistPairScanState.ANALYZED
-                            },
-                            decision = snap.decision,
-                            detail = if (snap.isApprovedAiSignal) "Approved ${snap.decision.label}" else snap.decision.label,
-                            updatedAtMs = nowItem
-                        )
-                        val newHistory = aiSignalStore?.loadHistory() ?: _state.value.aiSmcHistory
-                        val newMap = newHistory.groupBy { it.symbol.uppercase() }
-                            .mapValues { it.value.maxBy { s -> s.generatedAtMs } }
-                        _state.update { st ->
-                            st.copy(
-                                aiSmcHistory = newHistory,
-                                aiSmcSnapshotsBySymbol = newMap
-                            )
+            coroutineScope {
+                watched.map { sym ->
+                    async {
+                        semaphore.withPermit {
+                            val inst = SupportedInstruments.bySymbol(sym)
+                            if (inst.provider != ProviderType.BINANCE_PUBLIC &&
+                                inst.provider != ProviderType.DERIV_PUBLIC &&
+                                inst.provider != ProviderType.OANDA_PROXY
+                            ) {
+                                pairMap[sym] = WatchlistPairStatus(
+                                    symbol = sym,
+                                    state = WatchlistPairScanState.SKIPPED,
+                                    detail = "Intraday candles unavailable for ${inst.provider.displayName}",
+                                    isAutoManaged = sym in autoSet && sym !in manualSet
+                                )
+                                return@withPermit
+                            }
+                            try {
+                                val d = marketService.fetchCandles(inst, cfg.directionTf, 200, forceRefresh = force).getOrNull()
+                                val m = marketService.fetchCandles(inst, cfg.middleTf, 200, forceRefresh = force).getOrNull()
+                                val e = marketService.fetchCandles(inst, cfg.entryTf, 200, forceRefresh = force).getOrNull()
+                                if (d == null || m == null || e == null) {
+                                    pairMap[sym] = WatchlistPairStatus(
+                                        symbol = sym,
+                                        state = WatchlistPairScanState.ERROR,
+                                        detail = "Missing timeframe candle data",
+                                        isAutoManaged = sym in autoSet && sym !in manualSet
+                                    )
+                                    if (firstError == null) firstError = "$sym: missing candle data"
+                                    return@withPermit
+                                }
+                                val dClosed = d.filter { it.closed }.ifEmpty { d.dropLast(1) }
+                                val mClosed = m.filter { it.closed }.ifEmpty { m.dropLast(1) }
+                                val eClosed = e.filter { it.closed }.ifEmpty { e.dropLast(1) }
+                                val fp = SmcDecisionEngine.buildCandleCloseFingerprint(inst.symbol, cfg, dClosed, mClosed, eClosed)
+                                val lastFp = smcCandleFingerprints[inst.symbol] ?: signalStore?.getLastCandleFingerprint(inst.symbol)
+
+                                val existingSnap = _state.value.smcSnapshotsBySymbol[inst.symbol.uppercase()]
+                                if (!force && lastFp == fp && existingSnap != null) {
+                                    pairMap[sym] = WatchlistPairStatus(
+                                        symbol = sym,
+                                        state = WatchlistPairScanState.WAITING_CLOSE,
+                                        detail = "Waiting next closed candle",
+                                        updatedAtMs = existingSnap.generatedAtMs,
+                                        isAutoManaged = sym in autoSet && sym !in manualSet
+                                    )
+                                    return@withPermit
+                                }
+
+                                val now = System.currentTimeMillis()
+                                val sessionLevels = mergeSessionLevels(dClosed, mClosed, now)
+                                val dtfSmc = SmcEngine.analyze(inst.symbol, cfg.directionTf.code, dClosed, lastSmcConfig, now, sessionLevels)
+                                val etfSmc = SmcEngine.analyze(inst.symbol, cfg.middleTf.code, mClosed, lastSmcConfig, now, sessionLevels)
+                                val cetfSmc = SmcEngine.analyze(inst.symbol, cfg.entryTf.code, eClosed, lastSmcConfig, now, sessionLevels)
+                                val quote = _state.value.quotes[inst.symbol]
+                                val mtfRes = MtfEngine.analyze(inst.symbol, cfg, dtfSmc, etfSmc, cetfSmc, quote = quote)
+
+                                val snap = SmcDecisionEngine.evaluateAnalyzed(
+                                    symbol = inst.symbol,
+                                    config = cfg,
+                                    dtfCandles = dClosed,
+                                    etfCandles = mClosed,
+                                    cetfCandles = eClosed,
+                                    dtfSmc = dtfSmc,
+                                    etfSmc = etfSmc,
+                                    cetfSmc = cetfSmc,
+                                    quote = quote,
+                                    recentApprovedEventKeys = signalStore?.getRecentApprovedEventKeys().orEmpty(),
+                                    nowMs = now
+                                )
+
+                                smcCandleFingerprints[inst.symbol] = fp
+                                signalStore?.setLastCandleFingerprint(inst.symbol, fp)
+                                persistAndEmitIfNewApproved(snap)
+                                updatedAny = true
+
+                                val scanState = when {
+                                    snap.isApprovedSignal -> WatchlistPairScanState.APPROVED
+                                    snap.rejectionReasons.isNotEmpty() && snap.decision.isActionable -> WatchlistPairScanState.REJECTED
+                                    else -> WatchlistPairScanState.WAITING_SETUP
+                                }
+                                val detail = when {
+                                    snap.isApprovedSignal -> "${snap.decision.label} · ${snap.confirmationEventType?.label ?: "Confirmed"}"
+                                    snap.rejectionReasons.isNotEmpty() -> snap.rejectionReasons.first().take(72)
+                                    else -> snap.summaryExplanation.take(72).ifBlank { "Monitoring DTF→ETF→CETF" }
+                                }
+                                pairMap[sym] = WatchlistPairStatus(
+                                    symbol = sym,
+                                    state = scanState,
+                                    detail = detail,
+                                    updatedAtMs = now,
+                                    isAutoManaged = sym in autoSet && sym !in manualSet
+                                )
+
+                                _state.update { st ->
+                                    st.copy(
+                                        smcSnapshotsBySymbol = st.smcSnapshotsBySymbol + (inst.symbol.uppercase() to snap),
+                                        smcSnapshot = if (st.selectedSymbol.equals(inst.symbol, true)) snap else st.smcSnapshot,
+                                        watchlistSignals = st.watchlistSignals + (inst.symbol to mtfRes),
+                                        sessionLevelsBySymbol = st.sessionLevelsBySymbol + (inst.symbol to sessionLevels)
+                                    )
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (err: Exception) {
+                                pairMap[sym] = WatchlistPairStatus(
+                                    symbol = sym,
+                                    state = WatchlistPairScanState.ERROR,
+                                    detail = err.localizedMessage ?: "Evaluation error",
+                                    isAutoManaged = sym in autoSet && sym !in manualSet
+                                )
+                                if (firstError == null) firstError = "$sym: ${err.localizedMessage ?: "error"}"
+                            }
                         }
                     }
-                    is AiSingleOutcome.Failure -> {
-                        errorCount++
-                        lastErr = outcome.message
-                        if (outcome.isCooldown) trippedCooldown = true
-                        pairMap[sym] = com.example.data.model.WatchlistPairAiStatus(
-                            symbol = sym,
-                            state = if (outcome.isCooldown) {
-                                com.example.data.model.WatchlistPairScanState.COOLDOWN
-                            } else {
-                                com.example.data.model.WatchlistPairScanState.ERROR
-                            },
-                            detail = outcome.message.take(180),
-                            updatedAtMs = nowItem
-                        )
-                    }
-                }
-                if (!trippedCooldown && index < watched.lastIndex) {
-                    delay(450L)
-                }
+                }.awaitAll()
             }
 
-            val doneMs = System.currentTimeMillis()
-            val cdRem = com.example.data.ai.AiCircuitBreaker.remainingCooldownMs(doneMs) / 1000L
-            val hist = aiSignalStore?.loadHistory() ?: _state.value.aiSmcHistory
-            val statusLabel = when {
-                analyzedCount > 0 -> "Scanned $analyzedCount ($approvedCount new)"
-                trippedCooldown || cdRem > 0L -> "AI cooling down (${cdRem}s) · backups unavailable"
-                errorCount > 0 -> "AI unavailable ($errorCount failed)"
-                else -> "Up to date (awaiting close)"
+            val history = signalStore?.loadHistory() ?: _state.value.smcHistory
+            val nowDone = System.currentTimeMillis()
+            val statusText = when {
+                updatedAny -> "SMC scan complete (${watched.size} pairs)"
+                pairMap.values.any { it.state == WatchlistPairScanState.WAITING_CLOSE } -> "Waiting candle close"
+                firstError != null -> "Partial error"
+                else -> "Monitoring active"
             }
+
             _state.update { st ->
                 st.copy(
-                    aiSmcHistory = hist,
-                    aiSmcSnapshotsBySymbol = hist.groupBy { it.symbol.uppercase() }
-                        .mapValues { it.value.maxBy { s -> s.generatedAtMs } },
+                    smcScanRunning = false,
+                    smcScanError = firstError,
+                    smcHistory = history,
                     autoMonitorStatus = st.autoMonitorStatus.copy(
                         scanningNow = false,
-                        monitoredSymbols = watched,
-                        geminiStatus = statusLabel,
-                        lastAnalysisTimeMs = if (analyzedCount > 0) doneMs else st.autoMonitorStatus.lastAnalysisTimeMs,
-                        lastCompletedScanMs = doneMs,
-                        cooldownRemainingSec = cdRem,
-                        detectedSetupsCount = hist.count { it.isAiGenerated && it.decision.isActionable },
-                        approvedSignalsCount = hist.count { it.isApprovedAiSignal },
-                        rejectedSetupsCount = hist.count { it.isAiGenerated && it.decision.isActionable && !it.safetyValidation.approved },
-                        lastError = lastErr ?: if (analyzedCount > 0) null else st.autoMonitorStatus.lastError,
-                        pairStatuses = pairMap.toMap()
+                        engineStatus = statusText,
+                        lastAnalysisTimeMs = if (updatedAny) nowDone else st.autoMonitorStatus.lastAnalysisTimeMs,
+                        lastCompletedScanMs = nowDone,
+                        detectedSetupsCount = history.count { it.decision.isActionable },
+                        approvedSignalsCount = history.count { it.isApprovedSignal },
+                        rejectedSetupsCount = history.count { it.decision.isActionable && !it.safetyValidation.approved },
+                        pairStatuses = pairMap.toMap(),
+                        lastError = firstError
                     )
                 )
             }
         }
     }
 
-    private sealed class AiSingleOutcome {
-        data class Skipped(val reason: String) : AiSingleOutcome()
-        data class Success(val snapshot: AiSmcAnalysisSnapshot) : AiSingleOutcome()
-        data class Failure(val message: String, val isCooldown: Boolean = false) : AiSingleOutcome()
+    private fun persistAndEmitIfNewApproved(snap: SmcSignalSnapshot) {
+        signalStore?.saveSnapshot(snap)
+        if (snap.isApprovedSignal && snap.eventKey.isNotBlank()) {
+            signalStore?.addApprovedEventKey(snap.eventKey)
+            val alreadySent = signalStore?.hasSentSignalNotification(snap.eventKey) == true
+            val canPost = appCtx?.let { com.example.core.SignalNotificationHelper.hasNotificationPermission(it) } ?: true
+            if (!alreadySent && preferences.value.notificationsEnabled) {
+                if (canPost) {
+                    signalStore?.markSignalNotificationSent(snap.eventKey)
+                }
+                _smcSignalEvents.tryEmit(snap)
+            }
+        }
     }
 
-    private suspend fun executeThreeTfAiForSymbol(
-        sym: String,
-        cfg: MtfConfig,
-        force: Boolean,
-        ignoreCooldown: Boolean
-    ): AiSingleOutcome {
-        val inst = SupportedInstruments.bySymbol(sym)
-        if (inst.provider != ProviderType.BINANCE_PUBLIC &&
-            inst.provider != ProviderType.OANDA_PROXY &&
-            inst.provider != ProviderType.DERIV_PUBLIC
-        ) {
-            return AiSingleOutcome.Skipped("Unsupported intraday feed")
-        }
-
-        val dtfRes = marketService.fetchCandles(inst, cfg.directionTf, limit = 160)
-        val etfRes = marketService.fetchCandles(inst, cfg.middleTf, limit = 160)
-        val cetfRes = marketService.fetchCandles(inst, cfg.entryTf, limit = 160)
-        val fetchErr = dtfRes.exceptionOrNull() ?: etfRes.exceptionOrNull() ?: cetfRes.exceptionOrNull()
-        if (fetchErr != null) {
-            return AiSingleOutcome.Failure(fetchErr.localizedMessage ?: "Failed to load DTF/ETF/CETF candles.")
-        }
-
-        val dtfCandles = dtfRes.getOrThrow()
-        val etfCandles = etfRes.getOrThrow()
-        val cetfCandles = cetfRes.getOrThrow()
-        val dtfClosed = dtfCandles.filter { it.closed }.ifEmpty { dtfCandles.dropLast(1) }
-        val etfClosed = etfCandles.filter { it.closed }.ifEmpty { etfCandles.dropLast(1) }
-        val cetfClosed = cetfCandles.filter { it.closed }.ifEmpty { cetfCandles.dropLast(1) }
-
-        val fp = GeminiSmcEngine.buildCandleCloseFingerprint(inst.symbol, cfg, dtfClosed, etfClosed, cetfClosed)
-        val lastFp = aiCandleFingerprints[inst.symbol] ?: aiSignalStore?.getLastCandleFingerprint(inst.symbol)
-        if (!force && lastFp == fp) {
-            return AiSingleOutcome.Skipped("Up to date (candle unchanged)")
-        }
-
+    private fun evaluateLifecycles(quotes: Map<String, MarketQuote>) {
+        if (!preferences.value.notificationsEnabled) return
         val now = System.currentTimeMillis()
-        val sessionLevels = mergeSessionLevels(dtfCandles, etfCandles, now)
-        // Diagnostic-only legacy comparison — never has decision authority
-        val legacyDiag = runCatching {
-            MtfEngine.analyze(
-                inst.symbol,
-                cfg,
-                SmcEngine.analyze(inst.symbol, cfg.directionTf.code, dtfCandles, lastSmcConfig, now, sessionLevels),
-                SmcEngine.analyze(inst.symbol, cfg.middleTf.code, etfCandles, lastSmcConfig, now, sessionLevels),
-                SmcEngine.analyze(inst.symbol, cfg.entryTf.code, cetfCandles, lastSmcConfig, now, sessionLevels),
-                quote = _state.value.quotes[inst.symbol]
-            )
-        }.getOrNull()
+        val store = signalStore
+        val historySnapshot = store?.loadHistory()?.ifEmpty { _state.value.smcHistory } ?: _state.value.smcHistory
+        if (historySnapshot.isEmpty()) return
 
-        val recentFps = aiSignalStore?.getRecentApprovedFingerprints().orEmpty()
-        var snapshot: AiSmcAnalysisSnapshot? = null
-        val failureReasons = mutableListOf<String>()
-        var sawCooldown = false
-
-        // Priority 1: keyless Firebase Gemini, used only by AI Watchlist.
-        val activeCd = com.example.data.ai.AiCircuitBreaker.activeCooldown(now)
-        val firebaseState = WatchlistProviderRecycling.manager.state("firebase_gemini", now)
-        if ((activeCd == null || ignoreCooldown) && firebaseState.status == com.example.data.ai.AiProviderCooldownManager.Status.AVAILABLE) {
-            val primaryRes = geminiSmcEngine.analyzeThreeTimeframes(
-                symbol = inst.symbol,
-                config = cfg,
-                dtfCandles = dtfCandles,
-                etfCandles = etfCandles,
-                cetfCandles = cetfCandles,
-                quote = _state.value.quotes[inst.symbol],
-                calendarEvents = _state.value.calendarEvents,
-                recentApprovedFingerprints = recentFps,
-                deterministicComparison = legacyDiag,
-                nowMs = now,
-                ignoreCooldown = ignoreCooldown
-            )
-            primaryRes.onFailure { err ->
-                WatchlistProviderRecycling.recordFailure("firebase_gemini", err)
-                val clean = com.example.data.ai.SecretRedactor.sanitize(err.message ?: err.javaClass.simpleName).take(140)
-                failureReasons += "Firebase Gemini: $clean"
-                if ("cooldown" in clean.lowercase()) sawCooldown = true
+        var anyUpdated = false
+        val updatedHistory = historySnapshot.map { snap ->
+            if (!snap.isApprovedSignal) return@map snap
+            val live = quotes[snap.symbol]?.price ?: return@map snap
+            val next = SignalSafetyValidator.evaluateLifecycleTransition(snap, live, now) ?: return@map snap
+            anyUpdated = true
+            store?.updateLifecycle(snap.id, next, live, now)
+            val alreadySent = store?.hasSentLifecycleNotification(snap.id, next) == true
+            val canPost = appCtx?.let { com.example.core.SignalNotificationHelper.hasNotificationPermission(it) } ?: true
+            if (!alreadySent) {
+                if (canPost) {
+                    store?.markLifecycleNotificationSent(snap.id, next)
+                }
+                _smcLifecycleEvents.tryEmit(SmcLifecycleAlertEvent(snap, next, live))
             }
-            val primaryCandidate = primaryRes.getOrNull()
-            if (primaryCandidate != null && WatchlistProviderRecycling.isUsable(primaryCandidate)) {
-                WatchlistProviderRecycling.manager.recordSuccess("firebase_gemini")
-                snapshot = primaryCandidate
-            } else if (primaryCandidate != null) {
-                val reason = "Firebase Gemini: candidate failed final SMC safety validation."
-                WatchlistProviderRecycling.recordFailure("firebase_gemini", IllegalStateException(reason))
-                failureReasons += reason
-            }
-        } else {
-            sawCooldown = true
-            val remSec = if (activeCd != null && !ignoreCooldown) {
-                ((activeCd.untilMs - now) / 1000L).coerceAtLeast(1L)
-            } else {
-                (firebaseState.remainingMs(now) / 1000L).coerceAtLeast(0L)
-            }
-            val reasonText = activeCd?.reason?.takeIf { !ignoreCooldown && it.isNotBlank() }
-                ?: firebaseState.reason.ifBlank { "Cooling down" }
-            val cdSuffix = if (remSec > 0L) " (${remSec}s)" else ""
-            failureReasons += "Firebase Gemini$cdSuffix: ${com.example.data.ai.SecretRedactor.sanitize(reasonText).take(110)}"
+            snap.copy(lifecycleStatus = next, lastOutcomePrice = live, lastOutcomeAtMs = now)
         }
 
-        // Priority 2 and 3: Gemini backup keys #1 and #2.
-        // The optional chart-drawings pass is best-effort because open charts now use the coded SMC engine.
-        val backupCandidates = listOfNotNull(
-            geminiKeyStore?.load(GeminiJobRole.CHART_ANALYSIS)?.takeIf { it.apiKey.isNotBlank() }
-                ?.let { Triple(it, "gemini_api_1", "Gemini Backup #1") },
-            geminiKeyStore?.load(GeminiJobRole.CHART_DRAWINGS)?.takeIf { it.apiKey.isNotBlank() }
-                ?.let { Triple(it, "gemini_api_2", "Gemini Backup #2") }
-        )
-        if (snapshot == null) {
-            for ((backup, providerId, displayName) in backupCandidates) {
-                val pState = WatchlistProviderRecycling.manager.state(providerId, now)
-                if (pState.status != com.example.data.ai.AiProviderCooldownManager.Status.AVAILABLE) {
-                    if (pState.status == com.example.data.ai.AiProviderCooldownManager.Status.RETRY_LATER) sawCooldown = true
-                    failureReasons += "$displayName: ${pState.reason.ifBlank { pState.status.name }}"
-                    continue
-                }
-                val analysisResult = geminiDirectClient.analyzeWatchlistSignal(
-                    apiKey = backup.apiKey,
-                    modelId = backup.modelId,
-                    symbol = inst.symbol,
-                    config = cfg,
-                    dtfCandles = dtfCandles,
-                    etfCandles = etfCandles,
-                    cetfCandles = cetfCandles,
-                    quote = _state.value.quotes[inst.symbol],
-                    calendarEvents = _state.value.calendarEvents,
-                    recentApprovedFingerprints = recentFps,
-                    deterministicComparison = legacyDiag,
-                    nowMs = now
+        if (anyUpdated) {
+            val updatedMap = updatedHistory.groupBy { it.symbol.uppercase() }
+                .mapValues { it.value.maxBy { s -> s.generatedAtMs } }
+            _state.update { st ->
+                st.copy(
+                    smcHistory = updatedHistory,
+                    smcSnapshotsBySymbol = updatedMap,
+                    smcSnapshot = updatedMap[st.selectedSymbol.uppercase()] ?: st.smcSnapshot
                 )
-                val backupAnalysis = analysisResult.getOrNull()
-                if (backupAnalysis == null) {
-                    analysisResult.exceptionOrNull()?.let { err ->
-                        WatchlistProviderRecycling.recordFailure(providerId, err)
-                        val clean = com.example.data.ai.SecretRedactor.sanitize(err.message ?: err.javaClass.simpleName, backup.apiKey).take(120)
-                        failureReasons += "$displayName: $clean"
-                    }
-                    continue
-                }
-                val drawings = geminiDirectClient.generateChartDrawings(
-                    apiKey = backup.apiKey,
-                    modelId = backup.modelId,
-                    analysisSnapshot = backupAnalysis,
-                    dtfCandles = dtfCandles,
-                    etfCandles = etfCandles,
-                    cetfCandles = cetfCandles
-                ).getOrNull()
-                val candidate = if (drawings != null) {
-                    GeminiDirectClient.mergeAndValidateDrawingsIntoSnapshot(
-                        original = backupAnalysis,
-                        drawings = drawings,
-                        config = cfg,
-                        dtfCandles = dtfCandles,
-                        etfCandles = etfCandles,
-                        cetfCandles = cetfCandles,
-                        quote = _state.value.quotes[inst.symbol],
-                        recentApprovedFingerprints = recentFps,
-                        nowMs = now
-                    ).copy(providerLabel = "AI Watchlist · $displayName")
-                } else {
-                    backupAnalysis.copy(
-                        providerLabel = "AI Watchlist · $displayName",
-                        drawingsGeneratedByKey2 = false
-                    )
-                }
-                if (!WatchlistProviderRecycling.isUsable(candidate)) {
-                    val reason = "$displayName: candidate failed final SMC safety validation."
-                    WatchlistProviderRecycling.recordFailure(providerId, IllegalStateException(reason))
-                    failureReasons += reason
-                    continue
-                }
-                snapshot = candidate
-                WatchlistProviderRecycling.manager.recordSuccess(providerId)
-                break
             }
         }
+    }
 
-        // Priority 4: OpenAI performs the full three-timeframe analysis (optional drawings pass is best-effort).
-        val openAi = openAiKeyStore?.load()
-        if (snapshot == null && openAi != null) {
-            val openAiState = WatchlistProviderRecycling.manager.state("openai_watchlist", now)
-            if (openAiState.status == com.example.data.ai.AiProviderCooldownManager.Status.AVAILABLE) {
-                val openAiResult = geminiDirectClient.analyzeWatchlistSignalWithOpenAi(
-                    apiKey = openAi.apiKey,
-                    modelId = openAi.modelId,
-                    symbol = inst.symbol,
-                    config = cfg,
-                    dtfCandles = dtfCandles,
-                    etfCandles = etfCandles,
-                    cetfCandles = cetfCandles,
-                    quote = _state.value.quotes[inst.symbol],
-                    calendarEvents = _state.value.calendarEvents,
-                    recentApprovedFingerprints = recentFps,
-                    deterministicComparison = legacyDiag,
-                    nowMs = now
+    fun setUserScope(uid: String?) {
+        val clean = uid?.takeIf { it.isNotBlank() } ?: "guest"
+        if (clean == currentUserScopeId && signalStore != null) return
+        currentUserScopeId = clean
+        signalStore = appCtx?.let { SignalStore(it, clean) }
+        reloadSignalStoreState()
+    }
+
+    private fun reloadSignalStoreState() {
+        val store = signalStore ?: return
+        val history = store.loadHistory()
+        val latestBySym = store.loadLatestBySymbol()
+        _state.update { st ->
+            st.copy(
+                smcHistory = history,
+                smcSnapshotsBySymbol = latestBySym,
+                smcSnapshot = latestBySym[st.selectedSymbol.uppercase()],
+                autoMonitorStatus = st.autoMonitorStatus.copy(
+                    detectedSetupsCount = history.count { it.decision.isActionable },
+                    approvedSignalsCount = history.count { it.isApprovedSignal },
+                    rejectedSetupsCount = history.count { it.decision.isActionable && !it.safetyValidation.approved }
                 )
-                openAiResult.onSuccess { WatchlistProviderRecycling.manager.recordSuccess("openai_watchlist") }
-                    .onFailure { err ->
-                        WatchlistProviderRecycling.recordFailure("openai_watchlist", err)
-                        val clean = com.example.data.ai.SecretRedactor.sanitize(err.message ?: err.javaClass.simpleName, openAi.apiKey).take(120)
-                        failureReasons += "OpenAI: $clean"
-                    }
-                snapshot = openAiResult.getOrNull()
-            } else {
-                if (openAiState.status == com.example.data.ai.AiProviderCooldownManager.Status.RETRY_LATER) sawCooldown = true
-                failureReasons += "OpenAI: ${openAiState.reason.ifBlank { openAiState.status.name }}"
-            }
-        }
-
-        // Never save non-AI diagnostic fallbacks into AI Signal History or report them as Success.
-        // Surface the actual sanitized failure chain so the user can fix App Check, quota, or backup keys.
-        val finalSnap = snapshot ?: run {
-            val unconfiguredBackups = buildList {
-                if (geminiKeyStore?.load(GeminiJobRole.CHART_ANALYSIS)?.apiKey.isNullOrBlank()) add("Gemini #1")
-                if (geminiKeyStore?.load(GeminiJobRole.CHART_DRAWINGS)?.apiKey.isNullOrBlank()) add("Gemini #2")
-                if (openAi == null) add("OpenAI")
-            }
-            if (unconfiguredBackups.isNotEmpty()) {
-                failureReasons += "No backup key set (${unconfiguredBackups.joinToString(", ")})"
-            }
-            val combinedReason = failureReasons.joinToString(" · ")
-                .ifBlank { "All AI Watchlist providers are unavailable." }
-            return AiSingleOutcome.Failure(
-                message = com.example.data.ai.SecretRedactor.sanitize(combinedReason),
-                isCooldown = sawCooldown && backupCandidates.isEmpty() && openAi == null
             )
         }
-
-        aiCandleFingerprints[inst.symbol] = fp
-        aiSignalStore?.setLastCandleFingerprint(inst.symbol, fp)
-        aiSignalStore?.saveSnapshot(finalSnap)
-        val plan = finalSnap.signalPlan
-        if (finalSnap.isApprovedAiSignal && plan != null) {
-            val sigFp = AiSafetyValidator.buildSignalFingerprint(
-                finalSnap.symbol, plan.direction, plan.entryMid, plan.stopLoss, plan.takeProfit1
-            )
-            aiSignalStore?.addApprovedFingerprint(sigFp)
-            val shouldNotify = aiSignalStore?.markSignalNotificationSent(sigFp) ?: true
-            if (shouldNotify && preferences.value.notificationsEnabled) {
-                _aiSignalEvents.tryEmit(finalSnap)
-            }
-        }
-        return AiSingleOutcome.Success(finalSnap)
     }
 
     fun fetchNews(forceRefresh: Boolean = false) {
@@ -1846,37 +1399,23 @@ class TradingViewModel(
         val dirCandles = _state.value.directionCandles
         val sym = _state.value.selectedSymbol
         val quote = _state.value.quotes[sym]
-
         val rawEntrySess = if (candles.isNotEmpty()) SessionEngine.computeSessionLevels(candles) else _state.value.sessionLevels
         val rawDirSess = if (dirCandles.isNotEmpty()) SessionEngine.computeSessionLevels(dirCandles) else _state.value.directionSessionLevels
-        val combinedSess = mergeTwoSessionLevels(rawDirSess, rawEntrySess)
-
-        val entrySmc = if (candles.isNotEmpty()) {
-            SmcEngine.analyze(sym, _state.value.selectedTimeframe.code, candles, lastSmcConfig, sessionLevels = combinedSess)
-        } else _state.value.smcResult
-        val chartPlan = if (entrySmc != null) {
-            MtfEngine.buildChartTradePlan(
-                symbol = sym,
-                smc = entrySmc,
-                quote = quote,
-                minRiskReward = preferences.value.minRiskReward
-            )
-        } else _state.value.chartSignalPlan
-
-        val dirSmc = if (dirCandles.isNotEmpty()) {
-            SmcEngine.analyze(sym, _state.value.directionTimeframe.code, dirCandles, lastSmcConfig, sessionLevels = combinedSess)
-        } else _state.value.directionSmcResult
-
+        val combined = mergeTwoSessionLevels(rawDirSess, rawEntrySess)
+        val entrySmc = if (candles.isNotEmpty()) SmcEngine.analyze(sym, _state.value.selectedTimeframe.code, candles, lastSmcConfig, sessionLevels = combined) else _state.value.smcResult
+        val chartPlan = entrySmc?.let { MtfEngine.buildChartTradePlan(sym, it, quote, preferences.value.minRiskReward) }
+        val dirSmc = if (dirCandles.isNotEmpty()) SmcEngine.analyze(sym, _state.value.directionTimeframe.code, dirCandles, lastSmcConfig, sessionLevels = combined) else _state.value.directionSmcResult
         _state.update {
             it.copy(
                 smcResult = entrySmc,
                 chartSignalPlan = chartPlan,
-                sessionLevels = combinedSess,
+                sessionLevels = combined,
                 directionSmcResult = dirSmc,
-                directionSessionLevels = combinedSess,
-                sessionLevelsBySymbol = it.sessionLevelsBySymbol + (sym to combinedSess)
+                directionSessionLevels = combined,
+                sessionLevelsBySymbol = it.sessionLevelsBySymbol + (sym to combined)
             )
         }
+        if (candles.isNotEmpty()) runMtfAnalysis()
     }
 
     fun updateTimezone(tzId: String) {
@@ -1887,13 +1426,8 @@ class TradingViewModel(
         val clampedMinRr = minRr.coerceIn(0.5, 20.0)
         viewModelScope.launch { preferencesStore.setRiskDefaults(balance, riskPct, clampedMinRr) }
         val cur = _state.value
-        val updatedPlan = cur.smcResult?.let { entrySmc ->
-            MtfEngine.buildChartTradePlan(
-                symbol = cur.selectedSymbol,
-                smc = entrySmc,
-                quote = cur.quotes[cur.selectedSymbol],
-                minRiskReward = clampedMinRr
-            )
+        val updatedPlan = cur.smcResult?.let {
+            MtfEngine.buildChartTradePlan(cur.selectedSymbol, it, cur.quotes[cur.selectedSymbol], clampedMinRr)
         }
         _state.update {
             it.copy(
@@ -1901,9 +1435,7 @@ class TradingViewModel(
                 chartSignalPlan = updatedPlan
             )
         }
-        if (cur.candles.isNotEmpty() || cur.mtfResult != null) {
-            runMtfAnalysis()
-        }
+        if (cur.candles.isNotEmpty() || cur.mtfResult != null) runMtfAnalysis()
     }
 
     fun updateNotificationsEnabled(enabled: Boolean) {
@@ -1914,18 +1446,9 @@ class TradingViewModel(
         viewModelScope.launch { preferencesStore.setBackgroundMonitorEnabled(enabled) }
     }
 
-    fun updateAutoAiMonitorEnabled(enabled: Boolean) {
-        viewModelScope.launch { preferencesStore.setAutoAiMonitorEnabled(enabled) }
+    fun updateAutoSmcMonitorEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesStore.setAutoSmcMonitorEnabled(enabled) }
         _state.update { it.copy(autoMonitorStatus = it.autoMonitorStatus.copy(enabled = enabled)) }
-    }
-
-    fun saveTauricProvider(slot: AiProviderSlot, baseUrl: String, modelId: String, sessionKey: String, enabled: Boolean) {
-        viewModelScope.launch {
-            preferencesStore.saveTauricEndpoint(slot, baseUrl, modelId, enabled)
-        }
-        _state.update {
-            it.copy(sessionApiKeys = it.sessionApiKeys + (slot to sessionKey.trim()))
-        }
     }
 
     fun saveGuestDrawing(drawing: SavedDrawing) {
@@ -1936,7 +1459,7 @@ class TradingViewModel(
         viewModelScope.launch { preferencesStore.deleteGuestDrawing(drawingId) }
     }
 
-    fun saveGuestTrade(trade: com.example.data.model.JournalTrade) {
+    fun saveGuestTrade(trade: JournalTrade) {
         viewModelScope.launch { preferencesStore.saveGuestTrade(trade) }
     }
 
@@ -1948,11 +1471,11 @@ class TradingViewModel(
         viewModelScope.launch { preferencesStore.deleteGuestTrade(tradeId) }
     }
 
-    fun saveGuestAlert(alert: com.example.data.model.PriceAlert) {
+    fun saveGuestAlert(alert: PriceAlert) {
         viewModelScope.launch { preferencesStore.saveGuestAlert(alert) }
     }
 
-    fun toggleGuestAlert(alert: com.example.data.model.PriceAlert) {
+    fun toggleGuestAlert(alert: PriceAlert) {
         val next = if (alert.status == "ACTIVE") "PAUSED" else "ACTIVE"
         if (next == "ACTIVE") triggeredGuestAlertIds.remove(alert.id)
         viewModelScope.launch { preferencesStore.updateGuestAlert(alert.id, mapOf("status" to next)) }
@@ -1963,7 +1486,7 @@ class TradingViewModel(
         viewModelScope.launch { preferencesStore.deleteGuestAlert(alertId) }
     }
 
-    fun saveGuestAnalysis(analysis: com.example.data.model.SavedAnalysis) {
+    fun saveGuestAnalysis(analysis: SavedAnalysis) {
         viewModelScope.launch { preferencesStore.saveGuestAnalysis(analysis) }
     }
 
@@ -1971,14 +1494,12 @@ class TradingViewModel(
         viewModelScope.launch { preferencesStore.deleteGuestAnalysis(analysisId) }
     }
 
-    suspend fun readGuestMigrationSnapshot(): GuestMigrationSnapshot {
-        return GuestMigrationSnapshot(
-            trades = preferencesStore.guestTradesFlow.first(),
-            alerts = preferencesStore.guestAlertsFlow.first(),
-            drawings = preferencesStore.guestDrawingsFlow.first(),
-            analyses = preferencesStore.guestAnalysesFlow.first()
-        )
-    }
+    suspend fun readGuestMigrationSnapshot(): GuestMigrationSnapshot = GuestMigrationSnapshot(
+        trades = preferencesStore.guestTradesFlow.first(),
+        alerts = preferencesStore.guestAlertsFlow.first(),
+        drawings = preferencesStore.guestDrawingsFlow.first(),
+        analyses = preferencesStore.guestAnalysesFlow.first()
+    )
 
     suspend fun clearMigratedGuestData(
         clearTrades: Boolean,
@@ -1986,12 +1507,7 @@ class TradingViewModel(
         clearDrawings: Boolean,
         clearAnalyses: Boolean
     ) {
-        preferencesStore.clearGuestData(
-            clearTrades = clearTrades,
-            clearAlerts = clearAlerts,
-            clearDrawings = clearDrawings,
-            clearAnalyses = clearAnalyses
-        )
+        preferencesStore.clearGuestData(clearTrades, clearAlerts, clearDrawings, clearAnalyses)
     }
 
     fun evaluateGuestAlerts(
@@ -2004,11 +1520,8 @@ class TradingViewModel(
         guestAlerts.value
             .filter { it.status == "ACTIVE" && it.id.isNotBlank() && it.id !in triggeredGuestAlertIds }
             .forEach { alert ->
-                val eval = TradeLifecycleEngine.evaluatePriceAlert(
-                    alert = alert,
-                    quote = quotes[alert.symbol],
-                    sessionLevels = sessMap[alert.symbol]
-                ) ?: return@forEach
+                val eval = TradeLifecycleEngine.evaluatePriceAlert(alert, quotes[alert.symbol], sessMap[alert.symbol])
+                    ?: return@forEach
                 triggeredGuestAlertIds.add(alert.id)
                 viewModelScope.launch {
                     preferencesStore.updateGuestAlert(
@@ -2024,9 +1537,7 @@ class TradingViewModel(
 
     private fun syncOandaCredentialState() {
         val creds = marketService.oandaDirectClient.currentCredentials()
-        val maskedAcct = creds?.accountId?.let { id ->
-            if (id.length > 6) "••••${id.takeLast(4)}" else "••••"
-        }.orEmpty()
+        val maskedAcct = creds?.accountId?.let { if (it.length > 6) "••••${it.takeLast(4)}" else "••••" }.orEmpty()
         val maskedTok = creds?.apiToken?.let { FormatUtils.maskApiKey(it) }.orEmpty()
         _state.update {
             it.copy(
@@ -2089,220 +1600,6 @@ class TradingViewModel(
         }
     }
 
-    private fun syncOpenAiKeyState() {
-        val store = openAiKeyStore ?: return
-        _state.update { it.copy(openAiKeyState = store.toUiState()) }
-    }
-
-    fun saveAndTestOpenAiKey(apiKeyInput: String, modelId: String) {
-        val store = openAiKeyStore
-        if (store == null) {
-            _state.update { it.copy(openAiKeyState = it.openAiKeyState.copy(testing = false, lastTestOk = false, errorMessage = "Secure Android Keystore storage is unavailable.", statusMessage = null)) }
-            return
-        }
-        val model = OpenAiKeyStore.normalizeModel(modelId)
-        val input = apiKeyInput.trim()
-        val existing = store.load()
-        val key = input.ifEmpty { existing?.apiKey.orEmpty() }
-        if (key.isBlank()) {
-            _state.update { it.copy(openAiKeyState = it.openAiKeyState.copy(testing = false, lastTestOk = false, errorMessage = "Enter your OpenAI API key first.", statusMessage = null)) }
-            return
-        }
-        _state.update { it.copy(openAiKeyState = it.openAiKeyState.copy(modelId = model, testing = true, errorMessage = null, statusMessage = "Testing OpenAI connection…", lastTestOk = null)) }
-        viewModelScope.launch {
-            val result = openAiDirectClient.testConnection(key, model)
-            if (result.ok) {
-                val saved = if (input.isNotEmpty()) store.save(input, model) else { store.saveModelOnly(model); existing != null }
-                if (saved) WatchlistProviderRecycling.manager.clear("openai_watchlist")
-                _state.update { st ->
-                    st.copy(openAiKeyState = st.openAiKeyState.copy(
-                        configured = saved,
-                        maskedKey = if (saved) SecretRedactor.maskKey(key) else "Not configured",
-                        modelId = model, testing = false, lastTestOk = saved,
-                        statusMessage = if (saved) "OpenAI connected and saved encrypted on this device. Used only as Watchlist Backup #3." else null,
-                        errorMessage = if (saved) null else "Connection succeeded, but secure key storage failed."
-                    ))
-                }
-            } else {
-                _state.update { st -> st.copy(openAiKeyState = st.openAiKeyState.copy(testing = false, lastTestOk = false, statusMessage = null, errorMessage = SecretRedactor.sanitize(result.message, key))) }
-            }
-        }
-    }
-
-    fun clearOpenAiKey() {
-        openAiKeyStore?.clear()
-        _state.update { it.copy(openAiKeyState = OpenAiUiState(statusMessage = "OpenAI Watchlist Backup #3 removed from this device.")) }
-    }
-
-    private fun syncCustomGeminiKeyStates() {
-        val store = geminiKeyStore ?: return
-        _state.update {
-            it.copy(
-                chartAnalysisKeyState = store.toUiState(GeminiJobRole.CHART_ANALYSIS),
-                chartDrawingsKeyState = store.toUiState(GeminiJobRole.CHART_DRAWINGS)
-            )
-        }
-    }
-
-    private fun updateCustomGeminiUiState(role: GeminiJobRole, transform: (CustomGeminiUiState) -> CustomGeminiUiState) {
-        _state.update { st ->
-            when (role) {
-                GeminiJobRole.CHART_ANALYSIS -> st.copy(chartAnalysisKeyState = transform(st.chartAnalysisKeyState))
-                GeminiJobRole.CHART_DRAWINGS -> st.copy(chartDrawingsKeyState = transform(st.chartDrawingsKeyState))
-            }
-        }
-    }
-
-    fun saveAndTestCustomGeminiKey(role: GeminiJobRole, apiKeyInput: String, modelId: String) {
-        val store = geminiKeyStore
-        if (store == null) {
-            updateCustomGeminiUiState(role) {
-                it.copy(
-                    testing = false,
-                    lastTestOk = false,
-                    errorMessage = "Secure Android Keystore storage is unavailable on this device.",
-                    statusMessage = null
-                )
-            }
-            return
-        }
-        val cleanModel = GeminiKeyStore.normalizeModelId(modelId)
-        val trimmedInput = apiKeyInput.trim()
-        val existing = store.load(role)
-        val keyToTest = trimmedInput.ifEmpty { existing?.apiKey.orEmpty() }
-        if (keyToTest.isEmpty()) {
-            updateCustomGeminiUiState(role) {
-                it.copy(
-                    testing = false,
-                    lastTestOk = false,
-                    errorMessage = "Enter a Gemini API key before testing and saving.",
-                    statusMessage = null
-                )
-            }
-            return
-        }
-
-        updateCustomGeminiUiState(role) {
-            it.copy(
-                modelId = cleanModel,
-                testing = true,
-                errorMessage = null,
-                statusMessage = "Testing connection to $cleanModel…",
-                lastTestOk = null
-            )
-        }
-
-        viewModelScope.launch {
-            val testRes = geminiDirectClient.testConnection(keyToTest, cleanModel)
-            if (testRes.ok) {
-                val saved = if (trimmedInput.isNotEmpty()) {
-                    store.save(role, trimmedInput, cleanModel)
-                } else {
-                    store.saveModelOnly(role, cleanModel)
-                    existing != null
-                }
-                if (saved) {
-                    WatchlistProviderRecycling.manager.clear(if (role == GeminiJobRole.CHART_ANALYSIS) "gemini_api_1" else "gemini_api_2")
-                    updateCustomGeminiUiState(role) {
-                        it.copy(
-                            configured = true,
-                            maskedKey = SecretRedactor.maskKey(keyToTest),
-                            modelId = cleanModel,
-                            testing = false,
-                            lastTestOk = true,
-                            errorMessage = null,
-                            statusMessage = "${testRes.message} Saved encrypted with Android Keystore."
-                        )
-                    }
-                    // Saving a watchlist-only Gemini backup must not trigger open-chart analysis.
-                    // Open-chart remains exclusively on keyless Firebase AI Logic.
-                } else {
-                    updateCustomGeminiUiState(role) {
-                        it.copy(
-                            testing = false,
-                            lastTestOk = false,
-                            statusMessage = null,
-                            errorMessage = "Connection succeeded, but Android Keystore could not encrypt and save this key."
-                        )
-                    }
-                }
-            } else {
-                updateCustomGeminiUiState(role) {
-                    it.copy(
-                        testing = false,
-                        lastTestOk = false,
-                        statusMessage = null,
-                        errorMessage = SecretRedactor.sanitize(testRes.message, keyToTest)
-                    )
-                }
-            }
-        }
-    }
-
-    fun testCustomGeminiKey(role: GeminiJobRole, candidateKey: String, modelId: String) {
-        val cleanModel = GeminiKeyStore.normalizeModelId(modelId)
-        val trimmedInput = candidateKey.trim()
-        val keyToTest = trimmedInput.ifEmpty { geminiKeyStore?.load(role)?.apiKey.orEmpty() }
-        if (keyToTest.isEmpty()) {
-            updateCustomGeminiUiState(role) {
-                it.copy(
-                    testing = false,
-                    lastTestOk = false,
-                    errorMessage = "Enter or save a Gemini API key first to test the connection.",
-                    statusMessage = null
-                )
-            }
-            return
-        }
-        updateCustomGeminiUiState(role) {
-            it.copy(
-                modelId = cleanModel,
-                testing = true,
-                errorMessage = null,
-                statusMessage = "Testing $cleanModel…",
-                lastTestOk = null
-            )
-        }
-        viewModelScope.launch {
-            val testRes = geminiDirectClient.testConnection(keyToTest, cleanModel)
-            updateCustomGeminiUiState(role) {
-                it.copy(
-                    testing = false,
-                    lastTestOk = testRes.ok,
-                    statusMessage = if (testRes.ok) testRes.message else null,
-                    errorMessage = if (testRes.ok) null else SecretRedactor.sanitize(testRes.message, keyToTest)
-                )
-            }
-        }
-    }
-
-    fun clearCustomGeminiKey(role: GeminiJobRole) {
-        geminiKeyStore?.clear(role)
-        val model = geminiKeyStore?.loadModelId(role) ?: GeminiKeyStore.DEFAULT_MODEL_ID
-        updateCustomGeminiUiState(role) {
-            CustomGeminiUiState(
-                role = role,
-                configured = false,
-                maskedKey = "Not configured",
-                modelId = model,
-                testing = false,
-                statusMessage = "${role.displayName} removed from this device.",
-                errorMessage = null,
-                lastTestOk = null
-            )
-        }
-        // Removing a backup must not remove chart analysis or existing SMC drawings.
-        // The main Firebase Gemini engine remains the primary provider without either key.
-        _state.update { st ->
-            st.copy(
-                openChartAiStatus = "Main Gemini primary · backups updated",
-                aiSmcError = null,
-                openChartDrawingsError = null,
-                openChartDrawingsOmittedCount = 0
-            )
-        }
-    }
-
     fun clearOandaCredentials() {
         marketService.oandaCredentialStore?.clear()
         syncOandaCredentialState()
@@ -2322,8 +1619,7 @@ class TradingViewModel(
     }
 
     internal fun clearForTest() {
-        openChartAiJob?.cancel()
-        watchlistAiScanJob?.cancel()
+        watchlistSmcScanJob?.cancel()
         watchlistJob?.cancel()
         wsJob?.cancel()
         dirWsJob?.cancel()

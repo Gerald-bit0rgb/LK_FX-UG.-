@@ -26,8 +26,11 @@ val CyanInfo = Color(0xFF38BDF8)
 val CyanContainer = Color(0xFF0D283A)
 val AmberWarn = Color(0xFFF59E0B)
 val AmberContainer = Color(0xFF2E2009)
-val VioletAi = Color(0xFFA78BFA)
+val VioletAccent = Color(0xFFA78BFA)
 val VioletContainer = Color(0xFF211A38)
+val HeroGradientStart = Color(0xFF0E1B24)
+val HeroGradientMid = Color(0xFF0D1420)
+val HeroGradientEnd = Color(0xFF101926)
 
 // Text hierarchy
 val TextPrimary = Color(0xFFEFF4FA)

@@ -20,8 +20,7 @@ class LkFxApplication : Application() {
     override fun onCreate() {
         super.onCreate()
 
-        // Initialize the default Firebase app before any ViewModel, worker, or Gemini
-        // Firebase AI Logic client can access Firebase services.
+        // Initialize the default Firebase app for Auth, Firestore, and App Check services.
         try {
             val firebaseApp = FirebaseApp.getApps(this).firstOrNull()
                 ?: FirebaseApp.initializeApp(this)
@@ -31,8 +30,8 @@ class LkFxApplication : Application() {
                 Log.i(TAG, "Firebase initialized: ${firebaseApp.name}")
             }
         } catch (error: Exception) {
-            // Keep guest/backup-key trading features available when Firebase config is absent.
-            Log.e(TAG, "Firebase initialization failed; Firebase-backed AI and cloud features may be unavailable.", error)
+            // Keep guest trading features available when Firebase config is absent.
+            Log.e(TAG, "Firebase initialization failed; cloud sync and sign-in may be unavailable.", error)
         }
 
         installCrashReporter()
@@ -54,7 +53,7 @@ class LkFxApplication : Application() {
                     appendLine()
                     append(sw.toString().take(6_000))
                 }
-                val fullTrace = com.example.data.ai.SecretRedactor.sanitize(rawTrace)
+                val fullTrace = com.example.core.SecretRedactor.sanitize(rawTrace)
 
                 Log.e(TAG, fullTrace)
 
@@ -80,7 +79,16 @@ class LkFxApplication : Application() {
         }
     }
 
+    val sharedMarketDataService: com.example.data.network.MarketDataService by lazy {
+        com.example.data.network.MarketDataService(applicationContext)
+    }
+
     companion object {
         private const val TAG = "LkFxApplication"
+
+        fun marketDataService(context: Context?): com.example.data.network.MarketDataService {
+            val app = context?.applicationContext as? LkFxApplication
+            return app?.sharedMarketDataService ?: com.example.data.network.MarketDataService(context?.applicationContext)
+        }
     }
 }

@@ -9,11 +9,11 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.core.TimeUtils
-import com.example.data.model.AiConnectionStatus
-import com.example.data.model.AiProviderConfig
-import com.example.data.model.AiProviderSlot
 import com.example.data.model.BreakMethod
+import com.example.data.model.JournalTrade
 import com.example.data.model.MtfConfig
+import com.example.data.model.PriceAlert
+import com.example.data.model.SavedAnalysis
 import com.example.data.model.SavedDrawing
 import com.example.data.model.SmcConfig
 import com.example.data.model.Timeframe
@@ -28,27 +28,15 @@ private val Context.lkfxDataStore by preferencesDataStore(name = "lkfx_prefs")
 
 data class ChartOverlaySettings(
     val showVolume: Boolean = true,
-    // Native SMC overlays are enabled by default; advanced block types stay optional to keep charts readable.
     val showSwings: Boolean = true,
     val showStructure: Boolean = true,
     val showFvg: Boolean = true,
     val showOrderBlocks: Boolean = true,
-    val showRejectionBlocks: Boolean = false,
-    val showBreakerBlocks: Boolean = false,
+    val showRejectionBlocks: Boolean = true,
+    val showBreakerBlocks: Boolean = true,
     val showLiquidity: Boolean = true,
     val showPremiumDiscount: Boolean = true,
-    val showSessionLevels: Boolean = false,
-    // AI annotations are not used on the open chart. AI providers belong to Watchlist only.
-    val showAiAnnotations: Boolean = false,
-    val showAiDtf: Boolean = false,
-    val showAiEtf: Boolean = false,
-    val showAiCetf: Boolean = false,
-    val showAiSwings: Boolean = false,
-    val showAiBosChoch: Boolean = false,
-    val showAiLiquidity: Boolean = false,
-    val showAiOrderBlocks: Boolean = false,
-    val showAiFvgs: Boolean = false,
-    val showAiPremiumDiscount: Boolean = false
+    val showSessionLevels: Boolean = true
 )
 
 data class AppPreferences(
@@ -62,9 +50,16 @@ data class AppPreferences(
     val mtfConfig: MtfConfig = MtfConfig(),
     val notificationsEnabled: Boolean = true,
     val backgroundMonitorEnabled: Boolean = true,
-    val autoAiMonitorEnabled: Boolean = true,
-    val watchlistSymbols: Set<String> = emptySet()
-)
+    val autoSmcMonitorEnabled: Boolean = true,
+    /** Pairs added manually by the user — NEVER auto-removed by the scanner. */
+    val manualWatchlistSymbols: Set<String> = emptySet(),
+    /** Pairs managed automatically by the DTF+ETF scanner — added on align, removed on misalign. */
+    val autoWatchlistSymbols: Set<String> = emptySet()
+) {
+    /** Effective union of user-managed and scanner-managed watchlist symbols. */
+    val watchlistSymbols: Set<String>
+        get() = manualWatchlistSymbols + autoWatchlistSymbols
+}
 
 class PreferencesStore(private val context: Context) {
     private object Keys {
@@ -75,8 +70,11 @@ class PreferencesStore(private val context: Context) {
         val MIN_RR = doublePreferencesKey("min_rr")
         val NOTIFS = booleanPreferencesKey("notifications_enabled")
         val BG_MONITOR = booleanPreferencesKey("background_monitor_enabled")
-        val AUTO_AI_MONITOR = booleanPreferencesKey("auto_ai_monitor_enabled")
-        val WATCHLIST = stringSetPreferencesKey("signal_watchlist")
+        val AUTO_SMC_MONITOR = booleanPreferencesKey("auto_smc_monitor_enabled")
+        val LEGACY_WATCHLIST = stringSetPreferencesKey("signal_watchlist")
+        val MANUAL_WATCHLIST = stringSetPreferencesKey("manual_watchlist")
+        val AUTO_WATCHLIST = stringSetPreferencesKey("auto_watchlist")
+        val WATCHLIST_SPLIT_MIGRATED = booleanPreferencesKey("watchlist_split_migrated_v1")
         val GUEST_DRAWINGS = stringPreferencesKey("guest_drawings_json")
         val GUEST_TRADES = stringPreferencesKey("guest_trades_json")
         val GUEST_ALERTS = stringPreferencesKey("guest_alerts_json")
@@ -92,18 +90,7 @@ class PreferencesStore(private val context: Context) {
         val OV_LIQ = booleanPreferencesKey("ov_liq")
         val OV_PD = booleanPreferencesKey("ov_pd")
         val OV_SESS = booleanPreferencesKey("ov_sess")
-        val OV_AI_ALL = booleanPreferencesKey("ov_ai_all")
-        val OV_AI_DTF = booleanPreferencesKey("ov_ai_dtf")
-        val OV_AI_ETF = booleanPreferencesKey("ov_ai_etf")
-        val OV_AI_CETF = booleanPreferencesKey("ov_ai_cetf")
-        val OV_AI_SWINGS = booleanPreferencesKey("ov_ai_swings")
-        val OV_AI_BOS = booleanPreferencesKey("ov_ai_bos")
-        val OV_AI_LIQ = booleanPreferencesKey("ov_ai_liq")
-        val OV_AI_OB = booleanPreferencesKey("ov_ai_ob")
-        val OV_AI_FVG = booleanPreferencesKey("ov_ai_fvg")
-        val OV_AI_PD = booleanPreferencesKey("ov_ai_pd")
-        val OV_AI_ONLY_MIGRATED = booleanPreferencesKey("ov_ai_only_migrated_v1")
-        val OV_SMC_ONLY_MIGRATED = booleanPreferencesKey("smc_only_chart_overlay_migrated_v1")
+        val OV_SMC_ONLY_MIGRATED = booleanPreferencesKey("smc_only_chart_overlay_migrated_v2")
 
         val EXT_BARS = intPreferencesKey("smc_ext_bars")
         val INT_BARS = intPreferencesKey("smc_int_bars")
@@ -112,10 +99,6 @@ class PreferencesStore(private val context: Context) {
         val MTF_DTF = stringPreferencesKey("mtf_dtf")
         val MTF_MTF = stringPreferencesKey("mtf_mtf")
         val MTF_ETF = stringPreferencesKey("mtf_etf")
-
-        fun tauricUrl(slot: AiProviderSlot) = stringPreferencesKey("ai_${slot.id}_url")
-        fun tauricModel(slot: AiProviderSlot) = stringPreferencesKey("ai_${slot.id}_model")
-        fun tauricEnabled(slot: AiProviderSlot) = booleanPreferencesKey("ai_${slot.id}_enabled")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.lkfxDataStore.data.map { p ->
@@ -126,6 +109,13 @@ class PreferencesStore(private val context: Context) {
         val mtf = runCatching { Timeframe.valueOf(p[Keys.MTF_MTF] ?: Timeframe.H1.name) }.getOrDefault(Timeframe.H1)
         val etf = runCatching { Timeframe.valueOf(p[Keys.MTF_ETF] ?: Timeframe.M15.name) }.getOrDefault(Timeframe.M15)
         val minRrVal = p[Keys.MIN_RR] ?: 2.0
+        val manualSet = if (p[Keys.WATCHLIST_SPLIT_MIGRATED] == true) {
+            p[Keys.MANUAL_WATCHLIST] ?: emptySet()
+        } else {
+            // Preserve all legacy user watchlist symbols as manual until migration writes them.
+            (p[Keys.MANUAL_WATCHLIST] ?: emptySet()) + (p[Keys.LEGACY_WATCHLIST] ?: emptySet())
+        }
+        val autoSet = (p[Keys.AUTO_WATCHLIST] ?: emptySet()) - manualSet
         AppPreferences(
             timezoneId = p[Keys.TZ] ?: TimeUtils.DEFAULT_TIMEZONE_ID,
             defaultSymbol = p[Keys.SYMBOL] ?: "BTCUSDT",
@@ -134,29 +124,20 @@ class PreferencesStore(private val context: Context) {
             minRiskReward = minRrVal,
             notificationsEnabled = p[Keys.NOTIFS] ?: true,
             backgroundMonitorEnabled = p[Keys.BG_MONITOR] ?: true,
-            autoAiMonitorEnabled = p[Keys.AUTO_AI_MONITOR] ?: true,
-            watchlistSymbols = p[Keys.WATCHLIST] ?: emptySet(),
+            autoSmcMonitorEnabled = p[Keys.AUTO_SMC_MONITOR] ?: true,
+            manualWatchlistSymbols = manualSet,
+            autoWatchlistSymbols = autoSet,
             overlays = ChartOverlaySettings(
                 showVolume = p[Keys.OV_VOL] ?: true,
                 showSwings = p[Keys.OV_SWINGS] ?: true,
                 showStructure = p[Keys.OV_STRUCT] ?: true,
                 showFvg = p[Keys.OV_FVG] ?: true,
                 showOrderBlocks = p[Keys.OV_OB] ?: true,
-                showRejectionBlocks = p[Keys.OV_RB] ?: false,
-                showBreakerBlocks = p[Keys.OV_BB] ?: false,
+                showRejectionBlocks = p[Keys.OV_RB] ?: true,
+                showBreakerBlocks = p[Keys.OV_BB] ?: true,
                 showLiquidity = p[Keys.OV_LIQ] ?: true,
                 showPremiumDiscount = p[Keys.OV_PD] ?: true,
-                showSessionLevels = p[Keys.OV_SESS] ?: false,
-                showAiAnnotations = p[Keys.OV_AI_ALL] ?: false,
-                showAiDtf = p[Keys.OV_AI_DTF] ?: false,
-                showAiEtf = p[Keys.OV_AI_ETF] ?: false,
-                showAiCetf = p[Keys.OV_AI_CETF] ?: false,
-                showAiSwings = p[Keys.OV_AI_SWINGS] ?: false,
-                showAiBosChoch = p[Keys.OV_AI_BOS] ?: false,
-                showAiLiquidity = p[Keys.OV_AI_LIQ] ?: false,
-                showAiOrderBlocks = p[Keys.OV_AI_OB] ?: false,
-                showAiFvgs = p[Keys.OV_AI_FVG] ?: false,
-                showAiPremiumDiscount = p[Keys.OV_AI_PD] ?: false
+                showSessionLevels = p[Keys.OV_SESS] ?: true
             ),
             smcConfig = SmcConfig(
                 externalLeftBars = ext,
@@ -174,26 +155,18 @@ class PreferencesStore(private val context: Context) {
         )
     }
 
-    val aiConfigsFlow: Flow<List<AiProviderConfig>> = context.lkfxDataStore.data.map { p ->
-        listOf(
-            AiProviderConfig(
-                slot = AiProviderSlot.GEMINI,
-                enabled = true,
-                modelId = "gemini-4-hydrogen",
-                lastStatus = AiConnectionStatus.READY
-            )
-        ) + listOf(AiProviderSlot.TAURIC_1, AiProviderSlot.TAURIC_2, AiProviderSlot.TAURIC_3).map { slot ->
-            val url = p[Keys.tauricUrl(slot)].orEmpty()
-            val model = p[Keys.tauricModel(slot)].orEmpty()
-            val enabled = p[Keys.tauricEnabled(slot)] ?: false
-            val configured = url.startsWith("https://") && model.isNotBlank()
-            AiProviderConfig(
-                slot = slot,
-                enabled = enabled && configured,
-                baseUrl = url,
-                modelId = model,
-                lastStatus = if (configured) AiConnectionStatus.CONFIGURED else AiConnectionStatus.NOT_CONFIGURED
-            )
+    suspend fun migrateWatchlistSplitIfNeeded() {
+        val current = context.lkfxDataStore.data.first()
+        if (current[Keys.WATCHLIST_SPLIT_MIGRATED] == true) return
+        context.lkfxDataStore.edit { prefs ->
+            if (prefs[Keys.WATCHLIST_SPLIT_MIGRATED] != true) {
+                val legacy = prefs[Keys.LEGACY_WATCHLIST] ?: emptySet()
+                val existingManual = prefs[Keys.MANUAL_WATCHLIST] ?: emptySet()
+                val combined = (existingManual + legacy).map { it.trim().uppercase() }.filter { it.isNotBlank() }.toSet()
+                prefs[Keys.MANUAL_WATCHLIST] = combined
+                prefs[Keys.AUTO_WATCHLIST] = (prefs[Keys.AUTO_WATCHLIST] ?: emptySet()) - combined
+                prefs[Keys.WATCHLIST_SPLIT_MIGRATED] = true
+            }
         }
     }
 
@@ -221,30 +194,52 @@ class PreferencesStore(private val context: Context) {
         context.lkfxDataStore.edit { it[Keys.BG_MONITOR] = enabled }
     }
 
-    suspend fun setAutoAiMonitorEnabled(enabled: Boolean) {
-        context.lkfxDataStore.edit { it[Keys.AUTO_AI_MONITOR] = enabled }
+    suspend fun setAutoSmcMonitorEnabled(enabled: Boolean) {
+        context.lkfxDataStore.edit { it[Keys.AUTO_SMC_MONITOR] = enabled }
     }
 
-    suspend fun toggleWatchlistSymbol(symbol: String): Boolean {
+    /**
+     * Adds or removes a symbol from the user's manual watchlist.
+     * Adding a symbol manually promotes it out of scanner-managed autoWatchlist so it will never be auto-deleted.
+     */
+    suspend fun toggleManualWatchlistSymbol(symbol: String): Boolean {
+        migrateWatchlistSplitIfNeeded()
         val clean = symbol.trim().uppercase()
         var added = false
         context.lkfxDataStore.edit { prefs ->
-            val current = prefs[Keys.WATCHLIST] ?: emptySet()
-            if (clean in current) {
-                prefs[Keys.WATCHLIST] = current - clean
+            val currentManual = prefs[Keys.MANUAL_WATCHLIST] ?: emptySet()
+            val currentAuto = prefs[Keys.AUTO_WATCHLIST] ?: emptySet()
+            if (clean in currentManual) {
+                prefs[Keys.MANUAL_WATCHLIST] = currentManual - clean
                 added = false
             } else {
-                prefs[Keys.WATCHLIST] = current + clean
+                prefs[Keys.MANUAL_WATCHLIST] = currentManual + clean
+                prefs[Keys.AUTO_WATCHLIST] = currentAuto - clean
                 added = true
             }
         }
         return added
     }
 
-    suspend fun updateWatchlistSymbols(symbols: Set<String>) {
-        val clean = symbols.map { it.trim().uppercase() }.toSet()
+    /**
+     * Updates scanner-managed watchlist symbols ONLY.
+     * Never modifies or removes any symbol in [Keys.MANUAL_WATCHLIST].
+     */
+    suspend fun updateAutoWatchlistSymbols(symbols: Set<String>) {
+        migrateWatchlistSplitIfNeeded()
+        val clean = symbols.map { it.trim().uppercase() }.filter { it.isNotBlank() }.toSet()
         context.lkfxDataStore.edit { prefs ->
-            prefs[Keys.WATCHLIST] = clean
+            val manual = prefs[Keys.MANUAL_WATCHLIST] ?: emptySet()
+            prefs[Keys.AUTO_WATCHLIST] = clean - manual
+        }
+    }
+
+    suspend fun removeManualWatchlistSymbol(symbol: String) {
+        migrateWatchlistSplitIfNeeded()
+        val clean = symbol.trim().uppercase()
+        context.lkfxDataStore.edit { prefs ->
+            val currentManual = prefs[Keys.MANUAL_WATCHLIST] ?: emptySet()
+            prefs[Keys.MANUAL_WATCHLIST] = currentManual - clean
         }
     }
 
@@ -257,29 +252,17 @@ class PreferencesStore(private val context: Context) {
         ).any { current[it] == true }
         context.lkfxDataStore.edit { prefs ->
             if (prefs[Keys.OV_SMC_ONLY_MIGRATED] != true) {
-                // Preserve existing user selections. If all SMC layers are off, enable the core chart layers.
                 if (!hasAnySmcLayer) {
                     prefs[Keys.OV_SWINGS] = true
                     prefs[Keys.OV_STRUCT] = true
                     prefs[Keys.OV_FVG] = true
                     prefs[Keys.OV_OB] = true
+                    prefs[Keys.OV_RB] = true
+                    prefs[Keys.OV_BB] = true
                     prefs[Keys.OV_LIQ] = true
                     prefs[Keys.OV_PD] = true
-                    prefs[Keys.OV_RB] = false
-                    prefs[Keys.OV_BB] = false
-                    prefs[Keys.OV_SESS] = false
+                    prefs[Keys.OV_SESS] = true
                 }
-                // Open Chart is SMC-engine-only: suppress legacy AI chart annotations.
-                prefs[Keys.OV_AI_ALL] = false
-                prefs[Keys.OV_AI_DTF] = false
-                prefs[Keys.OV_AI_ETF] = false
-                prefs[Keys.OV_AI_CETF] = false
-                prefs[Keys.OV_AI_SWINGS] = false
-                prefs[Keys.OV_AI_BOS] = false
-                prefs[Keys.OV_AI_LIQ] = false
-                prefs[Keys.OV_AI_OB] = false
-                prefs[Keys.OV_AI_FVG] = false
-                prefs[Keys.OV_AI_PD] = false
                 prefs[Keys.OV_SMC_ONLY_MIGRATED] = true
             }
         }
@@ -287,7 +270,6 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun updateOverlays(overlays: ChartOverlaySettings) {
         context.lkfxDataStore.edit {
-            it[Keys.OV_AI_ONLY_MIGRATED] = true
             it[Keys.OV_SMC_ONLY_MIGRATED] = true
             it[Keys.OV_VOL] = overlays.showVolume
             it[Keys.OV_SWINGS] = overlays.showSwings
@@ -299,16 +281,6 @@ class PreferencesStore(private val context: Context) {
             it[Keys.OV_LIQ] = overlays.showLiquidity
             it[Keys.OV_PD] = overlays.showPremiumDiscount
             it[Keys.OV_SESS] = overlays.showSessionLevels
-            it[Keys.OV_AI_ALL] = overlays.showAiAnnotations
-            it[Keys.OV_AI_DTF] = overlays.showAiDtf
-            it[Keys.OV_AI_ETF] = overlays.showAiEtf
-            it[Keys.OV_AI_CETF] = overlays.showAiCetf
-            it[Keys.OV_AI_SWINGS] = overlays.showAiSwings
-            it[Keys.OV_AI_BOS] = overlays.showAiBosChoch
-            it[Keys.OV_AI_LIQ] = overlays.showAiLiquidity
-            it[Keys.OV_AI_OB] = overlays.showAiOrderBlocks
-            it[Keys.OV_AI_FVG] = overlays.showAiFvgs
-            it[Keys.OV_AI_PD] = overlays.showAiPremiumDiscount
         }
     }
 
@@ -325,14 +297,6 @@ class PreferencesStore(private val context: Context) {
             it[Keys.MTF_DTF] = config.directionTf.name
             it[Keys.MTF_MTF] = config.middleTf.name
             it[Keys.MTF_ETF] = config.entryTf.name
-        }
-    }
-
-    suspend fun saveTauricEndpoint(slot: AiProviderSlot, baseUrl: String, modelId: String, enabled: Boolean) {
-        context.lkfxDataStore.edit {
-            it[Keys.tauricUrl(slot)] = baseUrl.trim()
-            it[Keys.tauricModel(slot)] = modelId.trim()
-            it[Keys.tauricEnabled(slot)] = enabled
         }
     }
 
@@ -356,11 +320,11 @@ class PreferencesStore(private val context: Context) {
         }
     }
 
-    val guestTradesFlow: Flow<List<com.example.data.model.JournalTrade>> = context.lkfxDataStore.data.map { p ->
+    val guestTradesFlow: Flow<List<JournalTrade>> = context.lkfxDataStore.data.map { p ->
         decodeTradesJson(p[Keys.GUEST_TRADES])
     }
 
-    suspend fun saveGuestTrade(trade: com.example.data.model.JournalTrade) {
+    suspend fun saveGuestTrade(trade: JournalTrade) {
         val withId = if (trade.id.isBlank()) trade.copy(id = "local_tr_${UUID.randomUUID()}") else trade
         context.lkfxDataStore.edit { p ->
             val list = decodeTradesJson(p[Keys.GUEST_TRADES]).toMutableList()
@@ -397,11 +361,11 @@ class PreferencesStore(private val context: Context) {
         }
     }
 
-    val guestAlertsFlow: Flow<List<com.example.data.model.PriceAlert>> = context.lkfxDataStore.data.map { p ->
+    val guestAlertsFlow: Flow<List<PriceAlert>> = context.lkfxDataStore.data.map { p ->
         decodeAlertsJson(p[Keys.GUEST_ALERTS])
     }
 
-    suspend fun saveGuestAlert(alert: com.example.data.model.PriceAlert) {
+    suspend fun saveGuestAlert(alert: PriceAlert) {
         val withId = if (alert.id.isBlank()) alert.copy(id = "local_al_${UUID.randomUUID()}") else alert
         context.lkfxDataStore.edit { p ->
             val list = decodeAlertsJson(p[Keys.GUEST_ALERTS]).toMutableList()
@@ -430,11 +394,11 @@ class PreferencesStore(private val context: Context) {
         }
     }
 
-    val guestAnalysesFlow: Flow<List<com.example.data.model.SavedAnalysis>> = context.lkfxDataStore.data.map { p ->
+    val guestAnalysesFlow: Flow<List<SavedAnalysis>> = context.lkfxDataStore.data.map { p ->
         decodeAnalysesJson(p[Keys.GUEST_ANALYSES])
     }
 
-    suspend fun saveGuestAnalysis(analysis: com.example.data.model.SavedAnalysis) {
+    suspend fun saveGuestAnalysis(analysis: SavedAnalysis) {
         val withId = if (analysis.id.isBlank()) analysis.copy(id = "local_an_${UUID.randomUUID()}") else analysis
         context.lkfxDataStore.edit { p ->
             val list = decodeAnalysesJson(p[Keys.GUEST_ANALYSES]).toMutableList()
@@ -512,7 +476,7 @@ class PreferencesStore(private val context: Context) {
         return arr.toString()
     }
 
-    private fun decodeTradesJson(raw: String?): List<com.example.data.model.JournalTrade> {
+    private fun decodeTradesJson(raw: String?): List<JournalTrade> {
         if (raw.isNullOrBlank()) return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
@@ -520,7 +484,7 @@ class PreferencesStore(private val context: Context) {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     add(
-                        com.example.data.model.JournalTrade(
+                        JournalTrade(
                             id = o.optString("id"),
                             symbol = o.optString("symbol"),
                             direction = o.optString("direction", "LONG"),
@@ -554,7 +518,7 @@ class PreferencesStore(private val context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    private fun encodeTradesJson(list: List<com.example.data.model.JournalTrade>): String {
+    private fun encodeTradesJson(list: List<JournalTrade>): String {
         val arr = JSONArray()
         list.forEach { t ->
             arr.put(
@@ -591,7 +555,7 @@ class PreferencesStore(private val context: Context) {
         return arr.toString()
     }
 
-    private fun decodeAlertsJson(raw: String?): List<com.example.data.model.PriceAlert> {
+    private fun decodeAlertsJson(raw: String?): List<PriceAlert> {
         if (raw.isNullOrBlank()) return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
@@ -599,7 +563,7 @@ class PreferencesStore(private val context: Context) {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     add(
-                        com.example.data.model.PriceAlert(
+                        PriceAlert(
                             id = o.optString("id"),
                             symbol = o.optString("symbol"),
                             condition = o.optString("condition", "CROSS_ABOVE"),
@@ -616,7 +580,7 @@ class PreferencesStore(private val context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    private fun encodeAlertsJson(list: List<com.example.data.model.PriceAlert>): String {
+    private fun encodeAlertsJson(list: List<PriceAlert>): String {
         val arr = JSONArray()
         list.forEach { a ->
             arr.put(
@@ -636,7 +600,7 @@ class PreferencesStore(private val context: Context) {
         return arr.toString()
     }
 
-    private fun decodeAnalysesJson(raw: String?): List<com.example.data.model.SavedAnalysis> {
+    private fun decodeAnalysesJson(raw: String?): List<SavedAnalysis> {
         if (raw.isNullOrBlank()) return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
@@ -644,7 +608,7 @@ class PreferencesStore(private val context: Context) {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     add(
-                        com.example.data.model.SavedAnalysis(
+                        SavedAnalysis(
                             id = o.optString("id"),
                             symbol = o.optString("symbol"),
                             directionTf = o.optString("directionTf", "H4"),
@@ -652,7 +616,7 @@ class PreferencesStore(private val context: Context) {
                             entryTf = o.optString("entryTf", "M15"),
                             bias = o.optString("bias", "UNCLEAR"),
                             setupStatus = o.optString("setupStatus", "NO_TRADE"),
-                            provider = o.optString("provider", "GEMINI"),
+                            provider = o.optString("provider", "SMC_ENGINE"),
                             entryPrice = if (o.has("entryPrice") && !o.isNull("entryPrice")) o.optDouble("entryPrice") else null,
                             stopLoss = if (o.has("stopLoss") && !o.isNull("stopLoss")) o.optDouble("stopLoss") else null,
                             takeProfit = if (o.has("takeProfit") && !o.isNull("takeProfit")) o.optDouble("takeProfit") else null,
@@ -666,7 +630,7 @@ class PreferencesStore(private val context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    private fun encodeAnalysesJson(list: List<com.example.data.model.SavedAnalysis>): String {
+    private fun encodeAnalysesJson(list: List<SavedAnalysis>): String {
         val arr = JSONArray()
         list.forEach { a ->
             arr.put(

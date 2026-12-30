@@ -774,8 +774,8 @@ private val SIGNAL_TF_PRESETS = listOf(
 @Composable
 fun SignalTimeframeSelectorCard(
     config: com.example.data.model.MtfConfig,
-    title: String = "Signal & AI Timeframe Hierarchy",
-    subtitle: String = "Used for BUY/SELL signals, Entry, SL, TP, watchlist alerts & AI reports",
+    title: String = "3-TF SMC Timeframe Hierarchy",
+    subtitle: String = "Used for DTF → ETF → CETF decisions, Entry/SL/TP plans, watchlist scanning & alerts",
     onUpdate: (com.example.data.model.MtfConfig) -> Unit
 ) {
     val valid = config.directionTf.rank > config.middleTf.rank && config.middleTf.rank > config.entryTf.rank

@@ -650,52 +650,6 @@ class LkFxEngineTest {
     }
 
     @Test
-    fun `ai orchestrator guardrail blocks premature LONG or SHORT calls when ETF conflicts with DTF`() {
-        val smcCfg = SmcConfig(externalLeftBars = 2, externalRightBars = 2, internalLeftBars = 1, internalRightBars = 1, minFvgPct = 0.01)
-        val dtfBull = SmcEngine.analyze("EURUSD", "H4", buildBullishSeries(), smcCfg)
-        val etfBear = SmcEngine.analyze("EURUSD", "M15", buildBearishSeries(), smcCfg)
-        val cetfBull = SmcEngine.analyze("EURUSD", "M1", buildBullishSeries(), smcCfg)
-        val conflictMtf = MtfEngine.analyze(
-            "EURUSD",
-            MtfConfig(Timeframe.H4, Timeframe.M15, Timeframe.M1, requirePdAlignment = false, requireEtfConfirmation = true),
-            dtfBull,
-            etfBear,
-            cetfBull
-        )
-        val rawAiJson = """
-            {
-              "marketDirection": "BULLISH",
-              "htfContext": "H4 HH/HL bullish",
-              "mtfContext": "M15 LH/LL pullback",
-              "etfContext": "M1 bullish",
-              "keyLiquidity": "BSL above",
-              "relevantPois": "OB",
-              "tradeDirection": "LONG",
-              "entryRegion": "1.0800",
-              "stopLoss": "1.0750",
-              "takeProfit1": "1.0900",
-              "takeProfit2": "1.0950",
-              "takeProfit": "1.0950",
-              "riskReward": "3.0R",
-              "supportingEvidence": ["H4 bullish"],
-              "conflictingEvidence": ["M15 bearish"],
-              "missingConfirmations": [],
-              "invalidatingConditions": ["Close below 1.0750"],
-              "confidenceAssessment": "High",
-              "explanation": "Trying to enter early."
-            }
-        """.trimIndent()
-        val report = com.example.data.ai.AiOrchestrator().parseReportJson(rawAiJson, "Test", "model", 50L, conflictMtf)
-        assertEquals("WAIT", report.tradeDirection)
-        assertEquals("N/A", report.entryRegion)
-        assertEquals("N/A", report.stopLoss)
-        assertEquals("N/A", report.takeProfit1)
-        assertEquals("N/A", report.takeProfit2)
-        assertTrue(report.disagreesWithEngine)
-        assertTrue(report.missingConfirmations.isNotEmpty())
-    }
-
-    @Test
     fun `smc engine detects inversion fvg and exposes consequent encroachment`() {
         val candles = listOf(
             makeCandle(0, 100.0, 101.0, 99.0, 100.5),
@@ -910,7 +864,7 @@ class LkFxEngineTest {
         val alerts = store.guestAlertsFlow.first()
         assertTrue(alerts.any { it.symbol == "XAUUSD" && it.condition == "PDH" })
 
-        val analysis = com.example.data.model.SavedAnalysis(symbol = "XAUUSD", provider = "GEMINI", bias = "BULLISH", summary = "Test guest save")
+        val analysis = com.example.data.model.SavedAnalysis(symbol = "XAUUSD", provider = "SMC_ENGINE", bias = "BULLISH", summary = "Test guest save")
         store.saveGuestAnalysis(analysis)
         val analyses = store.guestAnalysesFlow.first()
         assertTrue(analyses.any { it.symbol == "XAUUSD" && it.summary == "Test guest save" })

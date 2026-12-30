@@ -13,24 +13,19 @@ import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import com.example.data.ai.AiCircuitBreaker
-import com.example.data.ai.GeminiSmcEngine
-import com.example.data.ai.GeminiDirectClient
-import com.example.data.ai.GeminiJobRole
-import com.example.data.ai.GeminiKeyStore
-import com.example.data.ai.OpenAiKeyStore
-import com.example.data.ai.WatchlistProviderRecycling
 import com.example.data.firebase.LkFxRepository
-import com.example.data.local.AiSignalStore
+import com.example.data.local.AppPreferences
 import com.example.data.local.PreferencesStore
+import com.example.data.local.SignalStore
 import com.example.data.model.AssetClass
 import com.example.data.model.ProviderType
+import com.example.data.model.SessionLevelSet
 import com.example.data.model.SupportedInstruments
+import com.example.data.model.Timeframe
 import com.example.data.network.MarketDataService
-import com.example.domain.engine.AiSafetyValidator
-import com.example.domain.engine.AlgorithmicSmcEngine
-import com.example.domain.engine.MtfEngine
 import com.example.domain.engine.SessionEngine
+import com.example.domain.engine.SignalSafetyValidator
+import com.example.domain.engine.SmcDecisionEngine
 import com.example.domain.engine.SmcEngine
 import com.example.domain.engine.TradeLifecycleEngine
 import com.google.firebase.Firebase
@@ -40,30 +35,32 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 /**
- * Continuous Background Foreground Service for LK_FX.
+ * Continuous foreground monitoring service for LK_FX powered exclusively by the
+ * deterministic 3-TF SMC decision engine ([SmcDecisionEngine]).
  *
- * Runs when the screen is locked, switching between screens, or switching between apps to maintain:
- * 1. Live market quote polling & evaluation across ALL Watchlist pairs.
- * 2. Gemini 3-TF (DTF -> ETF -> CETF) closed-candle AI Watchlist Scanner (deduplicated & paced).
- * 3. Instant notifications for approved BUY/SELL AI trade signals (Entry, SL, TP1, TP2, R:R, reason, time).
- * 4. Real-time Price Alert triggers (Crossing Above, Crossing Below, PDH, PDL, Session Levels).
- * 5. Approved AI signal & open Journal Trade lifecycle milestones.
+ * Responsibilities:
+ * 1. Scans supported instruments for DTF + ETF alignment; adds aligned pairs to
+ *    scanner-managed `autoWatchlistSymbols` and removes misaligned pairs from
+ *    `autoWatchlistSymbols` ONLY (never touches user-added `manualWatchlistSymbols`).
+ * 2. Evaluates effective watchlist (`manual + auto`) on closed DTF/ETF/CETF candles.
+ * 3. Sends exactly one Android notification per distinct qualifying CETF CHoCH/MSS event.
+ * 4. Evaluates approved signal lifecycle transitions, price alerts, and open journal trades.
  *
- * Scope note: Survives screen lock, navigation, and app switching while the Android process remains alive.
- * Surviving an OS force-stop / explicit kill requires a dedicated cloud backend worker + FCM push notifications.
+ * Note: Background cadence depends on Android battery optimization and network availability.
+ * M1 alerts cannot be guaranteed instantaneously if OS Doze or OEM throttling pauses execution.
  */
 class MarketMonitorService : Service() {
 
@@ -95,10 +92,9 @@ class MarketMonitorService : Service() {
             return START_NOT_STICKY
         }
 
-        // Initialize foreground notification immediately to satisfy Android OS requirements
         val initialNotif = SignalNotificationHelper.buildSentinelNotification(
             context = this,
-            statusText = "Sentinel active · Initializing market scanner…",
+            statusText = "SMC Sentinel active · Initializing scanner…",
             activePairsCount = 0
         )
 
@@ -127,9 +123,6 @@ class MarketMonitorService : Service() {
 
         _isRunning.value = true
         startMonitoringLoop()
-
-        // START_NOT_STICKY prevents Android 12-16+ from crashing with
-        // ForegroundServiceStartNotAllowedException on silent background restarts.
         return START_NOT_STICKY
     }
 
@@ -146,6 +139,7 @@ class MarketMonitorService : Service() {
         monitorLoopJob?.cancel()
         _isRunning.value = false
         _lastStatus.value = "Sentinel paused (system limit)"
+        SignalNotificationHelper.notifyMonitorPaused(applicationContext, reason)
         stopSelf()
     }
 
@@ -157,13 +151,13 @@ class MarketMonitorService : Service() {
 
         monitorLoopJob = serviceScope.launch {
             val prefsStore = PreferencesStore(applicationContext)
-            val marketService = MarketDataService(applicationContext)
-            val geminiSmcEngine = GeminiSmcEngine()
+            val marketService = com.example.LkFxApplication.marketDataService(applicationContext)
             val dedupPrefs = applicationContext.getSharedPreferences(PREF_DEDUP, Context.MODE_PRIVATE)
             val notifManager = NotificationManagerCompat.from(this@MarketMonitorService)
 
             while (isActive) {
                 try {
+                    prefsStore.migrateWatchlistSplitIfNeeded()
                     val prefs = prefsStore.preferencesFlow.first()
                     if (!prefs.notificationsEnabled || !prefs.backgroundMonitorEnabled) {
                         _lastStatus.value = "Monitoring paused via Settings"
@@ -172,8 +166,6 @@ class MarketMonitorService : Service() {
                         continue
                     }
 
-                    // Keep the CPU awake during an active monitoring pass and its polling interval.
-                    // The bounded timeout is a safety net if a network/AI call hangs; finally releases it sooner.
                     runCatching {
                         if (wakeLock?.isHeld != true) wakeLock?.acquire(120_000L)
                     }
@@ -181,7 +173,6 @@ class MarketMonitorService : Service() {
                     val guestAlerts = prefsStore.guestAlertsFlow.first().filter { it.status == "ACTIVE" }
                     val guestTrades = prefsStore.guestTradesFlow.first().filter { it.status == "OPEN" }
 
-                    // Also load cloud alerts and trades if logged in
                     val activeUid = currentFirebaseUid()
                     val cloudAlerts = if (activeUid != null) {
                         runCatching {
@@ -198,21 +189,16 @@ class MarketMonitorService : Service() {
                     val allActiveAlerts = (guestAlerts + cloudAlerts).distinctBy { it.id.ifBlank { "${it.symbol}_${it.targetValue}" } }
                     val allOpenTrades = (guestTrades + cloudTrades).distinctBy { it.id.ifBlank { "${it.symbol}_${it.entryPrice}" } }
 
-                    // Automatic pair discovery: DTF/ETF alignment only adds candidates.
-                    // CETF remains the AI entry-confirmation stage, not an auto-add gate.
+                    // Automatic pair discovery: adds aligned pairs to autoWatchlist and removes misaligned auto pairs.
+                    // Never touches user-added manualWatchlistSymbols.
                     val discoveryNow = System.currentTimeMillis()
                     val lastDiscovery = dedupPrefs.getLong(KEY_LAST_AUTO_DISCOVERY_MS, 0L)
-                    if (discoveryNow - lastDiscovery >= AUTO_DISCOVERY_INTERVAL_MS) {
+                    if (prefs.autoSmcMonitorEnabled && discoveryNow - lastDiscovery >= AUTO_DISCOVERY_INTERVAL_MS) {
                         try {
                             val aligned = discoverAlignedPairs(marketService, prefs, discoveryNow)
-                            if (aligned.isNotEmpty()) {
-                                val mergedWatchlist = prefsStore.preferencesFlow.first().watchlistSymbols + aligned
-                                prefsStore.updateWatchlistSymbols(mergedWatchlist)
-                                Log.i(TAG, "Auto-discovery added ${(mergedWatchlist - prefs.watchlistSymbols).size} aligned pair(s)")
-                            } else {
-                                Log.i(TAG, "Auto-discovery completed: no new DTF/ETF-aligned pairs")
-                            }
+                            prefsStore.updateAutoWatchlistSymbols(aligned)
                             dedupPrefs.edit().putLong(KEY_LAST_AUTO_DISCOVERY_MS, System.currentTimeMillis()).apply()
+                            Log.i(TAG, "Auto-discovery updated auto watchlist: ${aligned.size} aligned pair(s)")
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (scanError: Exception) {
@@ -220,12 +206,12 @@ class MarketMonitorService : Service() {
                         }
                     }
 
-                    // Re-read persisted preferences so newly discovered pairs enter the AI scan in this cycle.
-                    val watchedSymbols = prefsStore.preferencesFlow.first().watchlistSymbols
+                    val latestPrefs = prefsStore.preferencesFlow.first()
+                    val watchedSymbols = latestPrefs.watchlistSymbols
                     val totalTargetSymbols = (watchedSymbols + allActiveAlerts.map { it.symbol } + allOpenTrades.map { it.symbol }).distinct()
 
                     if (totalTargetSymbols.isEmpty()) {
-                        val status = "Idle · Add pairs to Watchlist or create Price Alerts"
+                        val status = "Idle · Waiting for DTF/ETF alignment or manual pairs"
                         _lastStatus.value = status
                         _lastTimestamp.value = System.currentTimeMillis()
                         updateForegroundNotification(notifManager, status, 0)
@@ -233,27 +219,23 @@ class MarketMonitorService : Service() {
                         continue
                     }
 
-                    // 1. Fetch live quotes for monitored universe
                     val now = System.currentTimeMillis()
                     val quotes = runCatching { marketService.fetchQuotesForSymbols(totalTargetSymbols) }.getOrDefault(emptyMap())
-                    val calendarEvents = runCatching { marketService.fetchEconomicCalendar().getOrNull().orEmpty() }.getOrDefault(emptyList())
 
-                    // 2. Evaluate active price alerts
-                    val sessionCache = mutableMapOf<String, com.example.data.model.SessionLevelSet>()
+                    // 1. Evaluate active price alerts
+                    val sessionCache = mutableMapOf<String, SessionLevelSet>()
                     for (alert in allActiveAlerts) {
                         val quote = quotes[alert.symbol] ?: continue
                         val needsSession = alert.condition.uppercase() in setOf("PDH", "PDL", "SESSION_HIGH", "SESSION_LOW")
                         val sess = if (needsSession) {
                             sessionCache.getOrPut(alert.symbol) {
                                 val inst = SupportedInstruments.bySymbol(alert.symbol)
-                                val h1 = marketService.fetchCandles(inst, com.example.data.model.Timeframe.H1, 100).getOrNull().orEmpty()
+                                val h1 = marketService.fetchCandles(inst, Timeframe.H1, 100).getOrNull().orEmpty()
                                 SessionEngine.computeSessionLevels(h1, nowMs = now)
                             }
                         } else null
 
                         val eval = TradeLifecycleEngine.evaluatePriceAlert(alert, quote, sess) ?: continue
-                        
-                        // Mark alert triggered locally or in Firestore
                         if (alert.id.startsWith("local_")) {
                             prefsStore.updateGuestAlert(
                                 alert.id,
@@ -277,321 +259,170 @@ class MarketMonitorService : Service() {
                         delay(120L)
                     }
 
-                    // 3. Evaluate open journal trades (TP hit, SL hit, +1R milestone)
+                    // 2. Evaluate open journal trades
                     for (trade in allOpenTrades) {
                         val quote = quotes[trade.symbol] ?: continue
                         val eval = TradeLifecycleEngine.evaluateOpenTrade(trade, quotes)
-                        val milestone = eval.milestoneLabel
-                        if (milestone != null) {
-                            val milestoneKey = when {
-                                milestone.startsWith("TP") -> "TP"
-                                milestone.startsWith("SL") -> "SL"
-                                milestone.contains("BE safe") -> "BE"
-                                else -> milestone
-                            }
-                            val dedupKey = "tr_${trade.id}_$milestoneKey"
-                            val lastSent = dedupPrefs.getLong(dedupKey, 0L)
-                            // Notify once per milestone or at most once every 6 hours
-                            if (now - lastSent > 6 * 3600_000L) {
-                                val livePrice = eval.livePrice ?: quote.price ?: continue
-                                dedupPrefs.edit().putLong(dedupKey, now).apply()
-                                SignalNotificationHelper.notifyOpenTradeMilestone(
-                                    context = applicationContext,
-                                    tradeId = trade.id,
-                                    symbol = trade.symbol,
-                                    direction = trade.direction,
-                                    milestoneLabel = milestone,
-                                    livePrice = livePrice,
-                                    entryPrice = trade.entryPrice,
-                                    stopLoss = trade.stopLoss,
-                                    takeProfit = trade.takeProfit
-                                )
-                                delay(120L)
-                            }
+                        val milestone = eval.milestoneLabel ?: continue
+                        val milestoneKey = when {
+                            milestone.startsWith("TP") -> "TP"
+                            milestone.startsWith("SL") -> "SL"
+                            milestone.contains("BE safe") -> "BE"
+                            else -> milestone
                         }
-                    }
-
-                    // 4. Primary Gemini 3-TF AI SMC Monitoring (Strictly candle-close deduplicated)
-                    val userScopeId = activeUid ?: "guest"
-                    val aiStore = AiSignalStore(applicationContext, userScopeId)
-
-                    // 4a. Evaluate lifecycle transitions for existing approved AI signals against live quotes
-                    for (snap in aiStore.loadHistory()) {
-                        if (!snap.isApprovedAiSignal) continue
-                        val livePrice = quotes[snap.symbol]?.price ?: continue
-                        val nextStatus = AiSafetyValidator.evaluateLifecycleTransition(snap, livePrice, now) ?: continue
-                        aiStore.updateLifecycle(snap.id, nextStatus, livePrice, now)
-                        if (aiStore.markLifecycleNotificationSent(snap.id, nextStatus)) {
-                            SignalNotificationHelper.notifyAiLifecycleUpdate(
+                        val dedupKey = "tr_${trade.id}_$milestoneKey"
+                        val lastSent = dedupPrefs.getLong(dedupKey, 0L)
+                        if (now - lastSent > 6 * 3600_000L) {
+                            val livePrice = eval.livePrice ?: quote.price ?: continue
+                            dedupPrefs.edit().putLong(dedupKey, now).apply()
+                            SignalNotificationHelper.notifyOpenTradeMilestone(
                                 context = applicationContext,
-                                snapshot = snap,
-                                newStatus = nextStatus,
+                                tradeId = trade.id,
+                                symbol = trade.symbol,
+                                direction = trade.direction,
+                                milestoneLabel = milestone,
                                 livePrice = livePrice,
-                                tzId = prefs.timezoneId
+                                entryPrice = trade.entryPrice,
+                                stopLoss = trade.stopLoss,
+                                takeProfit = trade.takeProfit
                             )
                             delay(120L)
                         }
                     }
 
-                    // 4b. Run Gemini 3-TF Watchlist Scanner sequentially with cooldown & error isolation
-                    var aiStatusSummary = "AI Auto OFF"
-                    if (prefs.autoAiMonitorEnabled && watchedSymbols.isNotEmpty()) {
-                        if (getAppCheckStatus().mode == AppCheckMode.UNINITIALIZED) {
-                            configureAppCheck(applicationContext, null)
-                        }
-                        val activeCooldown = AiCircuitBreaker.activeCooldown(now)
-                        val backupKeyStore = GeminiKeyStore(applicationContext)
-                        val openAiKeyStore = OpenAiKeyStore(applicationContext)
-                        val directGeminiClient = GeminiDirectClient()
-                        val backupRoles = listOf(GeminiJobRole.CHART_ANALYSIS, GeminiJobRole.CHART_DRAWINGS)
-                        val hasBackupKey = backupRoles.any { backupKeyStore.hasKey(it) } || openAiKeyStore.load() != null
-                        if (activeCooldown != null && !hasBackupKey) {
-                            val remSec = ((activeCooldown.untilMs - now) / 1000L).coerceAtLeast(1L)
-                            aiStatusSummary = if (activeCooldown.isAppCheckError) {
-                                "AI paused · App Check (${remSec}s)"
-                            } else {
-                                "AI paused · Rate limit (${remSec}s)"
-                            }
-                        } else {
-                            val fxClosed = SessionEngine.isFxWeekendClosed(now)
-                            val cfg = prefs.mtfConfig.copy(minRiskReward = prefs.minRiskReward)
-                            val smcCfg = prefs.smcConfig
-                            var analyzedCount = 0
-                            var approvedCount = 0
-                            var errorCount = 0
-                            var trippedCooldown = false
+                    // 3. Deterministic 3-TF SMC Watchlist Evaluation
+                    val userScopeId = activeUid ?: "guest"
+                    val signalStore = SignalStore(applicationContext, userScopeId)
 
-                            for (sym in watchedSymbols) {
-                                if (!isActive) break
-                                try {
-                                    val inst = SupportedInstruments.bySymbol(sym)
-                                    if (inst.provider != ProviderType.BINANCE_PUBLIC &&
-                                        inst.provider != ProviderType.DERIV_PUBLIC &&
-                                        inst.provider != ProviderType.OANDA_PROXY
-                                    ) continue
-
-                                    val is24x7 = inst.assetClass == AssetClass.CRYPTO || inst.assetClass == AssetClass.DERIV
-                                    if (fxClosed && !is24x7) continue
-
-                                    val d = marketService.fetchCandles(inst, cfg.directionTf, 160).getOrNull() ?: continue
-                                    val m = marketService.fetchCandles(inst, cfg.middleTf, 160).getOrNull() ?: continue
-                                    val e = marketService.fetchCandles(inst, cfg.entryTf, 160).getOrNull() ?: continue
-
-                                    val dClosed = d.filter { it.closed }.ifEmpty { d.dropLast(1) }
-                                    val mClosed = m.filter { it.closed }.ifEmpty { m.dropLast(1) }
-                                    val eClosed = e.filter { it.closed }.ifEmpty { e.dropLast(1) }
-                                    val candleFp = GeminiSmcEngine.buildCandleCloseFingerprint(inst.symbol, cfg, dClosed, mClosed, eClosed)
-                                    if (aiStore.getLastCandleFingerprint(inst.symbol) == candleFp) continue
-
-                                    val newsWarning = TradeLifecycleEngine.findUpcomingNewsWarning(inst.symbol, calendarEvents, now)
-                                    if (newsWarning != null && isImminentNews(newsWarning)) continue
-
-                                    // Legacy SmcEngine/MtfEngine is diagnostic comparison ONLY
-                                    val dtfLevels = SessionEngine.computeSessionLevels(d, nowMs = now)
-                                    val mtfLevels = SessionEngine.computeSessionLevels(m, nowMs = now)
-                                    val sessionLevels = mtfLevels.copy(
-                                        previousDayHigh = mtfLevels.previousDayHigh ?: dtfLevels.previousDayHigh,
-                                        previousDayLow = mtfLevels.previousDayLow ?: dtfLevels.previousDayLow,
-                                        previousWeekHigh = mtfLevels.previousWeekHigh ?: dtfLevels.previousWeekHigh,
-                                        previousWeekLow = mtfLevels.previousWeekLow ?: dtfLevels.previousWeekLow
-                                    )
-                                    val legacyDiag = runCatching {
-                                        MtfEngine.analyze(
-                                            symbol = inst.symbol,
-                                            config = cfg,
-                                            dtf = SmcEngine.analyze(inst.symbol, cfg.directionTf.code, d, smcCfg, now, sessionLevels),
-                                            mtf = SmcEngine.analyze(inst.symbol, cfg.middleTf.code, m, smcCfg, now, sessionLevels),
-                                            etf = SmcEngine.analyze(inst.symbol, cfg.entryTf.code, e, smcCfg, now, sessionLevels),
-                                            quote = quotes[inst.symbol]
-                                        )
-                                    }.getOrNull()
-
-                                    var snapshot = if (WatchlistProviderRecycling.manager.canAttempt("firebase_gemini", now)) {
-                                        val primaryRes = geminiSmcEngine.analyzeThreeTimeframes(
-                                            symbol = inst.symbol,
-                                            config = cfg,
-                                            dtfCandles = d,
-                                            etfCandles = m,
-                                            cetfCandles = e,
-                                            quote = quotes[inst.symbol],
-                                            calendarEvents = calendarEvents,
-                                            recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
-                                            deterministicComparison = legacyDiag,
-                                            nowMs = now
-                                        )
-                                        primaryRes.onFailure { WatchlistProviderRecycling.recordFailure("firebase_gemini", it) }
-                                        val candidate = primaryRes.getOrNull()
-                                        if (candidate != null && WatchlistProviderRecycling.isUsable(candidate)) {
-                                            WatchlistProviderRecycling.manager.recordSuccess("firebase_gemini")
-                                            candidate
-                                        } else {
-                                            if (candidate != null) WatchlistProviderRecycling.recordFailure(
-                                                "firebase_gemini",
-                                                IllegalStateException("Firebase Gemini candidate failed final SMC safety validation.")
-                                            )
-                                            null
-                                        }
-                                    } else null
-                                    // User-configured Key #1 and Key #2 are sequential backups
-                                    // for this same Gemini SMC scanner, never separate job roles.
-                                    for ((backupIndex, role) in backupRoles.withIndex()) {
-                                        if (snapshot != null) break
-                                        val providerId = "gemini_api_${backupIndex + 1}"
-                                        if (!WatchlistProviderRecycling.manager.canAttempt(providerId, now)) continue
-                                        val backup = backupKeyStore.load(role) ?: continue
-                                        val backupRes = directGeminiClient.analyzeWatchlistSignal(
-                                            apiKey = backup.apiKey,
-                                            modelId = backup.modelId,
-                                            symbol = inst.symbol,
-                                            config = cfg,
-                                            dtfCandles = d,
-                                            etfCandles = m,
-                                            cetfCandles = e,
-                                            quote = quotes[inst.symbol],
-                                            calendarEvents = calendarEvents,
-                                            recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
-                                            deterministicComparison = legacyDiag,
-                                            nowMs = now
-                                        )
-                                        val backupAnalysis = backupRes.getOrNull()
-                                        if (backupAnalysis == null) {
-                                            backupRes.exceptionOrNull()?.let { WatchlistProviderRecycling.recordFailure(providerId, it) }
-                                            continue
-                                        }
-                                        val drawings = directGeminiClient.generateChartDrawings(
-                                            apiKey = backup.apiKey,
-                                            modelId = backup.modelId,
-                                            analysisSnapshot = backupAnalysis,
-                                            dtfCandles = d,
-                                            etfCandles = m,
-                                            cetfCandles = e
-                                        ).getOrNull()
-                                        val candidate = if (drawings != null) {
-                                            GeminiDirectClient.mergeAndValidateDrawingsIntoSnapshot(
-                                                original = backupAnalysis,
-                                                drawings = drawings,
-                                                config = cfg,
-                                                dtfCandles = d,
-                                                etfCandles = m,
-                                                cetfCandles = e,
-                                                quote = quotes[inst.symbol],
-                                                recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
-                                                nowMs = now
-                                            ).copy(providerLabel = "AI Watchlist · Gemini Backup #${backupIndex + 1}")
-                                        } else {
-                                            backupAnalysis.copy(
-                                                providerLabel = "AI Watchlist · Gemini Backup #${backupIndex + 1}",
-                                                drawingsGeneratedByKey2 = false
-                                            )
-                                        }
-                                        if (!WatchlistProviderRecycling.isUsable(candidate)) {
-                                            WatchlistProviderRecycling.recordFailure(
-                                                providerId,
-                                                IllegalStateException("Gemini backup candidate failed final SMC safety validation.")
-                                            )
-                                            continue
-                                        }
-                                        snapshot = candidate
-                                        WatchlistProviderRecycling.manager.recordSuccess(providerId)
-                                    }
-
-                                    // Final provider in the ordered failover chain: OpenAI Backup #3.
-                                    if (snapshot == null) {
-                                        val openAi = openAiKeyStore.load()
-                                        if (openAi != null && WatchlistProviderRecycling.manager.canAttempt("openai_watchlist", now)) {
-                                            val openAiRes = directGeminiClient.analyzeWatchlistSignalWithOpenAi(
-                                                apiKey = openAi.apiKey,
-                                                modelId = openAi.modelId,
-                                                symbol = inst.symbol,
-                                                config = cfg,
-                                                dtfCandles = d,
-                                                etfCandles = m,
-                                                cetfCandles = e,
-                                                quote = quotes[inst.symbol],
-                                                calendarEvents = calendarEvents,
-                                                recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
-                                                deterministicComparison = legacyDiag,
-                                                nowMs = now
-                                            )
-                                            openAiRes.onSuccess { WatchlistProviderRecycling.manager.recordSuccess("openai_watchlist") }
-                                                .onFailure { WatchlistProviderRecycling.recordFailure("openai_watchlist", it) }
-                                            snapshot = openAiRes.getOrNull()
-                                        }
-                                    }
-
-                                    if (snapshot != null) {
-                                        analyzedCount++
-                                        aiStore.setLastCandleFingerprint(inst.symbol, candleFp)
-                                        aiStore.saveSnapshot(snapshot)
-                                        val plan = snapshot.signalPlan
-                                        if (snapshot.isApprovedAiSignal && plan != null) {
-                                            val sigFp = AiSafetyValidator.buildSignalFingerprint(
-                                                inst.symbol, plan.direction, plan.entryMid, plan.stopLoss, plan.takeProfit1
-                                            )
-                                            aiStore.addApprovedFingerprint(sigFp)
-                                            if (aiStore.markSignalNotificationSent(sigFp)) {
-                                                approvedCount++
-                                                SignalNotificationHelper.notifyAiTradeSignal(
-                                                    context = applicationContext,
-                                                    snapshot = snapshot,
-                                                    tzId = prefs.timezoneId
-                                                )
-                                            }
-                                        }
-                                    } else {
-                                        errorCount++
-                                        if (AiCircuitBreaker.activeCooldown() != null && !hasBackupKey) {
-                                            trippedCooldown = true
-                                        }
-                                    }
-                                    if (trippedCooldown) break
-                                    // Gentle pacing between watchlist pairs to protect App Check & Gemini quota
-                                    delay(450L)
-                                } catch (ce: CancellationException) {
-                                    throw ce
-                                } catch (pairErr: Exception) {
-                                    // Independent per-pair isolation: never stop scanning other watchlist pairs
-                                    errorCount++
-                                    Log.w(TAG, "Watchlist pair $sym scan error: ${pairErr.message}")
-                                }
-                            }
-
-                            aiStatusSummary = when {
-                                trippedCooldown -> "AI paused (cooldown active)"
-                                errorCount > 0 && analyzedCount == 0 -> "AI unavailable ($errorCount err)"
-                                analyzedCount > 0 -> "AI checked $analyzedCount ($approvedCount new)"
-                                else -> "AI waiting next candle close"
+                    // 3a. Evaluate lifecycle transitions for existing approved signals
+                    for (snap in signalStore.loadHistory()) {
+                        if (!snap.isApprovedSignal) continue
+                        val livePrice = quotes[snap.symbol]?.price ?: continue
+                        val nextStatus = SignalSafetyValidator.evaluateLifecycleTransition(snap, livePrice, now) ?: continue
+                        signalStore.updateLifecycle(snap.id, nextStatus, livePrice, now)
+                        if (!signalStore.hasSentLifecycleNotification(snap.id, nextStatus)) {
+                            val posted = SignalNotificationHelper.notifySmcLifecycleUpdate(
+                                context = applicationContext,
+                                snapshot = snap,
+                                newStatus = nextStatus,
+                                livePrice = livePrice,
+                                tzId = latestPrefs.timezoneId
+                            )
+                            if (posted) {
+                                signalStore.markLifecycleNotificationSent(snap.id, nextStatus)
+                                delay(120L)
                             }
                         }
                     }
 
-                    val timeStr = TimeUtils.formatTimeOnly(now, prefs.timezoneId)
-                    val statusText = "$aiStatusSummary · ${watchedSymbols.size} pairs, ${allActiveAlerts.size} alerts ($timeStr)"
+                    // 3b. Scan effective watchlist pairs on closed DTF -> ETF -> CETF candles with bounded concurrency
+                    var scanSummary = "SMC Auto OFF"
+                    if (latestPrefs.autoSmcMonitorEnabled && watchedSymbols.isNotEmpty()) {
+                        val fxClosed = SessionEngine.isFxWeekendClosed(now)
+                        val cfg = latestPrefs.mtfConfig.copy(minRiskReward = latestPrefs.minRiskReward)
+                        val smcCfg = latestPrefs.smcConfig
+                        val checkedCounter = java.util.concurrent.atomic.AtomicInteger(0)
+                        val approvedCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+                        if (SmcDecisionEngine.isValidHierarchy(cfg)) {
+                            val scanSem = Semaphore(3)
+                            coroutineScope {
+                                watchedSymbols.map { sym ->
+                                    async {
+                                        scanSem.withPermit {
+                                            if (!isActive) return@withPermit
+                                            try {
+                                                val inst = SupportedInstruments.bySymbol(sym)
+                                                if (inst.provider != ProviderType.BINANCE_PUBLIC &&
+                                                    inst.provider != ProviderType.DERIV_PUBLIC &&
+                                                    inst.provider != ProviderType.OANDA_PROXY
+                                                ) return@withPermit
+
+                                                val is24x7 = inst.assetClass == AssetClass.CRYPTO || inst.assetClass == AssetClass.DERIV
+                                                if (fxClosed && !is24x7) return@withPermit
+
+                                                val d = marketService.fetchCandles(inst, cfg.directionTf, 250).getOrNull() ?: return@withPermit
+                                                val m = marketService.fetchCandles(inst, cfg.middleTf, 250).getOrNull() ?: return@withPermit
+                                                val e = marketService.fetchCandles(inst, cfg.entryTf, 250).getOrNull() ?: return@withPermit
+
+                                                val dClosed = d.filter { it.closed }.ifEmpty { d.dropLast(1) }
+                                                val mClosed = m.filter { it.closed }.ifEmpty { m.dropLast(1) }
+                                                val eClosed = e.filter { it.closed }.ifEmpty { e.dropLast(1) }
+                                                val candleFp = SmcDecisionEngine.buildCandleCloseFingerprint(inst.symbol, cfg, dClosed, mClosed, eClosed)
+                                                if (signalStore.getLastCandleFingerprint(inst.symbol) == candleFp) return@withPermit
+
+                                                val snapshot = SmcDecisionEngine.evaluate(
+                                                    symbol = inst.symbol,
+                                                    config = cfg,
+                                                    smcConfig = smcCfg,
+                                                    dtfCandles = d,
+                                                    etfCandles = m,
+                                                    cetfCandles = e,
+                                                    quote = quotes[inst.symbol],
+                                                    recentApprovedEventKeys = signalStore.getRecentApprovedEventKeys(),
+                                                    nowMs = now
+                                                )
+
+                                                checkedCounter.incrementAndGet()
+                                                signalStore.setLastCandleFingerprint(inst.symbol, candleFp)
+                                                signalStore.saveSnapshot(snapshot)
+
+                                                if (snapshot.isApprovedSignal && snapshot.eventKey.isNotBlank()) {
+                                                    signalStore.addApprovedEventKey(snapshot.eventKey)
+                                                    if (!signalStore.hasSentSignalNotification(snapshot.eventKey)) {
+                                                        val posted = SignalNotificationHelper.notifySmcTradeSignal(
+                                                            context = applicationContext,
+                                                            snapshot = snapshot,
+                                                            tzId = latestPrefs.timezoneId
+                                                        )
+                                                        if (posted && signalStore.markSignalNotificationSent(snapshot.eventKey)) {
+                                                            approvedCounter.incrementAndGet()
+                                                        }
+                                                    }
+                                                }
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } catch (pairErr: Exception) {
+                                                Log.w(TAG, "Watchlist pair $sym scan error: ${pairErr.message}")
+                                            }
+                                        }
+                                    }
+                                }.awaitAll()
+                            }
+                        }
+
+                        val checkedCount = checkedCounter.get()
+                        val approvedCount = approvedCounter.get()
+                        scanSummary = when {
+                            checkedCount > 0 -> "SMC checked $checkedCount ($approvedCount new)"
+                            else -> "SMC waiting next close"
+                        }
+                    }
+
+                    val timeStr = TimeUtils.formatTimeOnly(now, latestPrefs.timezoneId)
+                    val statusText = "$scanSummary · ${watchedSymbols.size} pairs, ${allActiveAlerts.size} alerts ($timeStr)"
                     _lastStatus.value = statusText
                     _lastTimestamp.value = now
                     updateForegroundNotification(notifManager, statusText, totalTargetSymbols.size)
 
-                    // Keep the bounded wake lock through the normal 25-second polling wait.
                     delay(CYCLE_INTERVAL_MS)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
                     _lastStatus.value = "Market sync retry: ${e.message?.take(50)}"
-                    // Back off after unexpected cycle errors instead of entering a tight retry loop.
                     delay(CYCLE_INTERVAL_MS)
                 } finally {
                     runCatching {
                         if (wakeLock?.isHeld == true) wakeLock?.release()
                     }
                 }
-
             }
         }
     }
 
     private suspend fun discoverAlignedPairs(
         marketService: MarketDataService,
-        prefs: com.example.data.local.AppPreferences,
+        prefs: AppPreferences,
         nowMs: Long
     ): Set<String> = coroutineScope {
         val cfg = prefs.mtfConfig
@@ -600,22 +431,18 @@ class MarketMonitorService : Service() {
             async {
                 semaphore.withPermit {
                     try {
-                        val dtf = marketService.fetchCandles(inst, cfg.directionTf, 160).getOrNull()
+                        val dtf = marketService.fetchCandles(inst, cfg.directionTf, 200).getOrNull()
                             ?: return@withPermit null
-                        val etf = marketService.fetchCandles(inst, cfg.middleTf, 160).getOrNull()
+                        val etf = marketService.fetchCandles(inst, cfg.middleTf, 200).getOrNull()
                             ?: return@withPermit null
                         val dtfClosed = dtf.filter { it.closed }.ifEmpty { dtf.dropLast(1) }
                         val etfClosed = etf.filter { it.closed }.ifEmpty { etf.dropLast(1) }
                         if (dtfClosed.size < 40 || etfClosed.size < 40) return@withPermit null
 
                         val levels = SessionEngine.computeSessionLevels(dtf, nowMs = nowMs)
-                        val dtfSmc = SmcEngine.analyze(
-                            inst.symbol, cfg.directionTf.code, dtfClosed, prefs.smcConfig, nowMs, levels
-                        )
-                        val etfSmc = SmcEngine.analyze(
-                            inst.symbol, cfg.middleTf.code, etfClosed, prefs.smcConfig, nowMs, levels
-                        )
-                        if (AlgorithmicSmcEngine.isDtfEtfAligned(dtfSmc.bias, etfSmc.bias)) inst.symbol else null
+                        val dtfSmc = SmcEngine.analyze(inst.symbol, cfg.directionTf.code, dtfClosed, prefs.smcConfig, nowMs, levels)
+                        val etfSmc = SmcEngine.analyze(inst.symbol, cfg.middleTf.code, etfClosed, prefs.smcConfig, nowMs, levels)
+                        if (SmcDecisionEngine.isDtfEtfAligned(dtfSmc.bias, etfSmc.bias)) inst.symbol else null
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (pairError: Exception) {
@@ -625,13 +452,6 @@ class MarketMonitorService : Service() {
                 }
             }
         }.awaitAll().filterNotNull().toSet()
-    }
-
-    private fun isImminentNews(warning: String): Boolean {
-        if (warning.contains("released", ignoreCase = true)) return true
-        val match = Regex("news in (\\d+)m").find(warning) ?: return false
-        val minutes = match.groupValues.getOrNull(1)?.toIntOrNull() ?: return false
-        return minutes <= 30
     }
 
     private fun updateForegroundNotification(

@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Book
 import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.CalendarMonth
@@ -37,11 +36,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.AppPreferences
-import com.example.data.model.AiProviderConfig
-import com.example.data.model.AiProviderSlot
 import com.example.data.model.AppNotification
 import com.example.data.model.BreakMethod
 import com.example.data.model.JournalTrade
+import com.example.data.model.MtfConfig
 import com.example.data.model.PriceAlert
 import com.example.data.model.SavedAnalysis
 import com.example.domain.engine.PerformanceSummary
@@ -52,18 +50,17 @@ import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.GoldAccent
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
-import com.example.ui.theme.VioletAi
+import com.example.ui.theme.VioletAccent
 import com.example.ui.viewmodel.DataUiState
 import com.example.ui.viewmodel.MarketUiState
 
 enum class MoreTool(val title: String, val subtitle: String, val icon: ImageVector, val tint: Color) {
     JOURNAL("Trading Journal & Analytics", "Log trades, equity curve, strategies & risk calc", Icons.Outlined.Book, EmeraldPrimary),
-    ANALYSES("Saved Analyses & Reports", "Review archived MTF snapshots & Gemini AI reports", Icons.Outlined.Bookmarks, VioletAi),
+    ANALYSES("Saved SMC Snapshots", "Review archived 3-TF SMC setups & evaluations", Icons.Outlined.Bookmarks, VioletAccent),
     SESSIONS("Trading Sessions & Killzones", "DST-accurate sessions, ICT killzones & OHLC levels", Icons.Outlined.Schedule, GoldAccent),
     CALENDAR("Economic Calendar & News", "High-impact macro schedule & verified ECB RSS headlines", Icons.Outlined.CalendarMonth, CyanInfo),
     ALERTS("Price Alerts & Notifications", "Active crossing alerts & notification centre", Icons.Outlined.NotificationsActive, GoldAccent),
-    AI_PROVIDERS("AI Providers", "Watchlist AI failover: Firebase Gemini, Backup #1/#2 & OpenAI", Icons.Outlined.AutoAwesome, VioletAi),
-    SETTINGS("Settings & Account", "Timezone, SMC engine rules, profile & account", Icons.Outlined.Settings, TextSecondary)
+    SETTINGS("Settings & Account", "OANDA feed, timezone, SMC rules, alerts & account", Icons.Outlined.Settings, TextSecondary)
 }
 
 @Composable
@@ -72,7 +69,6 @@ fun MoreToolsHubScreen(
     onSelectTool: (MoreTool?) -> Unit,
     marketState: MarketUiState,
     prefs: AppPreferences,
-    aiConfigs: List<AiProviderConfig>,
     tradesState: DataUiState<List<JournalTrade>>,
     analysesState: DataUiState<List<SavedAnalysis>> = DataUiState.Success(emptyList()),
     alertsState: DataUiState<List<PriceAlert>>,
@@ -96,16 +92,10 @@ fun MoreToolsHubScreen(
     onRefreshNews: () -> Unit,
     onRefreshCalendar: () -> Unit = {},
     riskPrefill: RiskCalcPrefill? = null,
-    onSaveTauric: (AiProviderSlot, String, String, String, Boolean) -> Unit,
-    onSaveTestCustomGeminiKey: (com.example.data.ai.GeminiJobRole, String, String) -> Unit = { _, _, _ -> },
-    onSaveTestOpenAiKey: (String, String) -> Unit = { _, _ -> },
-    onClearOpenAiKey: () -> Unit = {},
-    onTestCustomGeminiKey: (com.example.data.ai.GeminiJobRole, String, String) -> Unit = { _, _, _ -> },
-    onClearCustomGeminiKey: (com.example.data.ai.GeminiJobRole) -> Unit = {},
     onSaveOandaCredentials: (String, String, String) -> Unit = { _, _, _ -> },
     onClearOandaCredentials: () -> Unit = {},
     onTimezoneChange: (String) -> Unit,
-    onUpdateMtfConfig: (com.example.data.model.MtfConfig) -> Unit = {},
+    onUpdateMtfConfig: (MtfConfig) -> Unit = {},
     onRiskDefaultsChange: (Double, Double, Double) -> Unit = { _, _, _ -> },
     onSmcConfigChange: (Int, Int, BreakMethod) -> Unit,
     onNotificationsToggle: (Boolean) -> Unit,
@@ -173,19 +163,6 @@ fun MoreToolsHubScreen(
                     onDeleteNotif = onDeleteNotif,
                     onClearReadNotifs = onClearReadNotifs
                 )
-                MoreTool.AI_PROVIDERS -> AiProvidersScreen(
-                    configs = aiConfigs,
-                    sessionKeys = marketState.sessionApiKeys,
-                    chartAnalysisKeyState = marketState.chartAnalysisKeyState,
-                    chartDrawingsKeyState = marketState.chartDrawingsKeyState,
-                    openAiKeyState = marketState.openAiKeyState,
-                    onSaveTestOpenAiKey = onSaveTestOpenAiKey,
-                    onClearOpenAiKey = onClearOpenAiKey,
-                    onSaveTestCustomGeminiKey = onSaveTestCustomGeminiKey,
-                    onTestCustomGeminiKey = onTestCustomGeminiKey,
-                    onClearCustomGeminiKey = onClearCustomGeminiKey,
-                    onSaveTauric = onSaveTauric
-                )
                 MoreTool.SETTINGS -> SettingsProfileScreen(
                     userEmail = userEmail,
                     userDisplayName = userDisplayName,
@@ -220,7 +197,7 @@ fun MoreToolsHubScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            SectionHeader("Tools & Terminal Settings", "Journal, analytics, macro, alerts & AI config")
+            SectionHeader("Tools & Terminal Settings", "Journal, snapshots, sessions, macro, alerts & SMC settings")
         }
         items(MoreTool.entries) { tool ->
             TerminalCard(onClick = { onSelectTool(tool) }) {

@@ -7,10 +7,8 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.MarketMonitorService
 import com.example.core.SignalNotificationHelper
-import com.example.data.ai.AiOrchestrator
-import com.example.data.ai.GeminiSmcEngine
-import com.example.data.local.AiSignalStore
 import com.example.data.local.PreferencesStore
+import com.example.data.local.SignalStore
 import com.example.ui.viewmodel.TradingViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -35,13 +33,9 @@ class StartupCrashSmokeTest {
     }
 
     @Test
-    fun `TradingViewModel, GeminiSmcEngine, AiOrchestrator, and AiSignalStore construct cleanly`() {
+    fun `TradingViewModel and SignalStore construct cleanly without AI dependencies`() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
-        val engine = GeminiSmcEngine()
-        assertNotNull(engine)
-        val orch = AiOrchestrator()
-        assertNotNull(orch)
-        val store = AiSignalStore(ctx, "user_123")
+        val store = SignalStore(ctx, "user_123")
         assertNotNull(store.loadHistory())
         val vm = TradingViewModel(PreferencesStore(ctx), ctx)
         try {
@@ -60,14 +54,12 @@ class StartupCrashSmokeTest {
         assertNotNull(notif)
         assertEquals(R.drawable.ic_stat_lkfx, notif.smallIcon.resId)
 
-        // Null intent should exit safely without sticky restart loop
         val nullController = Robolectric.buildService(MarketMonitorService::class.java, null)
         val nullSvc = nullController.create().get()
         assertEquals(Service.START_NOT_STICKY, nullSvc.onStartCommand(null, 0, 1))
         assertFalse(MarketMonitorService.isRunning.value)
         nullController.destroy()
 
-        // Normal start intent returns START_NOT_STICKY and handles timeout gracefully
         val controller = Robolectric.buildService(
             MarketMonitorService::class.java,
             Intent(ctx, MarketMonitorService::class.java).apply { action = MarketMonitorService.ACTION_START }

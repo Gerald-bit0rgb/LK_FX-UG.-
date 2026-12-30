@@ -55,7 +55,7 @@ import com.example.ui.theme.GoldAccent
 import com.example.ui.theme.ObsidianSurfaceVariant
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
-import com.example.ui.theme.VioletAi
+import com.example.ui.theme.VioletAccent
 import com.example.ui.theme.VioletContainer
 import com.example.ui.viewmodel.DataUiState
 
@@ -87,7 +87,7 @@ fun SavedAnalysesScreen(
                             Text("Local Guest Archive", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = CyanInfo)
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                "Snapshots & AI reports are saved locally on this device. Sign in with Google to sync across devices.",
+                                "SMC snapshots are saved locally on this device. Sign in with Google to sync across devices.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
@@ -105,14 +105,14 @@ fun SavedAnalysesScreen(
         }
         item {
             SectionHeader(
-                "Saved Analyses & AI Reports",
-                "Archived MTF snapshots and Gemini / Tauric AI reports"
+                "Saved SMC Snapshots",
+                "Archived 3-TF SMC setups and decision evaluations"
             )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Filter by symbol or provider (e.g. BTC, GEMINI)...") },
+                placeholder = { Text("Filter by symbol or bias (e.g. BTC, BULLISH)...") },
                 leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, tint = TextSecondary) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("saved_analyses_search")
@@ -140,7 +140,7 @@ fun SavedAnalysesScreen(
                             icon = Icons.Outlined.BookmarkBorder,
                             title = if (analysesState.data.isEmpty()) "No saved analyses yet" else "No matching analyses",
                             message = if (analysesState.data.isEmpty()) {
-                                "Run an MTF analysis or AI Report under the Analysis tab and tap Save Snapshot or Archive AI Report."
+                                "Run a 3-TF SMC analysis under the Analysis tab and tap Save Setup Snapshot."
                             } else {
                                 "Try clearing your search filter."
                             }
@@ -194,7 +194,7 @@ private fun SavedAnalysisCard(
                     Text(analysis.symbol, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
                     StatusPill(
                         text = analysis.provider,
-                        color = if (isAi) VioletAi else CyanInfo,
+                        color = if (isAi) VioletAccent else CyanInfo,
                         backgroundColor = if (isAi) VioletContainer else CyanContainer
                     )
                     StatusPill(analysis.bias, biasColor, biasBg)

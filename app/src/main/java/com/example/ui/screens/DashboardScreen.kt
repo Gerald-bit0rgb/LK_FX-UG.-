@@ -22,7 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.CandlestickChart
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.NotificationsActive
@@ -59,11 +59,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.FormatUtils
 import com.example.core.TimeUtils
-import com.example.data.model.AiDecision
 import com.example.data.model.AssetClass
 import com.example.data.model.FeedStatus
 import com.example.data.model.MarketBias
 import com.example.data.model.MarketQuote
+import com.example.data.model.SignalDecision
 import com.example.data.model.SupportedInstruments
 import com.example.domain.engine.PerformanceSummary
 import com.example.domain.engine.SessionEngine
@@ -95,7 +95,10 @@ import com.example.ui.theme.ObsidianSurfaceVariant
 import com.example.ui.theme.TextOnEmerald
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
-import com.example.ui.theme.VioletAi
+import com.example.ui.theme.HeroGradientEnd
+import com.example.ui.theme.HeroGradientMid
+import com.example.ui.theme.HeroGradientStart
+import com.example.ui.theme.VioletAccent
 import com.example.ui.viewmodel.MarketUiState
 
 @Composable
@@ -135,25 +138,20 @@ fun DashboardScreen(
             catOk && qOk
         }
     }
-    val openChartAiSnap = remember(state.openChartSnapshotsBySymbol, state.aiSmcSnapshot, state.selectedSymbol) {
-        state.openChartSnapshotsBySymbol[state.selectedSymbol.uppercase()]
-            ?: state.aiSmcSnapshot?.takeIf {
-                it.symbol.equals(state.selectedSymbol, ignoreCase = true) && it.isOpenChartKey1Snapshot
-            }
+    val selectedSmcSnap = remember(state.smcSnapshotsBySymbol, state.smcSnapshot, state.selectedSymbol) {
+        state.smcSnapshotsBySymbol[state.selectedSymbol.uppercase()]
+            ?: state.smcSnapshot?.takeIf { it.symbol.equals(state.selectedSymbol, ignoreCase = true) }
     }
-    val watchlistAiForSelected = remember(state.aiSmcSnapshotsBySymbol, state.selectedSymbol) {
-        state.aiSmcSnapshotsBySymbol[state.selectedSymbol.uppercase()]
-    }
-    val approvedWatchAiSetups = remember(state.aiSmcSnapshotsBySymbol, watchlistSymbols) {
+    val approvedWatchSetups = remember(state.smcSnapshotsBySymbol, watchlistSymbols) {
         watchlistSymbols.sorted().mapNotNull { sym ->
-            val snap = state.aiSmcSnapshotsBySymbol[sym.uppercase()]
-            if (snap != null && snap.isApprovedAiSignal && snap.toTradePlanOrNull() != null) sym to snap else null
+            val snap = state.smcSnapshotsBySymbol[sym.uppercase()]
+            if (snap != null && snap.isApprovedSignal && snap.toTradePlanOrNull() != null) sym to snap else null
         }
     }
-    val monitoringWatchAiSetups = remember(state.aiSmcSnapshotsBySymbol, watchlistSymbols) {
+    val monitoringWatchSetups = remember(state.smcSnapshotsBySymbol, watchlistSymbols) {
         watchlistSymbols.sorted().mapNotNull { sym ->
-            val snap = state.aiSmcSnapshotsBySymbol[sym.uppercase()]
-            if (snap != null && !snap.isApprovedAiSignal) sym to snap else null
+            val snap = state.smcSnapshotsBySymbol[sym.uppercase()]
+            if (snap != null && !snap.isApprovedSignal) sym to snap else null
         }
     }
 
@@ -276,7 +274,7 @@ fun DashboardScreen(
                     .clip(RoundedCornerShape(18.dp))
                     .background(
                         Brush.linearGradient(
-                            listOf(Color(0xFF0E1B24), Color(0xFF0D1420), Color(0xFF101926))
+                            listOf(HeroGradientStart, HeroGradientMid, HeroGradientEnd)
                         )
                     )
                     .border(1.dp, ObsidianBorder, RoundedCornerShape(18.dp))
@@ -373,12 +371,12 @@ fun DashboardScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp)
-                                .testTag("dashboard_run_ai"),
+                                .testTag("dashboard_open_analysis"),
                             shape = RoundedCornerShape(12.dp)
                         ) {
-                            Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = CyanInfo, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Outlined.Analytics, contentDescription = null, tint = CyanInfo, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("AI Analysis", color = CyanInfo)
+                            Text("SMC Analysis", color = CyanInfo)
                         }
                     }
                 }
@@ -401,8 +399,8 @@ fun DashboardScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            if (openChartAiSnap != null) "AI DTF: ${openChartAiSnap.dtf.bias.label} · Chart AI verdict below"
-                            else "Raw candle structure · Open Chart AI holds signal authority",
+                            if (selectedSmcSnap != null) "DTF: ${selectedSmcSnap.dtf.bias.label} · 3-TF decision engine below"
+                            else "Closed-candle market structure · deterministic SMC authority",
                             style = MaterialTheme.typography.labelSmall,
                             color = TextTertiary,
                             maxLines = 1,
@@ -410,7 +408,7 @@ fun DashboardScreen(
                         )
                     }
                     Spacer(Modifier.width(8.dp))
-                    (openChartAiSnap?.dtf?.bias ?: smc?.bias)?.let { BiasBadge(it) }
+                    (selectedSmcSnap?.dtf?.bias ?: smc?.bias)?.let { BiasBadge(it) }
                 }
                 Spacer(Modifier.height(10.dp))
                 if (smc == null) {
@@ -459,17 +457,15 @@ fun DashboardScreen(
             }
         }
 
-        // Authoritative Gemini AI Signal Overview Card (synced with ChartScreen)
+        // Authoritative 3-TF SMC Signal Overview Card
         item {
-            val primaryAiSnap = openChartAiSnap ?: watchlistAiForSelected
-            val isKey1Source = openChartAiSnap != null
-            val aiDecision = primaryAiSnap?.decision
-            val (decColor, decBg) = when (aiDecision) {
-                AiDecision.BUY -> BullishGreen to BullishGreenMuted
-                AiDecision.SELL -> BearishRed to BearishRedMuted
-                AiDecision.WAIT -> AmberWarn to AmberContainer
-                AiDecision.NO_TRADE -> CyanInfo to CyanContainer
-                null -> VioletAi to CyanContainer
+            val smcDecision = selectedSmcSnap?.decision
+            val (decColor, decBg) = when (smcDecision) {
+                SignalDecision.BUY -> BullishGreen to BullishGreenMuted
+                SignalDecision.SELL -> BearishRed to BearishRedMuted
+                SignalDecision.WAIT -> AmberWarn to AmberContainer
+                SignalDecision.NO_TRADE -> CyanInfo to CyanContainer
+                null -> VioletAccent to CyanContainer
             }
             TerminalCard(onClick = onOpenAnalysis) {
                 Row(
@@ -478,11 +474,11 @@ fun DashboardScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = VioletAi, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Outlined.Analytics, contentDescription = null, tint = EmeraldPrimary, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Column {
                             Text(
-                                if (isKey1Source) "Open Chart SMC Engine" else if (primaryAiSnap != null) "Watchlist Signal Monitor" else "SMC & AI Signal Status",
+                                "3-TF SMC Decision Engine",
                                 style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -494,33 +490,28 @@ fun DashboardScreen(
                             )
                         }
                     }
-                    if (aiDecision != null) {
+                    if (smcDecision != null) {
                         Spacer(Modifier.width(8.dp))
-                        StatusPill(text = aiDecision.label, color = decColor, backgroundColor = decBg, showDot = true)
+                        val pillLabel = if (smcDecision.isActionable && selectedSmcSnap?.isApprovedSignal != true) {
+                            "${smcDecision.label} · REJ"
+                        } else smcDecision.label
+                        StatusPill(text = pillLabel, color = decColor, backgroundColor = decBg, showDot = selectedSmcSnap?.isApprovedSignal == true)
                     }
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(
                     text = when {
-                        primaryAiSnap != null ->
-                            "DTF ${primaryAiSnap.dtf.bias.label} · ETF ${primaryAiSnap.etf.bias.label} · CETF ${primaryAiSnap.cetf.bias.label} — ${primaryAiSnap.summaryExplanation.ifBlank { primaryAiSnap.decision.label }}"
-                        state.openChartAiSymbol.equals(state.selectedSymbol, ignoreCase = true) && !state.aiSmcError.isNullOrBlank() ->
-                            "Open Chart SMC: ${state.aiSmcError}"
+                        selectedSmcSnap != null ->
+                            "DTF ${selectedSmcSnap.dtf.bias.label} · ETF ${selectedSmcSnap.etf.bias.label} · CETF ${selectedSmcSnap.cetf.bias.label} — ${selectedSmcSnap.summaryExplanation.ifBlank { selectedSmcSnap.decision.label }}"
+                        !state.smcScanError.isNullOrBlank() ->
+                            "SMC Engine: ${state.smcScanError}"
                         else ->
-                            "Open Chart (${state.selectedSymbol}) to view SMC structure, or scan watchlist for signals."
+                            "Open Analysis (${state.selectedSymbol}) or scan the watchlist to evaluate DTF → ETF → CETF."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
-                val activeSignalPlan = if (isKey1Source) null else primaryAiSnap?.toTradePlanOrNull()
-                if (isKey1Source) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "SMC Engine analysis only (no Entry/SL/TP). Confirmed Entry/SL/TP signals come exclusively from Watchlist AI.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = CyanInfo
-                    )
-                }
+                val activeSignalPlan = selectedSmcSnap?.toTradePlanOrNull()
                 activeSignalPlan?.let { plan ->
                     Spacer(Modifier.height(10.dp))
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -645,12 +636,12 @@ fun DashboardScreen(
             }
         }
 
-        if (approvedWatchAiSetups.isNotEmpty()) {
+        if (approvedWatchSetups.isNotEmpty()) {
             item(key = "home_watchlist_confirmed") {
                 TerminalCard(borderColor = EmeraldPrimary.copy(alpha = 0.65f)) {
-                    Text("AI Watchlist Signals (${approvedWatchAiSetups.size})", style = MaterialTheme.typography.titleSmall, color = EmeraldPrimary)
+                    Text("Approved SMC Signals (${approvedWatchSetups.size})", style = MaterialTheme.typography.titleSmall, color = EmeraldPrimary)
                     Spacer(Modifier.height(6.dp))
-                    approvedWatchAiSetups.take(4).forEach { (sym, snap) ->
+                    approvedWatchSetups.take(4).forEach { (sym, snap) ->
                         val plan = snap.toTradePlanOrNull() ?: return@forEach
                         val isLong = plan.direction == MarketBias.BULLISH
                         Row(
@@ -680,12 +671,12 @@ fun DashboardScreen(
             }
         }
 
-        if (monitoringWatchAiSetups.isNotEmpty()) {
+        if (monitoringWatchSetups.isNotEmpty()) {
             item(key = "home_watchlist_developing") {
                 TerminalCard(borderColor = AmberWarn.copy(alpha = 0.45f)) {
-                    Text("Watchlist AI Monitoring (${monitoringWatchAiSetups.size})", style = MaterialTheme.typography.titleSmall, color = AmberWarn)
+                    Text("Watchlist SMC Monitoring (${monitoringWatchSetups.size})", style = MaterialTheme.typography.titleSmall, color = AmberWarn)
                     Spacer(Modifier.height(6.dp))
-                    monitoringWatchAiSetups.take(3).forEach { (sym, snap) ->
+                    monitoringWatchSetups.take(3).forEach { (sym, snap) ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -700,7 +691,7 @@ fun DashboardScreen(
                             Text(
                                 "$sym · ${snap.decision.label}",
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                color = if (snap.decision == AiDecision.WAIT) AmberWarn else CyanInfo
+                                color = if (snap.decision == SignalDecision.WAIT) AmberWarn else CyanInfo
                             )
                             Text(
                                 "DTF:${snap.dtf.bias.label} ETF:${snap.etf.bias.label} CETF:${snap.cetf.bias.label}",
