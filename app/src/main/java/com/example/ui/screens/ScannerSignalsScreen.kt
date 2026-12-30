@@ -195,6 +195,12 @@ fun ScannerSignalsScreen(
         } else {
             item(key = "watchlist_check_now") {
                 val busy = state.watchlistChecking || state.autoMonitorStatus.scanningNow
+                val progressText = if (busy) {
+                    state.autoMonitorStatus.geminiStatus.takeIf { it.startsWith("Scanning") }
+                        ?: "Scanning Watchlist with AI provider chain..."
+                } else {
+                    "Scan Watchlist Signals Now (AI provider chain)"
+                }
                 OutlinedButton(
                     onClick = onCheckWatchlist,
                     enabled = !busy,
@@ -202,7 +208,7 @@ fun ScannerSignalsScreen(
                 ) {
                     Icon(Icons.Outlined.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text(if (busy) "Scanning Watchlist with AI provider chain..." else "Scan Watchlist Signals Now (AI provider chain)")
+                    Text(progressText, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             items(watchedList, key = { "watch_$it" }) { sym ->
@@ -212,9 +218,12 @@ fun ScannerSignalsScreen(
                 val pairScan = state.autoMonitorStatus.pairStatuses[sym.uppercase()]
                     ?: state.autoMonitorStatus.pairStatuses[sym]
                 val plan = aiSnap?.toTradePlanOrNull()
+                val pairHasError = pairScan?.state == com.example.data.model.WatchlistPairScanState.ERROR ||
+                    pairScan?.state == com.example.data.model.WatchlistPairScanState.COOLDOWN
                 val border = when {
                     plan?.direction == MarketBias.BULLISH -> BullishGreen.copy(alpha = 0.55f)
                     plan?.direction == MarketBias.BEARISH -> BearishRed.copy(alpha = 0.55f)
+                    pairHasError -> BearishRed.copy(alpha = 0.45f)
                     else -> ObsidianBorder
                 }
                 TerminalCard(borderColor = border, onClick = { onInspectSymbol(sym) }) {
@@ -237,16 +246,32 @@ fun ScannerSignalsScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (aiSnap != null) {
-                            val (decFg, decBg) = when {
-                                aiSnap.isApprovedAiSignal && aiSnap.decision == AiDecision.BUY -> BullishGreen to BullishGreenMuted
-                                aiSnap.isApprovedAiSignal && aiSnap.decision == AiDecision.SELL -> BearishRed to BearishRedMuted
-                                aiSnap.decision == AiDecision.WAIT -> AmberWarn to AmberContainer
-                                else -> CyanInfo to CyanContainer
+                        when {
+                            pairHasError -> {
+                                val errColor = if (pairScan?.state == com.example.data.model.WatchlistPairScanState.COOLDOWN) AmberWarn else BearishRed
+                                val errBg = if (pairScan?.state == com.example.data.model.WatchlistPairScanState.COOLDOWN) AmberContainer else BearishRedMuted
+                                StatusPill(text = pairScan?.state?.label ?: "Error", color = errColor, backgroundColor = errBg)
                             }
-                            StatusPill(text = aiSnap.decision.label, color = decFg, backgroundColor = decBg, showDot = aiSnap.isApprovedAiSignal)
-                        } else if (pairScan != null) {
-                            StatusPill(text = pairScan.state.label, color = AmberWarn, backgroundColor = AmberContainer)
+                            aiSnap != null -> {
+                                val (pillLabel, decFg, decBg) = when {
+                                    aiSnap.isApprovedAiSignal && aiSnap.decision == AiDecision.BUY ->
+                                        Triple(aiSnap.decision.label, BullishGreen, BullishGreenMuted)
+                                    aiSnap.isApprovedAiSignal && aiSnap.decision == AiDecision.SELL ->
+                                        Triple(aiSnap.decision.label, BearishRed, BearishRedMuted)
+                                    !aiSnap.isAiGenerated ->
+                                        Triple("AI OFFLINE", AmberWarn, AmberContainer)
+                                    aiSnap.decision.isActionable && !aiSnap.isApprovedAiSignal ->
+                                        Triple("${aiSnap.decision.label} · REJ", BearishRed, BearishRedMuted)
+                                    aiSnap.decision == AiDecision.WAIT ->
+                                        Triple(aiSnap.decision.label, AmberWarn, AmberContainer)
+                                    else ->
+                                        Triple(aiSnap.decision.label, CyanInfo, CyanContainer)
+                                }
+                                StatusPill(text = pillLabel, color = decFg, backgroundColor = decBg, showDot = aiSnap.isApprovedAiSignal)
+                            }
+                            pairScan != null -> {
+                                StatusPill(text = pairScan.state.label, color = AmberWarn, backgroundColor = AmberContainer)
+                            }
                         }
                         IconButton(onClick = { onToggleWatchlist(sym) }) {
                             Icon(Icons.Outlined.Close, contentDescription = "Remove $sym from watchlist", tint = TextTertiary)
@@ -263,7 +288,14 @@ fun ScannerSignalsScreen(
                                 color = TextSecondary
                             )
                         }
-                        if (plan != null) {
+                        if (pairHasError && !pairScan?.detail.isNullOrBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "AI Error: ${pairScan?.detail}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = BearishRed
+                            )
+                        } else if (plan != null) {
                             Spacer(Modifier.height(10.dp))
                             SignalPlanGrid(
                                 symbol = sym,
@@ -291,11 +323,13 @@ fun ScannerSignalsScreen(
                         }
                     } else {
                         Spacer(Modifier.height(4.dp))
+                        val detailText = pairScan?.detail?.takeIf { it.isNotBlank() }
+                            ?: state.autoMonitorStatus.lastError?.takeIf { it.isNotBlank() }
+                            ?: "Tap Scan Watchlist Signals Now or wait for live AI Watchlist monitor."
                         Text(
-                            pairScan?.detail?.takeIf { it.isNotBlank() }
-                                ?: "Tap Scan Watchlist Signals Now or wait for live Keyless AI monitor.",
+                            detailText,
                             style = MaterialTheme.typography.bodySmall,
-                            color = TextTertiary
+                            color = if (pairHasError) BearishRed else TextTertiary
                         )
                     }
                 }

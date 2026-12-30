@@ -191,38 +191,40 @@ class WatchlistSignalWorker(
                             backupResult.exceptionOrNull()?.let { WatchlistProviderRecycling.recordFailure(providerId, it) }
                             continue
                         }
-                        val drawingsResult = geminiDirectClient.generateChartDrawings(
+                        val drawings = geminiDirectClient.generateChartDrawings(
                             apiKey = backup.apiKey,
                             modelId = backup.modelId,
                             analysisSnapshot = backupAnalysis,
                             dtfCandles = d,
                             etfCandles = m,
                             cetfCandles = e
-                        )
-                        val drawings = drawingsResult.getOrNull()
-                        if (drawings == null) {
-                            drawingsResult.exceptionOrNull()?.let { WatchlistProviderRecycling.recordFailure(providerId, it) }
-                            continue
+                        ).getOrNull()
+                        val candidate = if (drawings != null) {
+                            GeminiDirectClient.mergeAndValidateDrawingsIntoSnapshot(
+                                original = backupAnalysis,
+                                drawings = drawings,
+                                config = cfg,
+                                dtfCandles = d,
+                                etfCandles = m,
+                                cetfCandles = e,
+                                quote = quotes[inst.symbol],
+                                recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
+                                nowMs = now
+                            ).copy(providerLabel = "AI Watchlist · Gemini Backup #${backupIndex + 1}")
+                        } else {
+                            backupAnalysis.copy(
+                                providerLabel = "AI Watchlist · Gemini Backup #${backupIndex + 1}",
+                                drawingsGeneratedByKey2 = false
+                            )
                         }
-                        val merged = GeminiDirectClient.mergeAndValidateDrawingsIntoSnapshot(
-                            original = backupAnalysis,
-                            drawings = drawings,
-                            config = cfg,
-                            dtfCandles = d,
-                            etfCandles = m,
-                            cetfCandles = e,
-                            quote = quotes[inst.symbol],
-                            recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
-                            nowMs = now
-                        ).copy(providerLabel = "AI Watchlist · Gemini Backup #${backupIndex + 1}")
-                        if (!WatchlistProviderRecycling.isUsable(merged)) {
+                        if (!WatchlistProviderRecycling.isUsable(candidate)) {
                             WatchlistProviderRecycling.recordFailure(
                                 providerId,
                                 IllegalStateException("Gemini backup candidate failed final SMC safety validation.")
                             )
                             continue
                         }
-                        snapshot = merged
+                        snapshot = candidate
                         WatchlistProviderRecycling.manager.recordSuccess(providerId)
                     }
                     // Final provider in the same full-workflow watchlist recycling chain.

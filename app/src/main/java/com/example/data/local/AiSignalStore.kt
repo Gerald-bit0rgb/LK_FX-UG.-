@@ -36,7 +36,7 @@ class AiSignalStore(context: Context, userScopeId: String = "guest") {
             val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { idx ->
                 arr.optJSONObject(idx)?.let(::decodeSnapshot)
-            }
+            }.filterNot { it.isDiagnosticFallback() }
         }.getOrDefault(emptyList())
     }
 
@@ -44,11 +44,15 @@ class AiSignalStore(context: Context, userScopeId: String = "guest") {
         loadHistory().groupBy { it.symbol.uppercase() }.mapValues { it.value.maxBy { s -> s.generatedAtMs } }
 
     fun saveSnapshot(snapshot: AiSmcAnalysisSnapshot) {
+        if (snapshot.isDiagnosticFallback()) return
         val current = loadHistory().filterNot { it.id == snapshot.id }.toMutableList()
         current.add(0, snapshot)
         val trimmed = current.take(MAX_HISTORY)
         prefs.edit().putString(KEY_HISTORY, JSONArray(trimmed.map(::encodeSnapshot)).toString()).apply()
     }
+
+    private fun AiSmcAnalysisSnapshot.isDiagnosticFallback(): Boolean =
+        !isAiGenerated && (id.startsWith("watch_algo_") || providerLabel.contains("Algorithmic Diagnostic", ignoreCase = true))
 
     fun updateLifecycle(
         snapshotId: String,
@@ -226,7 +230,7 @@ class AiSignalStore(context: Context, userScopeId: String = "guest") {
             conflictingEvidence = jsonStringList(o.optJSONArray("conflictingEvidence")),
             missingConfirmations = jsonStringList(o.optJSONArray("missingConfirmations")),
             invalidatingConditions = jsonStringList(o.optJSONArray("invalidatingConditions")),
-            signalPlan = if (isOpenChart) null else o.optJSONObject("signalPlan")?.let(::decodeSignalPlan),
+            signalPlan = if (isOpenChart || !o.optBoolean("isAiGenerated", false)) null else o.optJSONObject("signalPlan")?.let(::decodeSignalPlan),
             safetyValidation = decodeSafety(o.optJSONObject("safetyValidation")),
             comparison = o.optJSONObject("comparison")?.let(::decodeComparison),
             lifecycleStatus = runCatching {

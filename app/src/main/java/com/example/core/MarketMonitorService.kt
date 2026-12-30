@@ -458,39 +458,65 @@ class MarketMonitorService : Service() {
                                             backupRes.exceptionOrNull()?.let { WatchlistProviderRecycling.recordFailure(providerId, it) }
                                             continue
                                         }
-                                        val drawingsRes = directGeminiClient.generateChartDrawings(
+                                        val drawings = directGeminiClient.generateChartDrawings(
                                             apiKey = backup.apiKey,
                                             modelId = backup.modelId,
                                             analysisSnapshot = backupAnalysis,
                                             dtfCandles = d,
                                             etfCandles = m,
                                             cetfCandles = e
-                                        )
-                                        val drawings = drawingsRes.getOrNull()
-                                        if (drawings == null) {
-                                            drawingsRes.exceptionOrNull()?.let { WatchlistProviderRecycling.recordFailure(providerId, it) }
-                                            continue
+                                        ).getOrNull()
+                                        val candidate = if (drawings != null) {
+                                            GeminiDirectClient.mergeAndValidateDrawingsIntoSnapshot(
+                                                original = backupAnalysis,
+                                                drawings = drawings,
+                                                config = cfg,
+                                                dtfCandles = d,
+                                                etfCandles = m,
+                                                cetfCandles = e,
+                                                quote = quotes[inst.symbol],
+                                                recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
+                                                nowMs = now
+                                            ).copy(providerLabel = "AI Watchlist · Gemini Backup #${backupIndex + 1}")
+                                        } else {
+                                            backupAnalysis.copy(
+                                                providerLabel = "AI Watchlist · Gemini Backup #${backupIndex + 1}",
+                                                drawingsGeneratedByKey2 = false
+                                            )
                                         }
-                                        val merged = GeminiDirectClient.mergeAndValidateDrawingsIntoSnapshot(
-                                            original = backupAnalysis,
-                                            drawings = drawings,
-                                            config = cfg,
-                                            dtfCandles = d,
-                                            etfCandles = m,
-                                            cetfCandles = e,
-                                            quote = quotes[inst.symbol],
-                                            recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
-                                            nowMs = now
-                                        ).copy(providerLabel = "AI Watchlist · Gemini Backup #${backupIndex + 1}")
-                                        if (!WatchlistProviderRecycling.isUsable(merged)) {
+                                        if (!WatchlistProviderRecycling.isUsable(candidate)) {
                                             WatchlistProviderRecycling.recordFailure(
                                                 providerId,
                                                 IllegalStateException("Gemini backup candidate failed final SMC safety validation.")
                                             )
                                             continue
                                         }
-                                        snapshot = merged
+                                        snapshot = candidate
                                         WatchlistProviderRecycling.manager.recordSuccess(providerId)
+                                    }
+
+                                    // Final provider in the ordered failover chain: OpenAI Backup #3.
+                                    if (snapshot == null) {
+                                        val openAi = openAiKeyStore.load()
+                                        if (openAi != null && WatchlistProviderRecycling.manager.canAttempt("openai_watchlist", now)) {
+                                            val openAiRes = directGeminiClient.analyzeWatchlistSignalWithOpenAi(
+                                                apiKey = openAi.apiKey,
+                                                modelId = openAi.modelId,
+                                                symbol = inst.symbol,
+                                                config = cfg,
+                                                dtfCandles = d,
+                                                etfCandles = m,
+                                                cetfCandles = e,
+                                                quote = quotes[inst.symbol],
+                                                calendarEvents = calendarEvents,
+                                                recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
+                                                deterministicComparison = legacyDiag,
+                                                nowMs = now
+                                            )
+                                            openAiRes.onSuccess { WatchlistProviderRecycling.manager.recordSuccess("openai_watchlist") }
+                                                .onFailure { WatchlistProviderRecycling.recordFailure("openai_watchlist", it) }
+                                            snapshot = openAiRes.getOrNull()
+                                        }
                                     }
 
                                     if (snapshot != null) {
@@ -514,28 +540,8 @@ class MarketMonitorService : Service() {
                                         }
                                     } else {
                                         errorCount++
-                                        if (AiCircuitBreaker.activeCooldown() != null) trippedCooldown = true
-                                    }
-                                    if (snapshot == null) {
-                                        val openAi = openAiKeyStore.load()
-                                        if (openAi != null && WatchlistProviderRecycling.manager.canAttempt("openai_watchlist", now)) {
-                                            val openAiRes = directGeminiClient.analyzeWatchlistSignalWithOpenAi(
-                                                apiKey = openAi.apiKey,
-                                                modelId = openAi.modelId,
-                                                symbol = inst.symbol,
-                                                config = cfg,
-                                                dtfCandles = d,
-                                                etfCandles = m,
-                                                cetfCandles = e,
-                                                quote = quotes[inst.symbol],
-                                                calendarEvents = calendarEvents,
-                                                recentApprovedFingerprints = aiStore.getRecentApprovedFingerprints(),
-                                                deterministicComparison = legacyDiag,
-                                                nowMs = now
-                                            )
-                                            openAiRes.onSuccess { WatchlistProviderRecycling.manager.recordSuccess("openai_watchlist") }
-                                                .onFailure { WatchlistProviderRecycling.recordFailure("openai_watchlist", it) }
-                                            snapshot = openAiRes.getOrNull()
+                                        if (AiCircuitBreaker.activeCooldown() != null && !hasBackupKey) {
+                                            trippedCooldown = true
                                         }
                                     }
                                     if (trippedCooldown) break
@@ -552,7 +558,7 @@ class MarketMonitorService : Service() {
 
                             aiStatusSummary = when {
                                 trippedCooldown -> "AI paused (cooldown active)"
-                                errorCount > 0 && analyzedCount == 0 -> "Gemini unavailable ($errorCount err)"
+                                errorCount > 0 && analyzedCount == 0 -> "AI unavailable ($errorCount err)"
                                 analyzedCount > 0 -> "AI checked $analyzedCount ($approvedCount new)"
                                 else -> "AI waiting next candle close"
                             }

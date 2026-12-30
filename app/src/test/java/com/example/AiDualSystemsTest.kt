@@ -196,11 +196,46 @@ class AiDualSystemsTest {
                 feedStatus = FeedStatus.LIVE,
                 updatedAtMs = openWeekdayMs
             ),
-            nowMs = openWeekdayMs
+            nowMs = openWeekdayMs,
+            failureReason = "Firebase Gemini: App Check token rejected"
         )
         assertFalse(fallback.isAiGenerated)
         assertFalse(fallback.isApprovedAiSignal)
+        assertEquals(AiDecision.WAIT, fallback.decision)
+        assertNull(fallback.signalPlan)
+        assertTrue(fallback.safetyValidation.rejectionReasons.first().contains("App Check token rejected"))
         assertNull(SignalNotificationHelper.buildAiSignalNotificationText(fallback, TimeUtils.UTC_ID))
+    }
+
+    @Test
+    fun `AiSignalStore drops diagnostic fallback spam and preserves real AI signals`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val store = AiSignalStore(app, "user_diag_filter")
+        val realSnap = makeApprovedSnapshot("EURUSD")
+        val candles = makeCandles(count = 60)
+        val fallback = AlgorithmicSmcEngine.analyzeWatchlistConfirmation(
+            symbol = "V100",
+            config = defaultCfg,
+            dtfCandles = candles,
+            etfCandles = candles,
+            cetfCandles = candles,
+            quote = MarketQuote(
+                symbol = "V100",
+                price = candles.last().close,
+                providerName = "Test",
+                feedStatus = FeedStatus.LIVE,
+                updatedAtMs = openWeekdayMs
+            ),
+            nowMs = openWeekdayMs
+        )
+
+        store.saveSnapshot(realSnap)
+        store.saveSnapshot(fallback)
+
+        val history = store.loadHistory()
+        assertEquals(1, history.size)
+        assertEquals("EURUSD", history.first().symbol)
+        assertTrue(history.first().isAiGenerated)
     }
 
     @Test

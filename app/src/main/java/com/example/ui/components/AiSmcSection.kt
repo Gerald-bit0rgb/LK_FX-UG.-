@@ -95,12 +95,12 @@ fun AiSmcPrimaryCard(
                 Icon(Icons.Outlined.AutoAwesome, contentDescription = "Open Chart SMC Engine", tint = VioletAi)
                 Column {
                     Text(
-                        "Open Chart SMC Engine",
+                        "Coded SMC Chart Engine",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
                     )
                     Text(
                         if (activeSnap != null) "${activeSnap.modelName} · ${TimeUtils.formatTimeOnly(activeSnap.generatedAtMs, tzId)}"
-                        else "DTF → ETF → CETF · Gemini AI SMC Analysis & Drawings",
+                        else "DTF → ETF → CETF · Deterministic SMC Structure & Drawings",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextTertiary
                     )
@@ -215,7 +215,7 @@ fun AiSmcPrimaryCard(
                     )
                 }
                 Text(
-                    "• Gemini AI analyzes DTF/ETF/CETF structure and returns only candle-grounded BOS/CHoCH, liquidity, OB and FVG marks.",
+                    "• Coded SMC engine analyzes DTF/ETF/CETF structure locally and draws candle-grounded BOS/CHoCH, liquidity, OB, FVG, and Premium/Discount zones.",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary
                 )
@@ -459,7 +459,11 @@ fun AiSignalHistoryCard(
                             )
                         }
                         StatusPill(
-                            text = if (snap.isApprovedAiSignal) "APPROVED" else "NO EXEC",
+                            text = when {
+                                snap.isApprovedAiSignal -> "APPROVED"
+                                !snap.isAiGenerated -> "DIAGNOSTIC"
+                                else -> "NO EXEC"
+                            },
                             color = decColor,
                             backgroundColor = decBg
                         )
@@ -472,27 +476,52 @@ fun AiSignalHistoryCard(
     inspected?.let { snap ->
         AlertDialog(
             onDismissRequest = { inspected = null },
-            title = { Text("${snap.symbol} · ${snap.decision.label} (${snap.lifecycleStatus.label})") },
+            title = {
+                Text(
+                    text = if (snap.isAiGenerated) {
+                        "${snap.symbol} · ${snap.decision.label} (${snap.lifecycleStatus.label})"
+                    } else {
+                        "${snap.symbol} · Diagnostic Only"
+                    },
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                )
+            },
             text = {
-                LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     item {
-                        Text(
-                            "Provider: ${snap.providerLabel} (${snap.modelName})\n" +
-                                "Timeframes: DTF ${snap.dtf.timeframe} (${snap.dtf.bias.label}) → ETF ${snap.etf.timeframe} (${snap.etf.bias.label}) → CETF ${snap.cetf.timeframe} (${snap.cetf.bias.label})\n" +
-                                "Safety Validation: ${if (snap.safetyValidation.approved) "APPROVED" else "REJECTED"}",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                    snap.signalPlan?.let { p ->
-                        item {
-                            Text(
-                                "Entry: ${FormatUtils.formatPrice(p.entryMid, snap.symbol)}\n" +
-                                    "SL: ${FormatUtils.formatPrice(p.stopLoss, snap.symbol)}\n" +
-                                    "TP1: ${FormatUtils.formatPrice(p.takeProfit1, snap.symbol)} (${FormatUtils.formatRatio(p.calculatedRrTp1)})\n" +
-                                    "TP2: ${FormatUtils.formatPrice(p.takeProfit2, snap.symbol)} (${FormatUtils.formatRatio(p.calculatedRrTp2)})",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = GoldAccent
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            StatusPill(
+                                text = when {
+                                    snap.safetyValidation.approved && snap.isAiGenerated -> "Safety Validation: APPROVED"
+                                    !snap.isAiGenerated -> "Diagnostic Only · Not AI Approved"
+                                    else -> "Safety Validation: REJECTED"
+                                },
+                                color = if (snap.isApprovedAiSignal) BullishGreen else BearishRed,
+                                backgroundColor = if (snap.isApprovedAiSignal) BullishGreenMuted else BearishRedMuted
                             )
+                            Text(
+                                "Provider: ${snap.providerLabel} (${snap.modelName})\n" +
+                                    "Timeframes: DTF ${snap.dtf.timeframe} (${snap.dtf.bias.label}) → ETF ${snap.etf.timeframe} (${snap.etf.bias.label}) → CETF ${snap.cetf.timeframe} (${snap.cetf.bias.label})",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                    if (snap.isAiGenerated) {
+                        snap.signalPlan?.let { p ->
+                            item {
+                                Text(
+                                    "Entry: ${FormatUtils.formatPrice(p.entryMid, snap.symbol)}\n" +
+                                        "SL: ${FormatUtils.formatPrice(p.stopLoss, snap.symbol)}\n" +
+                                        "TP1: ${FormatUtils.formatPrice(p.takeProfit1, snap.symbol)} (${FormatUtils.formatRatio(p.calculatedRrTp1)})\n" +
+                                        "TP2: ${FormatUtils.formatPrice(p.takeProfit2, snap.symbol)} (${FormatUtils.formatRatio(p.calculatedRrTp2)})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = GoldAccent
+                                )
+                            }
                         }
                     }
                     if (snap.summaryExplanation.isNotBlank()) {

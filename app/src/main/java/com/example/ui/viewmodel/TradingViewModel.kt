@@ -1279,7 +1279,7 @@ class TradingViewModel(
         // The legacy drawingsGeneratedByKey2 flag is retained for stored-data compatibility only.
         val sanitizedOpenLatest = openLatestBySym
         val approvedCount = history.count { it.isApprovedAiSignal }
-        val rejectedCount = history.count { it.decision.isActionable && !it.safetyValidation.approved }
+        val rejectedCount = history.count { it.isAiGenerated && it.decision.isActionable && !it.safetyValidation.approved }
         _state.update { st ->
             st.copy(
                 aiSmcHistory = history,
@@ -1287,7 +1287,7 @@ class TradingViewModel(
                 openChartSnapshotsBySymbol = sanitizedOpenLatest,
                 aiSmcSnapshot = sanitizedOpenLatest[st.selectedSymbol.uppercase()],
                 autoMonitorStatus = st.autoMonitorStatus.copy(
-                    detectedSetupsCount = history.count { it.decision.isActionable },
+                    detectedSetupsCount = history.count { it.isAiGenerated && it.decision.isActionable },
                     approvedSignalsCount = approvedCount,
                     rejectedSetupsCount = rejectedCount
                 )
@@ -1408,7 +1408,6 @@ class TradingViewModel(
 
             for ((index, sym) in watched.withIndex()) {
                 if (!isActive) break
-                val cd = com.example.data.ai.AiCircuitBreaker.activeCooldown()
                 val inst = SupportedInstruments.bySymbol(sym)
                 val is24x7 = inst.assetClass == AssetClass.CRYPTO || inst.assetClass == AssetClass.DERIV
                 if (fxClosed && !is24x7) {
@@ -1428,7 +1427,12 @@ class TradingViewModel(
                     updatedAtMs = System.currentTimeMillis()
                 )
                 _state.update { st ->
-                    st.copy(autoMonitorStatus = st.autoMonitorStatus.copy(pairStatuses = pairMap.toMap()))
+                    st.copy(
+                        autoMonitorStatus = st.autoMonitorStatus.copy(
+                            geminiStatus = "Scanning ${index + 1}/${watched.size}: $sym",
+                            pairStatuses = pairMap.toMap()
+                        )
+                    )
                 }
 
                 val outcome = try {
@@ -1441,7 +1445,11 @@ class TradingViewModel(
                 } catch (ce: kotlinx.coroutines.CancellationException) {
                     throw ce
                 } catch (pairErr: Exception) {
-                    AiSingleOutcome.Failure(pairErr.localizedMessage ?: "Pair scan error")
+                    AiSingleOutcome.Failure(
+                        com.example.data.ai.SecretRedactor.sanitize(
+                            pairErr.localizedMessage ?: "Pair scan error"
+                        )
+                    )
                 }
 
                 val nowItem = System.currentTimeMillis()
@@ -1487,16 +1495,15 @@ class TradingViewModel(
                     is AiSingleOutcome.Failure -> {
                         errorCount++
                         lastErr = outcome.message
-                        val isCdNow = com.example.data.ai.AiCircuitBreaker.activeCooldown() != null
-                        if (isCdNow) trippedCooldown = true
+                        if (outcome.isCooldown) trippedCooldown = true
                         pairMap[sym] = com.example.data.model.WatchlistPairAiStatus(
                             symbol = sym,
-                            state = if (isCdNow) {
+                            state = if (outcome.isCooldown) {
                                 com.example.data.model.WatchlistPairScanState.COOLDOWN
                             } else {
                                 com.example.data.model.WatchlistPairScanState.ERROR
                             },
-                            detail = outcome.message.take(60),
+                            detail = outcome.message.take(180),
                             updatedAtMs = nowItem
                         )
                     }
@@ -1511,12 +1518,15 @@ class TradingViewModel(
             val hist = aiSignalStore?.loadHistory() ?: _state.value.aiSmcHistory
             val statusLabel = when {
                 analyzedCount > 0 -> "Scanned $analyzedCount ($approvedCount new)"
-                trippedCooldown || cdRem > 0L -> "Primary cooling down · backups unavailable (${cdRem}s)"
-                errorCount > 0 -> "Unavailable (not AI approved)"
+                trippedCooldown || cdRem > 0L -> "AI cooling down (${cdRem}s) · backups unavailable"
+                errorCount > 0 -> "AI unavailable ($errorCount failed)"
                 else -> "Up to date (awaiting close)"
             }
             _state.update { st ->
                 st.copy(
+                    aiSmcHistory = hist,
+                    aiSmcSnapshotsBySymbol = hist.groupBy { it.symbol.uppercase() }
+                        .mapValues { it.value.maxBy { s -> s.generatedAtMs } },
                     autoMonitorStatus = st.autoMonitorStatus.copy(
                         scanningNow = false,
                         monitoredSymbols = watched,
@@ -1524,9 +1534,9 @@ class TradingViewModel(
                         lastAnalysisTimeMs = if (analyzedCount > 0) doneMs else st.autoMonitorStatus.lastAnalysisTimeMs,
                         lastCompletedScanMs = doneMs,
                         cooldownRemainingSec = cdRem,
-                        detectedSetupsCount = hist.count { it.decision.isActionable },
+                        detectedSetupsCount = hist.count { it.isAiGenerated && it.decision.isActionable },
                         approvedSignalsCount = hist.count { it.isApprovedAiSignal },
-                        rejectedSetupsCount = hist.count { it.decision.isActionable && !it.safetyValidation.approved },
+                        rejectedSetupsCount = hist.count { it.isAiGenerated && it.decision.isActionable && !it.safetyValidation.approved },
                         lastError = lastErr ?: if (analyzedCount > 0) null else st.autoMonitorStatus.lastError,
                         pairStatuses = pairMap.toMap()
                     )
@@ -1538,7 +1548,7 @@ class TradingViewModel(
     private sealed class AiSingleOutcome {
         data class Skipped(val reason: String) : AiSingleOutcome()
         data class Success(val snapshot: AiSmcAnalysisSnapshot) : AiSingleOutcome()
-        data class Failure(val message: String) : AiSingleOutcome()
+        data class Failure(val message: String, val isCooldown: Boolean = false) : AiSingleOutcome()
     }
 
     private suspend fun executeThreeTfAiForSymbol(
@@ -1592,12 +1602,13 @@ class TradingViewModel(
 
         val recentFps = aiSignalStore?.getRecentApprovedFingerprints().orEmpty()
         var snapshot: AiSmcAnalysisSnapshot? = null
+        val failureReasons = mutableListOf<String>()
+        var sawCooldown = false
 
         // Priority 1: keyless Firebase Gemini, used only by AI Watchlist.
         val activeCd = com.example.data.ai.AiCircuitBreaker.activeCooldown(now)
-        if ((activeCd == null || ignoreCooldown) &&
-            WatchlistProviderRecycling.manager.canAttempt("firebase_gemini", now)
-        ) {
+        val firebaseState = WatchlistProviderRecycling.manager.state("firebase_gemini", now)
+        if ((activeCd == null || ignoreCooldown) && firebaseState.status == com.example.data.ai.AiProviderCooldownManager.Status.AVAILABLE) {
             val primaryRes = geminiSmcEngine.analyzeThreeTimeframes(
                 symbol = inst.symbol,
                 config = cfg,
@@ -1611,33 +1622,50 @@ class TradingViewModel(
                 nowMs = now,
                 ignoreCooldown = ignoreCooldown
             )
-            primaryRes.onFailure { WatchlistProviderRecycling.recordFailure("firebase_gemini", it) }
+            primaryRes.onFailure { err ->
+                WatchlistProviderRecycling.recordFailure("firebase_gemini", err)
+                val clean = com.example.data.ai.SecretRedactor.sanitize(err.message ?: err.javaClass.simpleName).take(140)
+                failureReasons += "Firebase Gemini: $clean"
+                if ("cooldown" in clean.lowercase()) sawCooldown = true
+            }
             val primaryCandidate = primaryRes.getOrNull()
             if (primaryCandidate != null && WatchlistProviderRecycling.isUsable(primaryCandidate)) {
                 WatchlistProviderRecycling.manager.recordSuccess("firebase_gemini")
-                primaryCandidate
+                snapshot = primaryCandidate
+            } else if (primaryCandidate != null) {
+                val reason = "Firebase Gemini: candidate failed final SMC safety validation."
+                WatchlistProviderRecycling.recordFailure("firebase_gemini", IllegalStateException(reason))
+                failureReasons += reason
+            }
+        } else {
+            sawCooldown = true
+            val remSec = if (activeCd != null && !ignoreCooldown) {
+                ((activeCd.untilMs - now) / 1000L).coerceAtLeast(1L)
             } else {
-                if (primaryCandidate != null) {
-                    WatchlistProviderRecycling.recordFailure(
-                        "firebase_gemini",
-                        IllegalStateException("Firebase Gemini candidate failed final SMC safety validation.")
-                    )
-                }
-                null
-            }.also { snapshot = it }
+                (firebaseState.remainingMs(now) / 1000L).coerceAtLeast(0L)
+            }
+            val reasonText = activeCd?.reason?.takeIf { !ignoreCooldown && it.isNotBlank() }
+                ?: firebaseState.reason.ifBlank { "Cooling down" }
+            val cdSuffix = if (remSec > 0L) " (${remSec}s)" else ""
+            failureReasons += "Firebase Gemini$cdSuffix: ${com.example.data.ai.SecretRedactor.sanitize(reasonText).take(110)}"
         }
 
-        // Priority 2 and 3: each Gemini API key completes analysis AND a separate
-        // candle-grounded drawings pass before its result can be accepted.
+        // Priority 2 and 3: Gemini backup keys #1 and #2.
+        // The optional chart-drawings pass is best-effort because open charts now use the coded SMC engine.
         val backupCandidates = listOfNotNull(
             geminiKeyStore?.load(GeminiJobRole.CHART_ANALYSIS)?.takeIf { it.apiKey.isNotBlank() }
-                ?.let { it to "gemini_api_1" },
+                ?.let { Triple(it, "gemini_api_1", "Gemini Backup #1") },
             geminiKeyStore?.load(GeminiJobRole.CHART_DRAWINGS)?.takeIf { it.apiKey.isNotBlank() }
-                ?.let { it to "gemini_api_2" }
+                ?.let { Triple(it, "gemini_api_2", "Gemini Backup #2") }
         )
         if (snapshot == null) {
-            for ((backup, providerId) in backupCandidates) {
-                if (!WatchlistProviderRecycling.manager.canAttempt(providerId, now)) continue
+            for ((backup, providerId, displayName) in backupCandidates) {
+                val pState = WatchlistProviderRecycling.manager.state(providerId, now)
+                if (pState.status != com.example.data.ai.AiProviderCooldownManager.Status.AVAILABLE) {
+                    if (pState.status == com.example.data.ai.AiProviderCooldownManager.Status.RETRY_LATER) sawCooldown = true
+                    failureReasons += "$displayName: ${pState.reason.ifBlank { pState.status.name }}"
+                    continue
+                }
                 val analysisResult = geminiDirectClient.analyzeWatchlistSignal(
                     apiKey = backup.apiKey,
                     modelId = backup.modelId,
@@ -1654,51 +1682,56 @@ class TradingViewModel(
                 )
                 val backupAnalysis = analysisResult.getOrNull()
                 if (backupAnalysis == null) {
-                    analysisResult.exceptionOrNull()?.let { WatchlistProviderRecycling.recordFailure(providerId, it) }
+                    analysisResult.exceptionOrNull()?.let { err ->
+                        WatchlistProviderRecycling.recordFailure(providerId, err)
+                        val clean = com.example.data.ai.SecretRedactor.sanitize(err.message ?: err.javaClass.simpleName, backup.apiKey).take(120)
+                        failureReasons += "$displayName: $clean"
+                    }
                     continue
                 }
-                val drawingResult = geminiDirectClient.generateChartDrawings(
+                val drawings = geminiDirectClient.generateChartDrawings(
                     apiKey = backup.apiKey,
                     modelId = backup.modelId,
                     analysisSnapshot = backupAnalysis,
                     dtfCandles = dtfCandles,
                     etfCandles = etfCandles,
                     cetfCandles = cetfCandles
-                )
-                val drawings = drawingResult.getOrNull()
-                if (drawings == null) {
-                    drawingResult.exceptionOrNull()?.let { WatchlistProviderRecycling.recordFailure(providerId, it) }
-                    continue
-                }
-                val merged = GeminiDirectClient.mergeAndValidateDrawingsIntoSnapshot(
-                    original = backupAnalysis,
-                    drawings = drawings,
-                    config = cfg,
-                    dtfCandles = dtfCandles,
-                    etfCandles = etfCandles,
-                    cetfCandles = cetfCandles,
-                    quote = _state.value.quotes[inst.symbol],
-                    recentApprovedFingerprints = recentFps,
-                    nowMs = now
-                ).copy(providerLabel = "AI Watchlist · ${if (providerId == "gemini_api_1") "Gemini Backup #1" else "Gemini Backup #2"}")
-                if (!WatchlistProviderRecycling.isUsable(merged)) {
-                    WatchlistProviderRecycling.recordFailure(
-                        providerId,
-                        IllegalStateException("Gemini backup candidate failed final SMC safety validation.")
+                ).getOrNull()
+                val candidate = if (drawings != null) {
+                    GeminiDirectClient.mergeAndValidateDrawingsIntoSnapshot(
+                        original = backupAnalysis,
+                        drawings = drawings,
+                        config = cfg,
+                        dtfCandles = dtfCandles,
+                        etfCandles = etfCandles,
+                        cetfCandles = cetfCandles,
+                        quote = _state.value.quotes[inst.symbol],
+                        recentApprovedFingerprints = recentFps,
+                        nowMs = now
+                    ).copy(providerLabel = "AI Watchlist · $displayName")
+                } else {
+                    backupAnalysis.copy(
+                        providerLabel = "AI Watchlist · $displayName",
+                        drawingsGeneratedByKey2 = false
                     )
+                }
+                if (!WatchlistProviderRecycling.isUsable(candidate)) {
+                    val reason = "$displayName: candidate failed final SMC safety validation."
+                    WatchlistProviderRecycling.recordFailure(providerId, IllegalStateException(reason))
+                    failureReasons += reason
                     continue
                 }
-                snapshot = merged
+                snapshot = candidate
                 WatchlistProviderRecycling.manager.recordSuccess(providerId)
                 break
             }
         }
 
-        // Priority 4: OpenAI performs the full three-timeframe analysis and returns
-        // its own candle-grounded annotations through the same strict parser.
-        if (snapshot == null) {
-            val openAi = openAiKeyStore?.load()
-            if (openAi != null && WatchlistProviderRecycling.manager.canAttempt("openai_watchlist", now)) {
+        // Priority 4: OpenAI performs the full three-timeframe analysis (optional drawings pass is best-effort).
+        val openAi = openAiKeyStore?.load()
+        if (snapshot == null && openAi != null) {
+            val openAiState = WatchlistProviderRecycling.manager.state("openai_watchlist", now)
+            if (openAiState.status == com.example.data.ai.AiProviderCooldownManager.Status.AVAILABLE) {
                 val openAiResult = geminiDirectClient.analyzeWatchlistSignalWithOpenAi(
                     apiKey = openAi.apiKey,
                     modelId = openAi.modelId,
@@ -1714,29 +1747,39 @@ class TradingViewModel(
                     nowMs = now
                 )
                 openAiResult.onSuccess { WatchlistProviderRecycling.manager.recordSuccess("openai_watchlist") }
-                    .onFailure { WatchlistProviderRecycling.recordFailure("openai_watchlist", it) }
+                    .onFailure { err ->
+                        WatchlistProviderRecycling.recordFailure("openai_watchlist", err)
+                        val clean = com.example.data.ai.SecretRedactor.sanitize(err.message ?: err.javaClass.simpleName, openAi.apiKey).take(120)
+                        failureReasons += "OpenAI: $clean"
+                    }
                 snapshot = openAiResult.getOrNull()
+            } else {
+                if (openAiState.status == com.example.data.ai.AiProviderCooldownManager.Status.RETRY_LATER) sawCooldown = true
+                failureReasons += "OpenAI: ${openAiState.reason.ifBlank { openAiState.status.name }}"
             }
         }
 
-        // If every Gemini provider fails, retain only a diagnostic WAIT/NO-TRADE result.
-        // It cannot authorize a signal or replace the Gemini analysis engine.
-        val finalSnap = snapshot ?: AlgorithmicSmcEngine.analyzeWatchlistConfirmation(
-            symbol = inst.symbol,
-            config = cfg,
-            dtfCandles = dtfCandles,
-            etfCandles = etfCandles,
-            cetfCandles = cetfCandles,
-            quote = _state.value.quotes[inst.symbol],
-            nowMs = now
-        )
-
-        // Algorithmic fallback is diagnostic only. Do not mark its candle as
-        // analyzed by Gemini, so the next scan can retry the AI providers.
-        if (finalSnap.isAiGenerated) {
-            aiCandleFingerprints[inst.symbol] = fp
-            aiSignalStore?.setLastCandleFingerprint(inst.symbol, fp)
+        // Never save non-AI diagnostic fallbacks into AI Signal History or report them as Success.
+        // Surface the actual sanitized failure chain so the user can fix App Check, quota, or backup keys.
+        val finalSnap = snapshot ?: run {
+            val unconfiguredBackups = buildList {
+                if (geminiKeyStore?.load(GeminiJobRole.CHART_ANALYSIS)?.apiKey.isNullOrBlank()) add("Gemini #1")
+                if (geminiKeyStore?.load(GeminiJobRole.CHART_DRAWINGS)?.apiKey.isNullOrBlank()) add("Gemini #2")
+                if (openAi == null) add("OpenAI")
+            }
+            if (unconfiguredBackups.isNotEmpty()) {
+                failureReasons += "No backup key set (${unconfiguredBackups.joinToString(", ")})"
+            }
+            val combinedReason = failureReasons.joinToString(" · ")
+                .ifBlank { "All AI Watchlist providers are unavailable." }
+            return AiSingleOutcome.Failure(
+                message = com.example.data.ai.SecretRedactor.sanitize(combinedReason),
+                isCooldown = sawCooldown && backupCandidates.isEmpty() && openAi == null
+            )
         }
+
+        aiCandleFingerprints[inst.symbol] = fp
+        aiSignalStore?.setLastCandleFingerprint(inst.symbol, fp)
         aiSignalStore?.saveSnapshot(finalSnap)
         val plan = finalSnap.signalPlan
         if (finalSnap.isApprovedAiSignal && plan != null) {

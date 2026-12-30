@@ -143,7 +143,8 @@ object AlgorithmicSmcEngine {
         etfCandles: List<Candle>,
         cetfCandles: List<Candle>,
         quote: MarketQuote? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        failureReason: String? = null
     ): AiSmcAnalysisSnapshot {
         val dtfClosed = dtfCandles.filter { it.closed }.ifEmpty { dtfCandles.dropLast(1) }
         val etfClosed = etfCandles.filter { it.closed }.ifEmpty { etfCandles.dropLast(1) }
@@ -164,84 +165,33 @@ object AlgorithmicSmcEngine {
             else -> false
         }
 
-        val decision = when {
-            dtfEtfAligned && cetfConfirmed && dtfBias == MarketBias.BULLISH -> AiDecision.BUY
-            dtfEtfAligned && cetfConfirmed && dtfBias == MarketBias.BEARISH -> AiDecision.SELL
-            dtfEtfAligned -> AiDecision.WAIT
-            else -> AiDecision.WAIT
+        val diagnosticDirection = when {
+            dtfEtfAligned && cetfConfirmed && dtfBias == MarketBias.BULLISH -> "BUY candidate"
+            dtfEtfAligned && cetfConfirmed && dtfBias == MarketBias.BEARISH -> "SELL candidate"
+            else -> null
         }
 
         val dtfAnnotations = buildAnnotations(TimeframeRole.DTF, config.directionTf.code, dtfSmc, dtfClosed)
         val etfAnnotations = buildAnnotations(TimeframeRole.ETF, config.middleTf.code, etfSmc, etfClosed)
         val cetfAnnotations = buildAnnotations(TimeframeRole.CETF, config.entryTf.code, cetfSmc, cetfClosed)
 
-        val currentPrice = quote?.price ?: cetfClosed.lastOrNull()?.close ?: 1.0
+        val reasonText = failureReason?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "AI watchlist providers are unavailable; deterministic fallback is diagnostic-only and cannot authorize a trade alert."
 
-        val tradePlan: AiSignalPlan? = if (decision.isActionable) {
-            val isBuy = decision == AiDecision.BUY
-            val atr = max(cetfSmc.atrValue, currentPrice * 0.0012)
-            val entryMid = currentPrice
-            val swingLevel = if (isBuy) {
-                cetfSmc.externalSwings.filter { it.type == SwingType.LOW }.lastOrNull()?.price
-                    ?: cetfSmc.orderBlocks.filter { it.direction == MarketBias.BULLISH }.lastOrNull()?.lower
-                    ?: (entryMid - atr * 1.5)
-            } else {
-                cetfSmc.externalSwings.filter { it.type == SwingType.HIGH }.lastOrNull()?.price
-                    ?: cetfSmc.orderBlocks.filter { it.direction == MarketBias.BEARISH }.lastOrNull()?.upper
-                    ?: (entryMid + atr * 1.5)
-            }
-
-            val rawRisk = abs(entryMid - swingLevel)
-            val risk = max(rawRisk, atr * 1.2)
-            val sl = if (isBuy) entryMid - risk else entryMid + risk
-            val tp1 = if (isBuy) entryMid + (risk * 2.0) else entryMid - (risk * 2.0)
-            val tp2 = if (isBuy) entryMid + (risk * 3.5) else entryMid - (risk * 3.5)
-
-            AiSignalPlan(
-                symbol = symbol.uppercase(),
-                direction = decision,
-                entryLow = if (isBuy) entryMid - (atr * 0.25) else entryMid,
-                entryHigh = if (isBuy) entryMid else entryMid + (atr * 0.25),
-                entryMid = entryMid,
-                stopLoss = sl,
-                takeProfit1 = tp1,
-                takeProfit2 = tp2,
-                calculatedRrTp1 = 2.0,
-                calculatedRrTp2 = 3.5,
-                invalidationCondition = if (isBuy) {
-                    "Candle close below ${FormatUtils.formatPrice(sl, symbol)}"
-                } else {
-                    "Candle close above ${FormatUtils.formatPrice(sl, symbol)}"
-                },
-                supportingEvidence = listOf(
-                    "DTF (${config.directionTf.code}) ${dtfBias.label} trend confirmed",
-                    "ETF (${config.middleTf.code}) ${etfBias.label} setup aligned",
-                    "CETF (${config.entryTf.code}) ${decision.label} confirmation trigger"
-                ),
-                conflictingEvidence = emptyList(),
-                missingConfirmations = emptyList(),
-                confidence = "High",
-                explanation = "Confirmed ${decision.label} setup: DTF (${config.directionTf.code}) and ETF (${config.middleTf.code}) aligned, confirmed by CETF (${config.entryTf.code})."
-            )
-        } else null
-
-        val hasDiagnosticCandidate = decision.isActionable && tradePlan != null
-        // A deterministic setup is never an approved AI trade. Gemini must make
-        // the decision before the signal can enter the approved lifecycle.
+        // A deterministic setup is never an approved AI trade and never exposes
+        // executable Entry/SL/TP levels. AI confirmation is mandatory before alerting.
         val safetyResult = SafetyValidationResult(
             approved = false,
             checks = listOf(
-                SafetyCheckItem("Gemini AI authorization", false, "Algorithmic fallback is diagnostic-only and cannot authorize trade alerts."),
+                SafetyCheckItem("AI authorization", false, reasonText),
                 SafetyCheckItem("DTF Directional Bias", true, "${config.directionTf.code}: ${dtfBias.label}"),
                 SafetyCheckItem("ETF Bias Alignment", dtfEtfAligned, "${config.middleTf.code}: ${etfBias.label}"),
                 SafetyCheckItem("CETF Confirmation", cetfConfirmed, "${config.entryTf.code}: ${cetfBias.label}"),
-                SafetyCheckItem("Risk-to-Reward Ratio", hasDiagnosticCandidate, "Diagnostic estimate only; not an approved trade plan.")
+                SafetyCheckItem("Trade Plan", false, "No trade plan issued until an AI provider approves the setup.")
             ),
-            rejectionReasons = listOf(
-                "Gemini AI analysis unavailable; deterministic fallback is diagnostic-only and cannot authorize a trade alert."
-            ),
-            calculatedRrTp1 = tradePlan?.calculatedRrTp1,
-            calculatedRrTp2 = tradePlan?.calculatedRrTp2
+            rejectionReasons = listOf(reasonText),
+            calculatedRrTp1 = null,
+            calculatedRrTp2 = null
         )
 
         return AiSmcAnalysisSnapshot(
@@ -258,20 +208,20 @@ object AlgorithmicSmcEngine {
             dtf = AiTimeframeAnalysis(TimeframeRole.DTF, config.directionTf.code, dtfBias, dtfSmc.summaryExplanation, listOf(dtfSmc.swingSequenceSummary), dtfAnnotations),
             etf = AiTimeframeAnalysis(TimeframeRole.ETF, config.middleTf.code, etfBias, etfSmc.summaryExplanation, listOf(etfSmc.swingSequenceSummary), etfAnnotations),
             cetf = AiTimeframeAnalysis(TimeframeRole.CETF, config.entryTf.code, cetfBias, cetfSmc.summaryExplanation, listOf(cetfSmc.swingSequenceSummary), cetfAnnotations),
-            decision = decision,
-            confidence = if (hasDiagnosticCandidate) "Diagnostic only" else "Low",
-            summaryExplanation = if (hasDiagnosticCandidate) {
-                "Algorithmic diagnostic candidate for $symbol: DTF ${dtfBias.label} -> ETF ${etfBias.label} -> CETF confirmation. Gemini AI approval is still required; no trade alert is authorized."
+            decision = AiDecision.WAIT,
+            confidence = if (diagnosticDirection != null) "Diagnostic only" else "Low",
+            summaryExplanation = if (diagnosticDirection != null) {
+                "Coded SMC detected a $diagnosticDirection for $symbol (DTF ${dtfBias.label} -> ETF ${etfBias.label} -> CETF aligned), but AI confirmation is unavailable: $reasonText"
             } else if (dtfEtfAligned) {
-                "DTF and ETF aligned (${dtfBias.label}). Monitoring CETF (${config.entryTf.code}); Gemini AI approval is still required."
+                "DTF and ETF aligned (${dtfBias.label}). Monitoring CETF (${config.entryTf.code}); AI confirmation is currently unavailable."
             } else {
-                "Conflicting timeframes: DTF is ${dtfBias.label} while ETF is ${etfBias.label}. Gemini AI approval is still required."
+                "Conflicting timeframes: DTF is ${dtfBias.label} while ETF is ${etfBias.label}. AI confirmation is currently unavailable."
             },
             supportingEvidence = listOf("DTF structure: ${dtfSmc.swingSequenceSummary}", "ETF structure: ${etfSmc.swingSequenceSummary}"),
             conflictingEvidence = if (!dtfEtfAligned) listOf("DTF (${dtfBias.label}) conflicts with ETF (${etfBias.label})") else emptyList(),
-            missingConfirmations = if (hasDiagnosticCandidate) listOf("Gemini AI authorization") else listOf("CETF confirmation trigger", "Gemini AI authorization"),
-            invalidatingConditions = tradePlan?.invalidationCondition?.let { listOf(it) } ?: listOf("Structure break against direction"),
-            signalPlan = tradePlan,
+            missingConfirmations = if (diagnosticDirection != null) listOf("AI authorization") else listOf("CETF confirmation trigger", "AI authorization"),
+            invalidatingConditions = listOf("Structure break against direction"),
+            signalPlan = null,
             safetyValidation = safetyResult,
             lifecycleStatus = AiSignalLifecycleStatus.REJECTED,
             drawingsGeneratedByKey2 = false

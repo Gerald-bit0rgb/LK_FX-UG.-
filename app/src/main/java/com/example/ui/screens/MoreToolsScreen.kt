@@ -62,7 +62,7 @@ enum class MoreTool(val title: String, val subtitle: String, val icon: ImageVect
     SESSIONS("Trading Sessions & Killzones", "DST-accurate sessions, ICT killzones & OHLC levels", Icons.Outlined.Schedule, GoldAccent),
     CALENDAR("Economic Calendar & News", "High-impact macro schedule & verified ECB RSS headlines", Icons.Outlined.CalendarMonth, CyanInfo),
     ALERTS("Price Alerts & Notifications", "Active crossing alerts & notification centre", Icons.Outlined.NotificationsActive, GoldAccent),
-    AI_PROVIDERS("AI Providers", "3-Gemini setup: Watchlist, Chart Analysis & Drawings", Icons.Outlined.AutoAwesome, VioletAi),
+    AI_PROVIDERS("AI Providers", "Watchlist AI failover: Firebase Gemini, Backup #1/#2 & OpenAI", Icons.Outlined.AutoAwesome, VioletAi),
     SETTINGS("Settings & Account", "Timezone, SMC engine rules, profile & account", Icons.Outlined.Settings, TextSecondary)
 }
 

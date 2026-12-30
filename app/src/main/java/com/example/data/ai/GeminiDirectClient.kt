@@ -269,19 +269,25 @@ class GeminiDirectClient(
                 deterministicComparison = deterministicComparison, nowMs = nowMs
             )
         }.getOrElse { return@withContext Result.failure(IllegalStateException(SecretRedactor.sanitize(it.message, key))) }
-        val drawings = generateOpenAiChartDrawings(key, modelId, parsed, d, e, lower)
-            .getOrElse { return@withContext Result.failure(it) }
-        val finalSnapshot = mergeAndValidateDrawingsIntoSnapshot(
-            original = parsed,
-            drawings = drawings,
-            config = config,
-            dtfCandles = d,
-            etfCandles = e,
-            cetfCandles = lower,
-            quote = quote,
-            recentApprovedFingerprints = recentApprovedFingerprints,
-            nowMs = nowMs
-        ).copy(providerLabel = "OpenAI Watchlist Backup #3")
+        val drawings = generateOpenAiChartDrawings(key, modelId, parsed, d, e, lower).getOrNull()
+        val finalSnapshot = if (drawings != null) {
+            mergeAndValidateDrawingsIntoSnapshot(
+                original = parsed,
+                drawings = drawings,
+                config = config,
+                dtfCandles = d,
+                etfCandles = e,
+                cetfCandles = lower,
+                quote = quote,
+                recentApprovedFingerprints = recentApprovedFingerprints,
+                nowMs = nowMs
+            ).copy(providerLabel = "OpenAI Watchlist Backup #3")
+        } else {
+            parsed.copy(
+                providerLabel = "OpenAI Watchlist Backup #3",
+                drawingsGeneratedByKey2 = false
+            )
+        }
         if (!WatchlistProviderRecycling.isUsable(finalSnapshot)) {
             return@withContext Result.failure(
                 IllegalStateException("OpenAI Watchlist candidate failed final SMC safety validation.")
