@@ -433,9 +433,9 @@ class MarketMonitorService : Service() {
             async {
                 semaphore.withPermit {
                     try {
-                        val dtf = marketService.fetchCandles(inst, cfg.directionTf, 200).getOrNull()
+                        val dtf = marketService.fetchCandles(inst, cfg.directionTf, 250).getOrNull()
                             ?: return@withPermit null
-                        val etf = marketService.fetchCandles(inst, cfg.middleTf, 200).getOrNull()
+                        val etf = marketService.fetchCandles(inst, cfg.middleTf, 250).getOrNull()
                             ?: return@withPermit null
                         val dtfClosed = dtf.filter { it.closed }.ifEmpty { dtf.dropLast(1) }
                         val etfClosed = etf.filter { it.closed }.ifEmpty { etf.dropLast(1) }

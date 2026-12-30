@@ -23,6 +23,7 @@ import com.example.data.model.SetupStatus
 import com.example.data.model.SignalDecision
 import com.example.data.model.SignalLifecycleStatus
 import com.example.data.model.SmcAnalysisResult
+import com.example.data.model.SmcConfig
 import com.example.data.model.SpreadGuardConfig
 import com.example.data.model.StructureEvent
 import com.example.data.model.StructureEventType
@@ -31,6 +32,7 @@ import com.example.data.model.Timeframe
 import com.example.domain.engine.MtfEngine
 import com.example.domain.engine.SignalSafetyValidator
 import com.example.domain.engine.SmcDecisionEngine
+import com.example.domain.engine.SmcEngine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -1135,5 +1137,234 @@ class SmcDecisionEngineTest {
         assertEquals(custom.defaultCustomSpread, reloaded.defaultCustomSpread, 0.00001)
         assertEquals(0.00005, reloaded.customSpreadBySymbol["EURUSD"] ?: 0.0, 0.000001)
         assertEquals(0.25, reloaded.customSpreadBySymbol["XAUUSD"] ?: 0.0, 0.001)
+    }
+
+    @Test
+    fun `DTF bearish PD array in DTF Premium but ETF Discount is rejected for SELL`() {
+        // DTF range [1.07000 .. 1.08400] -> DTF EQ = 1.07700 (so [1.07850 .. 1.08050] is DTF Premium)
+        // ETF range [1.07500 .. 1.08700] -> ETF EQ = 1.08100 (so [1.07850 .. 1.08050] is ETF Discount!)
+        val dtfRange = PremiumDiscountRange(
+            swingHigh = 1.08400,
+            swingLow = 1.07000,
+            highTimeMs = baseNowMs - 48 * 3_600_000L,
+            lowTimeMs = baseNowMs - 12 * 3_600_000L,
+            currentPrice = 1.07950,
+            tier = StructureTier.EXTERNAL
+        )
+        val dtfBearObInEtfDiscount = makeHtfBearOb(tf = "H4").copy(
+            id = "dtf_ob_bear_wrong_etf_zone",
+            lower = 1.07850,
+            upper = 1.08050
+        )
+        val dtfSmc = makeSmcResult(
+            "EURUSD", "H4", MarketBias.BEARISH,
+            obs = listOf(dtfBearObInEtfDiscount),
+            premiumDiscount = dtfRange
+        )
+        val etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BEARISH, premiumDiscount = defaultEtfRange)
+
+        val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
+        val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        val cetfCandles = buildClosedCandles(
+            35,
+            basePrice = 1.07950,
+            highOverride = { if (it == 33) 1.08000 else 1.07970 },
+            lowOverride = { if (it == 33) 1.07880 else 1.07930 },
+            closeOverride = { if (it == 33) 1.07900 else 1.07940 }
+        )
+        val mssEvent = makeEvent(
+            id = "mss_sell_dtf_wrong_zone",
+            type = StructureEventType.MSS,
+            dir = MarketBias.BEARISH,
+            level = 1.07920,
+            breakPx = 1.07900,
+            idx = 33,
+            ts = cetfCandles[33].openTimeMs
+        )
+        val cetfSmc = makeSmcResult("EURUSD", "M15", MarketBias.BEARISH, events = listOf(mssEvent))
+
+        val extracted = SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc)
+        assertTrue(
+            "DTF array in ETF Discount must not qualify for SELL",
+            extracted.isEmpty()
+        )
+
+        val snap = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            dtfSmc = dtfSmc,
+            etfSmc = etfSmc,
+            cetfSmc = cetfSmc,
+            quote = liveQuote(price = 1.07940),
+            nowMs = baseNowMs
+        )
+        assertFalse("SELL must not approve when DTF array is in ETF Discount", snap.isApprovedSignal)
+        assertTrue(
+            "Should explain ETF Discount rejection: ${snap.rejectionReasons}",
+            snap.rejectionReasons.any { it.contains("Discount", ignoreCase = true) }
+        )
+    }
+
+    @Test
+    fun `SELL setup with CETF confirmation inside ETF Premium OB is rejected if live price is in ETF Discount`() {
+        val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
+        val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        // ETF range [1.07500 .. 1.08700], eq = 1.08100; Bearish OB [1.08150 .. 1.08350] is strictly in ETF Premium.
+        // Bar 30 confirms MSS inside the OB, then price drops to 1.07920 (ETF Discount < 1.08100) by bar 34.
+        val cetfCandles = buildClosedCandles(
+            35,
+            basePrice = 1.07950,
+            highOverride = { if (it == 30) 1.08240 else 1.07980 },
+            lowOverride = { if (it == 30) 1.08060 else 1.07900 },
+            closeOverride = { if (it == 30) 1.08080 else 1.07920 }
+        )
+        val dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BEARISH)
+        val etfSmc = makeSmcResult(
+            "EURUSD", "H1", MarketBias.BEARISH,
+            obs = listOf(makeHtfBearOb("H1")),
+            premiumDiscount = defaultEtfRange
+        )
+        val mssEvent = makeEvent(
+            id = "mss_sell_price_now_discount",
+            type = StructureEventType.MSS,
+            dir = MarketBias.BEARISH,
+            level = 1.08110,
+            breakPx = 1.08080,
+            idx = 30,
+            ts = cetfCandles[30].openTimeMs
+        )
+        val cetfSmc = makeSmcResult(
+            "EURUSD", "M15", MarketBias.BEARISH,
+            events = listOf(mssEvent),
+            currentPrice = 1.07920
+        )
+
+        val snap = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            dtfSmc = dtfSmc,
+            etfSmc = etfSmc,
+            cetfSmc = cetfSmc,
+            quote = liveQuote(price = 1.07920),
+            nowMs = baseNowMs
+        )
+
+        assertFalse("SELL must be rejected when current price/quote is in ETF Discount", snap.isApprovedSignal)
+        assertTrue(
+            "Rejection should mention ETF Discount: ${snap.rejectionReasons}",
+            snap.rejectionReasons.any { it.contains("Discount", ignoreCase = true) }
+        )
+    }
+
+    @Test
+    fun `BUY setup with CETF confirmation inside ETF Discount OB is rejected if live price is in ETF Premium`() {
+        val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
+        val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        // ETF range [1.07500 .. 1.08700], eq = 1.08100; Bullish OB [1.07850 .. 1.08050] is strictly in ETF Discount.
+        // Bar 30 confirms CHoCH inside OB, then price rallies above 1.08100 to 1.08280 (ETF Premium).
+        val cetfCandles = buildClosedCandles(
+            35,
+            basePrice = 1.08250,
+            lowOverride = { if (it == 30) 1.07960 else 1.08220 },
+            highOverride = { if (it == 30) 1.08120 else 1.08290 },
+            closeOverride = { if (it == 30) 1.08110 else 1.08280 }
+        )
+        val dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH)
+        val etfSmc = makeSmcResult(
+            "EURUSD", "H1", MarketBias.BULLISH,
+            obs = listOf(makeHtfBullOb("H1")),
+            premiumDiscount = defaultEtfRange
+        )
+        val chochEvent = makeEvent(
+            id = "choch_buy_price_now_premium",
+            type = StructureEventType.CHOCH,
+            dir = MarketBias.BULLISH,
+            level = 1.08050,
+            breakPx = 1.08110,
+            idx = 30,
+            ts = cetfCandles[30].openTimeMs
+        )
+        val cetfSmc = makeSmcResult(
+            "EURUSD", "M15", MarketBias.BULLISH,
+            events = listOf(chochEvent),
+            currentPrice = 1.08280
+        )
+
+        val snap = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            dtfSmc = dtfSmc,
+            etfSmc = etfSmc,
+            cetfSmc = cetfSmc,
+            quote = liveQuote(price = 1.08280),
+            nowMs = baseNowMs
+        )
+
+        assertFalse("BUY must be rejected when current price/quote is in ETF Premium", snap.isApprovedSignal)
+        assertTrue(
+            "Rejection should mention ETF Premium: ${snap.rejectionReasons}",
+            snap.rejectionReasons.any { it.contains("Premium", ignoreCase = true) }
+        )
+    }
+
+    @Test
+    fun `computeActiveDealingRange anchors bearish swingHigh to highest leg peak instead of trailing minor pivot`() {
+        val stepMs = 3_600_000L
+        val startMs = baseNowMs - 60 * stepMs
+        // With external L=3, R=3:
+        // 0..10: rise to 1.0850 (idx 7) -> Swing High
+        // 11..15: drop to 1.0810 (idx 12) -> Swing Low
+        // 16..20: rally to 1.0880 (idx 18) -> HH
+        // 21..25: sell-off to 1.0800 (idx 24) -> Swing Low (breaks 1.0810)
+        // 26..32: major Lower High pullback to 1.0860 at idx 29 (confirmed at idx 32)
+        // 33..38: minor pause bounce to 1.0818 at idx 35 (confirmed at idx 38, lower than 1.0860)
+        // 39..45: bearish BOS breaks 1.0800 down to 1.0772
+        val closes = listOf(
+            1.0810, 1.0815, 1.0820, 1.0826, 1.0832, 1.0838, 1.0844, 1.0850, 1.0845, 1.0835,
+            1.0825, 1.0815, 1.0810, 1.0818, 1.0830, 1.0845, 1.0860, 1.0872, 1.0880, 1.0865,
+            1.0848, 1.0832, 1.0818, 1.0808, 1.0800, 1.0812, 1.0826, 1.0840, 1.0852, 1.0860,
+            1.0845, 1.0828, 1.0812, 1.0808, 1.0813, 1.0818, 1.0812, 1.0806, 1.0802, 1.0792,
+            1.0782, 1.0776, 1.0772, 1.0775, 1.0778
+        )
+        val candles = closes.mapIndexed { i, c ->
+            val openMs = startMs + i * stepMs
+            val prev = if (i == 0) c - 0.0002 else closes[i - 1]
+            val h = maxOf(prev, c) + if (i == 18 || i == 29) 0.0001 else 0.00004
+            val l = minOf(prev, c) - if (i == 24) 0.0001 else 0.00004
+            Candle(
+                openTimeMs = openMs,
+                closeTimeMs = openMs + stepMs - 1L,
+                open = prev,
+                high = h,
+                low = l,
+                close = c,
+                volume = 100.0,
+                closed = true
+            )
+        }
+
+        val res = SmcEngine.analyze(
+            symbol = "EURUSD",
+            timeframe = "H1",
+            allCandles = candles,
+            config = SmcConfig(externalLeftBars = 3, externalRightBars = 3, internalLeftBars = 2, internalRightBars = 2),
+            nowMs = baseNowMs
+        )
+
+        val pd = res.premiumDiscount
+        assertNotNull("Expected valid bearish ETF dealing range", pd)
+        assertTrue(
+            "Bearish ETF dealing range swingHigh (${pd!!.swingHigh}) should anchor at peak 1.0860, not trailing minor pivot 1.0818",
+            pd.swingHigh >= 1.08580
+        )
     }
 }

@@ -141,7 +141,7 @@ object SignalSafetyValidator {
             blocking = true
         )
 
-        // 6. ETF Dealing Range & PD-Array Location (Discount for BUY, Premium for SELL)
+        // 6. ETF Dealing Range, PD-Array Location & Current Price Zone (Discount for BUY, Premium for SELL)
         val expectedZone = if (decision == SignalDecision.BUY) {
             com.example.data.model.PdArrayZoneClass.DISCOUNT
         } else {
@@ -149,14 +149,27 @@ object SignalSafetyValidator {
         }
         val etfRangeValid = SmcDecisionEngine.isValidDealingRange(etfDealingRange)
         val pdRef = htfPdInteraction?.pdArray
-        val pdZoneOk = etfRangeValid && pdRef != null && pdRef.isHigherTimeframe && pdRef.direction == expectedBias && run {
-            val effectiveClass = if (pdRef.sourceRole == com.example.data.model.TimeframeRole.ETF) {
-                SmcDecisionEngine.classifyPdArrayZone(pdRef.lower, pdRef.upper, etfDealingRange)
-            } else {
-                pdRef.zoneClassification
-            }
-            effectiveClass == expectedZone
-        }
+        val pdZoneAgainstEtf = if (etfRangeValid && pdRef != null) {
+            SmcDecisionEngine.classifyPdArrayZone(pdRef.lower, pdRef.upper, etfDealingRange)
+        } else null
+        val pdZoneOk = etfRangeValid && pdRef != null && pdRef.isHigherTimeframe && pdRef.direction == expectedBias &&
+            pdZoneAgainstEtf == expectedZone && pdRef.zoneClassification == expectedZone
+
+        val entryZoneOk = if (etfRangeValid && entryLow != null && entryHigh != null) {
+            SmcDecisionEngine.classifyPdArrayZone(entryLow, entryHigh, etfDealingRange) == expectedZone
+        } else true
+
+        val latestCetfClose = cetfCandles.filter { it.closed }.lastOrNull()?.close
+        val latestCetfZone = if (etfRangeValid && latestCetfClose != null) {
+            SmcDecisionEngine.classifyPriceZone(latestCetfClose, etfDealingRange)
+        } else null
+        val liveQuotePx = quote?.price?.takeIf { it.isFinite() && it > 0.0 }
+        val liveQuoteZone = if (etfRangeValid && liveQuotePx != null) {
+            SmcDecisionEngine.classifyPriceZone(liveQuotePx, etfDealingRange)
+        } else null
+        val latestPriceOk = (latestCetfZone == null || latestCetfZone == expectedZone) &&
+            (liveQuoteZone == null || liveQuoteZone == expectedZone)
+
         val confirmCandleIdx = confirmationBreakCandleIndex ?: htfPdInteraction?.candleIndex
         val confirmCandle = confirmCandleIdx?.let { cetfCandles.getOrNull(it) }
         val confirmInsidePd = pdRef != null &&
@@ -169,14 +182,21 @@ object SignalSafetyValidator {
 
         checks += SafetyCheckItem(
             name = "ETF P/D Rule & HTF PD-Array",
-            passed = pdZoneOk && confirmInsidePd,
+            passed = pdZoneOk && entryZoneOk && latestPriceOk && confirmInsidePd,
             detail = when {
                 !etfRangeValid ->
                     "Missing or invalid ETF (${config.middleTf.code}) dealing range for 50% equilibrium."
                 pdRef == null || !pdRef.isHigherTimeframe || pdRef.direction != expectedBias ->
                     "No valid DTF/ETF PD array interaction. CETF-local PD arrays alone do not qualify."
                 !pdZoneOk ->
-                    "Rejected: ${pdRef.sourceRole.code} ${pdRef.type.label} (${pdRef.zoneClassification?.label ?: "Unclassified"}) violates ETF ${expectedZone.label} rule."
+                    "Rejected: ${pdRef.sourceRole.code} ${pdRef.type.label} (${pdZoneAgainstEtf?.label ?: pdRef.zoneClassification?.label ?: "Unclassified"}) violates ETF ${expectedZone.label} rule (EQ ${FormatUtils.formatPrice(etfDealingRange!!.equilibrium, symbol)})."
+                !entryZoneOk ->
+                    "Rejected: Trade entry zone violates ETF ${expectedZone.label} rule (EQ ${FormatUtils.formatPrice(etfDealingRange!!.equilibrium, symbol)})."
+                !latestPriceOk -> {
+                    val offendingPx = if (liveQuoteZone != null && liveQuoteZone != expectedZone) liveQuotePx!! else latestCetfClose!!
+                    val offendingZone = if (liveQuoteZone != null && liveQuoteZone != expectedZone) liveQuoteZone else latestCetfZone
+                    "Rejected: Current price (${FormatUtils.formatPrice(offendingPx, symbol)}) is in ETF ${offendingZone?.label ?: "invalid"} (50% EQ ${FormatUtils.formatPrice(etfDealingRange!!.equilibrium, symbol)}); ${decision.label} requires price in ETF ${expectedZone.label}."
+                }
                 !confirmInsidePd ->
                     "Rejected: CETF confirmation candle did not occur inside qualifying ${pdRef.sourceRole.code} ${pdRef.type.label}."
                 else ->

@@ -98,6 +98,29 @@ object SmcDecisionEngine {
         }
     }
 
+    /**
+     * Classifies a single price point strictly against the supplied dealing range's 50% equilibrium.
+     * - Strictly below eq => DISCOUNT
+     * - Strictly above eq => PREMIUM
+     * - At/near 50% equilibrium => EQUILIBRIUM (rejected)
+     */
+    fun classifyPriceZone(
+        price: Double,
+        dealingRange: PremiumDiscountRange?
+    ): PdArrayZoneClass? {
+        if (!isValidDealingRange(dealingRange)) return null
+        val range = dealingRange!!
+        if (!price.isFinite() || price <= 0.0) return null
+        val eq = range.equilibrium
+        val span = range.swingHigh - range.swingLow
+        val eps = maxOf(span * 1e-6, 1e-9)
+        return when {
+            price < eq - eps -> PdArrayZoneClass.DISCOUNT
+            price > eq + eps -> PdArrayZoneClass.PREMIUM
+            else -> PdArrayZoneClass.EQUILIBRIUM
+        }
+    }
+
     fun buildCandleCloseFingerprint(
         symbol: String,
         config: MtfConfig,
@@ -140,108 +163,82 @@ object SmcDecisionEngine {
             PdArrayZoneClass.PREMIUM
         }
         val etfRange = etfSmc.premiumDiscount?.takeIf(::isValidDealingRange)
+            ?: return PdExtractionResult(emptyList(), emptyList())
         val dtfRange = dtfSmc.premiumDiscount?.takeIf(::isValidDealingRange)
-
-        val rawCandidates = mutableListOf<HtfPdArrayRef>()
-
-        fun collectRaw(role: TimeframeRole, smc: SmcAnalysisResult, rangeForRole: PremiumDiscountRange?) {
-            val zoneCalc: (Double, Double) -> PdArrayZoneClass? = { lo, hi ->
-                classifyPdArrayZone(lo, hi, rangeForRole)
-            }
-            smc.activeOrderBlocks.filter { it.direction == direction }.forEach { ob ->
-                val lo = minOf(ob.lower, ob.upper)
-                val hi = maxOf(ob.lower, ob.upper)
-                rawCandidates += HtfPdArrayRef(
-                    id = "${role.code}_${ob.id}",
-                    type = PdArrayType.ORDER_BLOCK,
-                    sourceRole = role,
-                    timeframe = smc.timeframe,
-                    direction = direction,
-                    lower = lo,
-                    upper = hi,
-                    timestampMs = ob.timestampMs,
-                    mitigation = ob.mitigation,
-                    zoneClassification = zoneCalc(lo, hi),
-                    etfEquilibrium = rangeForRole?.equilibrium,
-                    etfSwingHigh = rangeForRole?.swingHigh,
-                    etfSwingLow = rangeForRole?.swingLow
-                )
-            }
-            smc.unmitigatedFvgs.filter { it.direction == direction }.forEach { fvg ->
-                val lo = minOf(fvg.lower, fvg.upper)
-                val hi = maxOf(fvg.lower, fvg.upper)
-                rawCandidates += HtfPdArrayRef(
-                    id = "${role.code}_${fvg.id}",
-                    type = if (fvg.isInversion) PdArrayType.INVERSION_FVG else PdArrayType.FVG,
-                    sourceRole = role,
-                    timeframe = smc.timeframe,
-                    direction = direction,
-                    lower = lo,
-                    upper = hi,
-                    timestampMs = fvg.timestampMs,
-                    mitigation = fvg.mitigation,
-                    zoneClassification = zoneCalc(lo, hi),
-                    etfEquilibrium = rangeForRole?.equilibrium,
-                    etfSwingHigh = rangeForRole?.swingHigh,
-                    etfSwingLow = rangeForRole?.swingLow
-                )
-            }
-            smc.activeBreakerBlocks.filter { it.direction == direction }.forEach { bb ->
-                val lo = minOf(bb.lower, bb.upper)
-                val hi = maxOf(bb.lower, bb.upper)
-                rawCandidates += HtfPdArrayRef(
-                    id = "${role.code}_${bb.id}",
-                    type = PdArrayType.BREAKER_BLOCK,
-                    sourceRole = role,
-                    timeframe = smc.timeframe,
-                    direction = direction,
-                    lower = lo,
-                    upper = hi,
-                    timestampMs = bb.timestampMs,
-                    mitigation = bb.mitigation,
-                    zoneClassification = zoneCalc(lo, hi),
-                    etfEquilibrium = rangeForRole?.equilibrium,
-                    etfSwingHigh = rangeForRole?.swingHigh,
-                    etfSwingLow = rangeForRole?.swingLow
-                )
-            }
-            smc.activeRejectionBlocks.filter { it.direction == direction }.forEach { rb ->
-                val lo = minOf(rb.lower, rb.upper)
-                val hi = maxOf(rb.lower, rb.upper)
-                rawCandidates += HtfPdArrayRef(
-                    id = "${role.code}_${rb.id}",
-                    type = PdArrayType.REJECTION_BLOCK,
-                    sourceRole = role,
-                    timeframe = smc.timeframe,
-                    direction = direction,
-                    lower = lo,
-                    upper = hi,
-                    timestampMs = rb.timestampMs,
-                    mitigation = rb.mitigation,
-                    zoneClassification = zoneCalc(lo, hi),
-                    etfEquilibrium = rangeForRole?.equilibrium,
-                    etfSwingHigh = rangeForRole?.swingHigh,
-                    etfSwingLow = rangeForRole?.swingLow
-                )
-            }
-        }
-
-        // ETF arrays use ONLY ETF's own dealing range (never DTF); DTF arrays use DTF's own dealing range
-        collectRaw(TimeframeRole.ETF, etfSmc, etfRange)
-        collectRaw(TimeframeRole.DTF, dtfSmc, dtfRange)
 
         val qualifying = mutableListOf<HtfPdArrayRef>()
         val disqualified = mutableListOf<Pair<HtfPdArrayRef, String>>()
 
-        rawCandidates.filter { it.isHigherTimeframe && it.mitigation != MitigationStatus.MITIGATED }.forEach { pd ->
-            when (pd.zoneClassification) {
-                requiredZone -> qualifying += pd
-                null -> disqualified += pd to "${pd.sourceRole.code} (${pd.timeframe}) ${pd.type.label} rejected: ${pd.sourceRole.code} dealing range missing/invalid."
-                PdArrayZoneClass.CROSSING_EQUILIBRIUM -> disqualified += pd to "${pd.sourceRole.code} (${pd.timeframe}) ${pd.type.label} [${FormatUtils.formatPrice(pd.lower, etfSmc.symbol)}–${FormatUtils.formatPrice(pd.upper, etfSmc.symbol)}] crosses 50% equilibrium — rejected."
-                PdArrayZoneClass.EQUILIBRIUM -> disqualified += pd to "${pd.sourceRole.code} (${pd.timeframe}) ${pd.type.label} lies on/touches 50% equilibrium — rejected."
-                else -> disqualified += pd to "${pd.sourceRole.code} (${pd.timeframe}) ${pd.type.label} is in ${pd.zoneClassification.label}, must be strictly in ${requiredZone.label} for ${direction.label} setups."
+        fun addCandidate(
+            role: TimeframeRole,
+            smc: SmcAnalysisResult,
+            rawId: String,
+            type: PdArrayType,
+            lowerRaw: Double,
+            upperRaw: Double,
+            timestampMs: Long,
+            mitigation: MitigationStatus
+        ) {
+            if (mitigation == MitigationStatus.MITIGATED) return
+            val lo = minOf(lowerRaw, upperRaw)
+            val hi = maxOf(lowerRaw, upperRaw)
+            val etfZone = classifyPdArrayZone(lo, hi, etfRange)
+            val dtfZone = if (role == TimeframeRole.DTF) classifyPdArrayZone(lo, hi, dtfRange) else null
+            val ref = HtfPdArrayRef(
+                id = "${role.code}_$rawId",
+                type = type,
+                sourceRole = role,
+                timeframe = smc.timeframe,
+                direction = direction,
+                lower = lo,
+                upper = hi,
+                timestampMs = timestampMs,
+                mitigation = mitigation,
+                zoneClassification = etfZone,
+                etfEquilibrium = etfRange.equilibrium,
+                etfSwingHigh = etfRange.swingHigh,
+                etfSwingLow = etfRange.swingLow
+            )
+
+            if (role == TimeframeRole.DTF && dtfZone != requiredZone) {
+                val dtfReason = when (dtfZone) {
+                    null -> "${role.code} (${smc.timeframe}) ${type.label} rejected: DTF dealing range missing/invalid."
+                    PdArrayZoneClass.CROSSING_EQUILIBRIUM -> "${role.code} (${smc.timeframe}) ${type.label} crosses DTF 50% equilibrium — rejected."
+                    PdArrayZoneClass.EQUILIBRIUM -> "${role.code} (${smc.timeframe}) ${type.label} lies on DTF 50% equilibrium — rejected."
+                    else -> "${role.code} (${smc.timeframe}) ${type.label} is in DTF ${dtfZone.label}, must be in ${requiredZone.label}."
+                }
+                disqualified += ref to dtfReason
+                return
+            }
+
+            when (etfZone) {
+                requiredZone -> qualifying += ref
+                null -> disqualified += ref to "${role.code} (${smc.timeframe}) ${type.label} rejected: ETF dealing range missing/invalid."
+                PdArrayZoneClass.CROSSING_EQUILIBRIUM -> disqualified += ref to "${role.code} (${smc.timeframe}) ${type.label} [${FormatUtils.formatPrice(lo, etfSmc.symbol)}–${FormatUtils.formatPrice(hi, etfSmc.symbol)}] crosses ETF 50% equilibrium — rejected."
+                PdArrayZoneClass.EQUILIBRIUM -> disqualified += ref to "${role.code} (${smc.timeframe}) ${type.label} lies on/touches ETF 50% equilibrium — rejected."
+                else -> disqualified += ref to "${role.code} (${smc.timeframe}) ${type.label} is in ETF ${etfZone.label} (50% EQ ${FormatUtils.formatPrice(etfRange.equilibrium, etfSmc.symbol)}), must be strictly in ETF ${requiredZone.label} for ${direction.label} setups."
             }
         }
+
+        fun collectRole(role: TimeframeRole, smc: SmcAnalysisResult) {
+            smc.activeOrderBlocks.filter { it.direction == direction }.forEach { ob ->
+                addCandidate(role, smc, ob.id, PdArrayType.ORDER_BLOCK, ob.lower, ob.upper, ob.timestampMs, ob.mitigation)
+            }
+            smc.unmitigatedFvgs.filter { it.direction == direction }.forEach { fvg ->
+                val fvgType = if (fvg.isInversion) PdArrayType.INVERSION_FVG else PdArrayType.FVG
+                addCandidate(role, smc, fvg.id, fvgType, fvg.lower, fvg.upper, fvg.timestampMs, fvg.mitigation)
+            }
+            smc.activeBreakerBlocks.filter { it.direction == direction }.forEach { bb ->
+                addCandidate(role, smc, bb.id, PdArrayType.BREAKER_BLOCK, bb.lower, bb.upper, bb.timestampMs, bb.mitigation)
+            }
+            smc.activeRejectionBlocks.filter { it.direction == direction }.forEach { rb ->
+                addCandidate(role, smc, rb.id, PdArrayType.REJECTION_BLOCK, rb.lower, rb.upper, rb.timestampMs, rb.mitigation)
+            }
+        }
+
+        // ETF arrays use ETF dealing range; DTF arrays must satisfy BOTH DTF and ETF Premium/Discount rules
+        collectRole(TimeframeRole.ETF, etfSmc)
+        collectRole(TimeframeRole.DTF, dtfSmc)
 
         return PdExtractionResult(qualifying = qualifying, disqualified = disqualified)
     }

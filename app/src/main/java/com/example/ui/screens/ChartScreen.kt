@@ -214,7 +214,7 @@ fun ChartScreen(
     val dtfBias = state.directionSmcResult?.bias ?: MarketBias.UNCLEAR
     val etfBias = state.smcResult?.bias ?: MarketBias.UNCLEAR
     val activeSpread = if (activeRole == ChartViewRole.ENTRY) state.selectedQuote?.effectiveSpread else null
-    val activeSnapshot = state.smcSnapshotsBySymbol[state.selectedSymbol]
+    val activeSnapshot = state.smcSnapshotsBySymbol[state.selectedSymbol.uppercase()]
     val activePlan = activeSnapshot?.toTradePlanOrNull()
 
     val handleSaveDrawing: (DrawingType, Double, Long, Double?, Long?) -> Unit = { type, p1, t1, p2, t2 ->
@@ -477,13 +477,13 @@ fun ChartScreen(
                 }
             }
             val alreadySynced = state.directionTimeframe == state.mtfConfig.directionTf &&
-                state.selectedTimeframe == state.mtfConfig.entryTf
+                state.selectedTimeframe == state.mtfConfig.middleTf
             FilterChip(
                 selected = alreadySynced,
                 onClick = onSyncChartsToMtf,
                 label = {
                     Text(
-                        "Sync ${state.mtfConfig.directionTf.code}/${state.mtfConfig.entryTf.code}",
+                        "Sync ${state.mtfConfig.directionTf.code}/${state.mtfConfig.middleTf.code}",
                         style = MaterialTheme.typography.labelSmall
                     )
                 },
@@ -580,33 +580,49 @@ fun ChartScreen(
                         offline = true,
                         onRetry = onRefresh
                     )
-                    else -> InteractiveCandlestickChart(
-                        symbol = state.selectedSymbol,
-                        candles = activeCandles,
-                        smc = activeSmc,
-                        sessionLevels = activeSessionLevels,
-                        overlays = overlays,
-                        savedDrawings = activeDrawings,
-                        activeDrawingTool = activeTool,
-                        onDrawingCreated = handleSaveDrawing,
-                        onCrosshairCandle = { hoveredCandle = it },
-                        activeTradePlan = activePlan,
-                        signalSnapshot = activeSnapshot,
-                        etfDealingRange = activeSnapshot?.etfDealingRange ?: state.smcResult?.premiumDiscount,
-                        dtfBiasContext = dtfBias,
-                        dtfTimeframeCode = state.directionTimeframe.code,
-                        etfTimeframeCode = state.mtfConfig.middleTf.code,
-                        isCetfView = activeRole == ChartViewRole.CONFIRMATION,
-                        isDirectionView = activeRole == ChartViewRole.DIRECTION,
-                        tzId = tzId,
-                        isDailyOrHigher = activeTf in setOf(Timeframe.D1, Timeframe.W1, Timeframe.MN1),
-                        bidPrice = state.selectedQuote?.effectiveBid,
-                        magnetSnap = magnetEnabled,
-                        resetSignal = chartResetCounter,
-                        defaultVisibleCount = 100f,
-                        timeframeCode = activeTf.code,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    else -> {
+                        val chartEtfRange = when (activeRole) {
+                            ChartViewRole.DIRECTION -> null
+                            ChartViewRole.ENTRY -> if (state.selectedTimeframe == state.mtfConfig.middleTf) {
+                                state.smcResult?.premiumDiscount ?: activeSnapshot?.etfDealingRange
+                            } else {
+                                state.smcResult?.premiumDiscount
+                            }
+                            ChartViewRole.CONFIRMATION -> activeSnapshot?.etfDealingRange
+                                ?: if (state.selectedTimeframe == state.mtfConfig.middleTf) state.smcResult?.premiumDiscount else null
+                        }
+                        val chartEtfCode = when (activeRole) {
+                            ChartViewRole.ENTRY -> state.selectedTimeframe.code
+                            else -> state.mtfConfig.middleTf.code
+                        }
+                        InteractiveCandlestickChart(
+                            symbol = state.selectedSymbol,
+                            candles = activeCandles,
+                            smc = activeSmc,
+                            sessionLevels = activeSessionLevels,
+                            overlays = overlays,
+                            savedDrawings = activeDrawings,
+                            activeDrawingTool = activeTool,
+                            onDrawingCreated = handleSaveDrawing,
+                            onCrosshairCandle = { hoveredCandle = it },
+                            activeTradePlan = activePlan,
+                            signalSnapshot = activeSnapshot,
+                            etfDealingRange = chartEtfRange,
+                            dtfBiasContext = dtfBias,
+                            dtfTimeframeCode = state.directionTimeframe.code,
+                            etfTimeframeCode = chartEtfCode,
+                            isCetfView = activeRole == ChartViewRole.CONFIRMATION,
+                            isDirectionView = activeRole == ChartViewRole.DIRECTION,
+                            tzId = tzId,
+                            isDailyOrHigher = activeTf in setOf(Timeframe.D1, Timeframe.W1, Timeframe.MN1),
+                            bidPrice = state.selectedQuote?.effectiveBid,
+                            magnetSnap = magnetEnabled,
+                            resetSignal = chartResetCounter,
+                            defaultVisibleCount = 100f,
+                            timeframeCode = activeTf.code,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
 

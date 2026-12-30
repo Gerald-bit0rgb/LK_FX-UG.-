@@ -856,19 +856,22 @@ class TradingViewModel(
             val dtfCandles = dtfRes.getOrThrow()
             val etfCandles = etfRes.getOrThrow()
             val cetfCandles = cetfRes.getOrThrow()
-            val sessionLevels = mergeSessionLevels(dtfCandles, etfCandles, now)
+            val dtfClosed = dtfCandles.filter { it.closed }.ifEmpty { dtfCandles.dropLast(1) }
+            val etfClosed = etfCandles.filter { it.closed }.ifEmpty { etfCandles.dropLast(1) }
+            val cetfClosed = cetfCandles.filter { it.closed }.ifEmpty { cetfCandles.dropLast(1) }
+            val sessionLevels = mergeSessionLevels(dtfClosed, etfClosed, now)
             val quote = ensureFreshQuotesFor(listOf(inst.symbol), sg.effectiveMaxQuoteAgeMs)[inst.symbol]
-            val dtfSmc = SmcEngine.analyze(inst.symbol, cfg.directionTf.code, dtfCandles, lastSmcConfig, now, sessionLevels)
-            val etfSmc = SmcEngine.analyze(inst.symbol, cfg.middleTf.code, etfCandles, lastSmcConfig, now, sessionLevels)
-            val cetfSmc = SmcEngine.analyze(inst.symbol, cfg.entryTf.code, cetfCandles, lastSmcConfig, now, sessionLevels)
+            val dtfSmc = SmcEngine.analyze(inst.symbol, cfg.directionTf.code, dtfClosed, lastSmcConfig, now, sessionLevels)
+            val etfSmc = SmcEngine.analyze(inst.symbol, cfg.middleTf.code, etfClosed, lastSmcConfig, now, sessionLevels)
+            val cetfSmc = SmcEngine.analyze(inst.symbol, cfg.entryTf.code, cetfClosed, lastSmcConfig, now, sessionLevels)
 
             val mtfResult = MtfEngine.analyze(inst.symbol, cfg, dtfSmc, etfSmc, cetfSmc, quote = quote, spreadGuard = sg)
             val snap = SmcDecisionEngine.evaluateAnalyzed(
                 symbol = inst.symbol,
                 config = cfg,
-                dtfCandles = dtfCandles.filter { it.closed }.ifEmpty { dtfCandles.dropLast(1) },
-                etfCandles = etfCandles.filter { it.closed }.ifEmpty { etfCandles.dropLast(1) },
-                cetfCandles = cetfCandles.filter { it.closed }.ifEmpty { cetfCandles.dropLast(1) },
+                dtfCandles = dtfClosed,
+                etfCandles = etfClosed,
+                cetfCandles = cetfClosed,
                 dtfSmc = dtfSmc,
                 etfSmc = etfSmc,
                 cetfSmc = cetfSmc,
@@ -984,8 +987,8 @@ class TradingViewModel(
                     SupportedInstruments.scannerSymbols.map { inst ->
                         async {
                             semaphore.withPermit {
-                                val d = marketService.fetchCandles(inst, cfg.directionTf, 160).getOrNull()
-                                val m = marketService.fetchCandles(inst, cfg.middleTf, 160).getOrNull()
+                                val d = marketService.fetchCandles(inst, cfg.directionTf, 250).getOrNull()
+                                val m = marketService.fetchCandles(inst, cfg.middleTf, 250).getOrNull()
                                 if (d == null || m == null) {
                                     scanErrors.incrementAndGet()
                                     return@withPermit null
@@ -1006,7 +1009,7 @@ class TradingViewModel(
                                     alignedSymbols.add(inst.symbol.uppercase())
                                 }
 
-                                val e = marketService.fetchCandles(inst, cfg.entryTf, 160).getOrNull()
+                                val e = marketService.fetchCandles(inst, cfg.entryTf, 250).getOrNull()
                                 if (e == null) {
                                     scanErrors.incrementAndGet()
                                     return@withPermit null
@@ -1203,9 +1206,9 @@ class TradingViewModel(
                                 return@withPermit
                             }
                             try {
-                                val d = marketService.fetchCandles(inst, cfg.directionTf, 200, forceRefresh = force).getOrNull()
-                                val m = marketService.fetchCandles(inst, cfg.middleTf, 200, forceRefresh = force).getOrNull()
-                                val e = marketService.fetchCandles(inst, cfg.entryTf, 200, forceRefresh = force).getOrNull()
+                                val d = marketService.fetchCandles(inst, cfg.directionTf, 250, forceRefresh = force).getOrNull()
+                                val m = marketService.fetchCandles(inst, cfg.middleTf, 250, forceRefresh = force).getOrNull()
+                                val e = marketService.fetchCandles(inst, cfg.entryTf, 250, forceRefresh = force).getOrNull()
                                 if (d == null || m == null || e == null) {
                                     pairMap[sym] = WatchlistPairStatus(
                                         symbol = sym,

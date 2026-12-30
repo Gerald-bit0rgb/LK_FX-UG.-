@@ -898,10 +898,13 @@ object SmcEngine {
         val confirmedHighs = externalSwings.filter { it.type == SwingType.HIGH && it.confirmed }
         val confirmedLows = externalSwings.filter { it.type == SwingType.LOW && it.confirmed }
 
-        if (lastExt != null && closedCandles.isNotEmpty()) {
+        if (lastExt != null && lastExt.direction == bias && closedCandles.isNotEmpty()) {
             val impulseEnd = (closedCandles.size - 1).coerceAtLeast(lastExt.breakCandleIndex)
             if (bias == MarketBias.BULLISH) {
-                val originLow = confirmedLows.lastOrNull { it.index <= lastExt.breakCandleIndex }
+                val originLow = confirmedLows
+                    .filter { it.index in lastExt.brokenSwingIndex..lastExt.breakCandleIndex }
+                    .minByOrNull { it.price }
+                    ?: confirmedLows.lastOrNull { it.index <= lastExt.breakCandleIndex }
                 if (originLow != null) {
                     val impulseHighSlice = closedCandles.subList(originLow.index.coerceAtLeast(0), impulseEnd + 1)
                     val peakCandle = impulseHighSlice.maxByOrNull { it.high }
@@ -917,7 +920,10 @@ object SmcEngine {
                     }
                 }
             } else if (bias == MarketBias.BEARISH) {
-                val originHigh = confirmedHighs.lastOrNull { it.index <= lastExt.breakCandleIndex }
+                val originHigh = confirmedHighs
+                    .filter { it.index in lastExt.brokenSwingIndex..lastExt.breakCandleIndex }
+                    .maxByOrNull { it.price }
+                    ?: confirmedHighs.lastOrNull { it.index <= lastExt.breakCandleIndex }
                 if (originHigh != null) {
                     val impulseLowSlice = closedCandles.subList(originHigh.index.coerceAtLeast(0), impulseEnd + 1)
                     val troughCandle = impulseLowSlice.minByOrNull { it.low }

@@ -337,14 +337,14 @@ fun InteractiveCandlestickChart(
                 }
 
                 // ETF (or DTF when on DTF chart) Dealing Range / 50% Equilibrium / Premium & Discount Zones
-                val activePdRange = if (isDirectionView) {
-                    smc?.premiumDiscount
-                } else {
-                    etfDealingRange ?: smc?.premiumDiscount
+                val activePdRange = when {
+                    isDirectionView -> smc?.premiumDiscount
+                    isCetfView -> etfDealingRange
+                    else -> etfDealingRange ?: smc?.premiumDiscount
                 }
                 val pdScopePrefix = when {
                     isDirectionView -> "DTF"
-                    etfTimeframeCode.isNotBlank() && isCetfView -> "ETF $etfTimeframeCode"
+                    etfTimeframeCode.isNotBlank() -> "ETF $etfTimeframeCode"
                     else -> "ETF"
                 }
                 if (overlays.showPremiumDiscount && activePdRange != null && activePdRange.swingHigh > activePdRange.swingLow) {
