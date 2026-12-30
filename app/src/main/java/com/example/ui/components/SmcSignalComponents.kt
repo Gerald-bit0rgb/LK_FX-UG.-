@@ -190,7 +190,7 @@ fun AutoMonitorStatusCard(
 @Composable
 fun SafetyChecklistCard(
     validation: SafetyValidationResult,
-    title: String = "Signal Safety Gates (12 Rules)",
+    title: String = "Signal Safety Gates (${validation.checks.size} Rules)",
     onEditSpreadGuard: (() -> Unit)? = null
 ) {
     TerminalCard(

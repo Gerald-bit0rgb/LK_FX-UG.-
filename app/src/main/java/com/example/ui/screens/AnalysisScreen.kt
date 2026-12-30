@@ -255,9 +255,12 @@ private fun SmcDecisionTab(
 
                         snap.htfPdArrayInteraction?.let { inter ->
                             Spacer(Modifier.height(8.dp))
+                            val zoneLabel = inter.pdArray.zoneClassification?.label
+                            val eqSuffix = snap.etfDealingRange?.let { " · ETF 50% EQ ${FormatUtils.formatPrice(it.equilibrium, snap.symbol)}" }.orEmpty()
                             Text(
-                                "HTF PD Array Interaction: ${inter.pdArray.sourceRole.shortLabel} ${inter.pdArray.timeframe} ${inter.pdArray.type.label} " +
-                                    "[${FormatUtils.formatPrice(inter.pdArray.lower, snap.symbol)}–${FormatUtils.formatPrice(inter.pdArray.upper, snap.symbol)}]",
+                                "HTF PD Array: ${inter.pdArray.sourceRole.shortLabel} ${inter.pdArray.timeframe} ${inter.pdArray.type.label}" +
+                                    (zoneLabel?.let { " [$it]" } ?: "") +
+                                    " [${FormatUtils.formatPrice(inter.pdArray.lower, snap.symbol)}–${FormatUtils.formatPrice(inter.pdArray.upper, snap.symbol)}]$eqSuffix",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = CyanInfo
                             )

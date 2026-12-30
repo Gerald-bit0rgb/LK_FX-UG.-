@@ -55,7 +55,9 @@ object SignalSafetyValidator {
         recentApprovedEventKeys: Set<String> = emptySet(),
         eventKey: String = "",
         expiresAtMs: Long = nowMs + DEFAULT_SIGNAL_EXPIRY_MS,
-        spreadGuard: SpreadGuardConfig = SpreadGuardConfig()
+        spreadGuard: SpreadGuardConfig = SpreadGuardConfig(),
+        etfDealingRange: com.example.data.model.PremiumDiscountRange? = null,
+        confirmationBreakCandleIndex: Int? = null
     ): SafetyValidationResult {
         val checks = mutableListOf<SafetyCheckItem>()
         val inst = SupportedInstruments.bySymbol(symbol)
@@ -139,18 +141,46 @@ object SignalSafetyValidator {
             blocking = true
         )
 
-        // 6. Higher-Timeframe (DTF or ETF) PD-Array Interaction (NEVER CETF-local only)
-        val pdOk = htfPdInteraction != null &&
-            htfPdInteraction.pdArray.isHigherTimeframe &&
-            htfPdInteraction.pdArray.direction == expectedBias
-        checks += SafetyCheckItem(
-            name = "HTF PD-Array Interaction (DTF/ETF)",
-            passed = pdOk,
-            detail = if (pdOk) {
-                val p = htfPdInteraction!!.pdArray
-                "CETF interacted with ${p.sourceRole.code} (${p.timeframe}) ${p.type.label} [${FormatUtils.formatPrice(p.lower, symbol)}–${FormatUtils.formatPrice(p.upper, symbol)}]."
+        // 6. ETF Dealing Range & PD-Array Location (Discount for BUY, Premium for SELL)
+        val expectedZone = if (decision == SignalDecision.BUY) {
+            com.example.data.model.PdArrayZoneClass.DISCOUNT
+        } else {
+            com.example.data.model.PdArrayZoneClass.PREMIUM
+        }
+        val etfRangeValid = SmcDecisionEngine.isValidDealingRange(etfDealingRange)
+        val pdRef = htfPdInteraction?.pdArray
+        val pdZoneOk = etfRangeValid && pdRef != null && pdRef.isHigherTimeframe && pdRef.direction == expectedBias && run {
+            val effectiveClass = if (pdRef.sourceRole == com.example.data.model.TimeframeRole.ETF) {
+                SmcDecisionEngine.classifyPdArrayZone(pdRef.lower, pdRef.upper, etfDealingRange)
             } else {
-                "No valid interaction with a DTF or ETF PD array. CETF-local PD arrays alone do not qualify."
+                pdRef.zoneClassification
+            }
+            effectiveClass == expectedZone
+        }
+        val confirmCandleIdx = confirmationBreakCandleIndex ?: htfPdInteraction?.candleIndex
+        val confirmCandle = confirmCandleIdx?.let { cetfCandles.getOrNull(it) }
+        val confirmInsidePd = pdRef != null &&
+            htfPdInteraction != null &&
+            confirmCandle != null &&
+            confirmCandle.closed &&
+            htfPdInteraction.candleIndex == confirmCandleIdx &&
+            confirmCandle.low <= pdRef.upper &&
+            confirmCandle.high >= pdRef.lower
+
+        checks += SafetyCheckItem(
+            name = "ETF P/D Rule & HTF PD-Array",
+            passed = pdZoneOk && confirmInsidePd,
+            detail = when {
+                !etfRangeValid ->
+                    "Missing or invalid ETF (${config.middleTf.code}) dealing range for 50% equilibrium."
+                pdRef == null || !pdRef.isHigherTimeframe || pdRef.direction != expectedBias ->
+                    "No valid DTF/ETF PD array interaction. CETF-local PD arrays alone do not qualify."
+                !pdZoneOk ->
+                    "Rejected: ${pdRef.sourceRole.code} ${pdRef.type.label} (${pdRef.zoneClassification?.label ?: "Unclassified"}) violates ETF ${expectedZone.label} rule."
+                !confirmInsidePd ->
+                    "Rejected: CETF confirmation candle did not occur inside qualifying ${pdRef.sourceRole.code} ${pdRef.type.label}."
+                else ->
+                    "CETF confirmation candle inside ${pdRef.sourceRole.code} (${pdRef.timeframe}) ${pdRef.type.label} [${expectedZone.label} · ${FormatUtils.formatPrice(pdRef.lower, symbol)}–${FormatUtils.formatPrice(pdRef.upper, symbol)}]."
             },
             blocking = true
         )

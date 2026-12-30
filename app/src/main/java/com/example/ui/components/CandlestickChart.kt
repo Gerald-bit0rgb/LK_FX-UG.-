@@ -37,9 +37,13 @@ import com.example.data.model.DrawingType
 import com.example.data.model.LiquiditySide
 import com.example.data.model.MarketBias
 import com.example.data.model.MitigationStatus
+import com.example.data.model.PdArrayZoneClass
+import com.example.data.model.PremiumDiscountRange
 import com.example.data.model.SavedDrawing
 import com.example.data.model.SessionLevelSet
+import com.example.data.model.SignalDecision
 import com.example.data.model.SmcAnalysisResult
+import com.example.data.model.SmcSignalSnapshot
 import com.example.data.model.StructureEvent
 import com.example.data.model.StructureEventType
 import com.example.data.model.StructureTier
@@ -90,6 +94,13 @@ fun InteractiveCandlestickChart(
     onCrosshairCandle: (Candle?) -> Unit,
     modifier: Modifier = Modifier,
     activeTradePlan: TradePlan? = null,
+    signalSnapshot: SmcSignalSnapshot? = null,
+    etfDealingRange: PremiumDiscountRange? = null,
+    dtfBiasContext: MarketBias? = null,
+    dtfTimeframeCode: String = "",
+    etfTimeframeCode: String = "",
+    isCetfView: Boolean = false,
+    isDirectionView: Boolean = false,
     tzId: String = TimeUtils.DEFAULT_TIMEZONE_ID,
     isDailyOrHigher: Boolean = false,
     bidPrice: Double? = null,
@@ -290,39 +301,112 @@ fun InteractiveCandlestickChart(
             }
 
             clipRect(left = 0f, top = topPad, right = chartW, bottom = topPad + chartH) {
-                // Premium / Discount / Equilibrium Overlay
-                if (overlays.showPremiumDiscount && smc?.premiumDiscount != null) {
-                    val pd = smc.premiumDiscount
+                // DTF Directional Bias badge pinned cleanly at top-left
+                val resolvedDtfBias = signalSnapshot?.dtf?.bias ?: dtfBiasContext
+                if (resolvedDtfBias != null) {
+                    val dtfTfLabel = signalSnapshot?.dtf?.timeframe?.ifBlank { dtfTimeframeCode } ?: dtfTimeframeCode
+                    val biasTag = "DTF${if (dtfTfLabel.isNotBlank()) " $dtfTfLabel" else ""}: ${resolvedDtfBias.label.uppercase()}"
+                    val biasCol = when (resolvedDtfBias) {
+                        MarketBias.BULLISH -> BullishGreen
+                        MarketBias.BEARISH -> BearishRed
+                        else -> AmberWarn
+                    }
+                    smallPaint.color = biasCol.toArgb()
+                    smallPaint.getTextBounds(biasTag, 0, biasTag.length, textBounds)
+                    val tw = textBounds.width().toFloat()
+                    val th = textBounds.height().toFloat()
+                    val bx = 8f
+                    val by = topPad + 6f
+                    if (tryReserveLabel(bx, by, tw + 14f, th + 10f, padPx = 2f)) {
+                        drawRoundRect(
+                            color = ObsidianBg.copy(alpha = 0.86f),
+                            topLeft = Offset(bx, by),
+                            size = Size(tw + 14f, th + 10f),
+                            cornerRadius = CornerRadius(5f, 5f)
+                        )
+                        drawRoundRect(
+                            color = biasCol.copy(alpha = 0.7f),
+                            topLeft = Offset(bx, by),
+                            size = Size(tw + 14f, th + 10f),
+                            cornerRadius = CornerRadius(5f, 5f),
+                            style = Stroke(width = 1.2f)
+                        )
+                        drawContext.canvas.nativeCanvas.drawText(biasTag, bx + 7f, by + th + 3f, smallPaint)
+                    }
+                    smallPaint.color = TextSecondary.toArgb()
+                }
+
+                // ETF (or DTF when on DTF chart) Dealing Range / 50% Equilibrium / Premium & Discount Zones
+                val activePdRange = if (isDirectionView) {
+                    smc?.premiumDiscount
+                } else {
+                    etfDealingRange ?: smc?.premiumDiscount
+                }
+                val pdScopePrefix = when {
+                    isDirectionView -> "DTF"
+                    etfTimeframeCode.isNotBlank() && isCetfView -> "ETF $etfTimeframeCode"
+                    else -> "ETF"
+                }
+                if (overlays.showPremiumDiscount && activePdRange != null && activePdRange.swingHigh > activePdRange.swingLow) {
+                    val pd = activePdRange
                     val rawHighY = priceToY(pd.swingHigh)
                     val rawLowY = priceToY(pd.swingLow)
                     val eqY = priceToY(pd.equilibrium)
                     val highY = rawHighY.coerceIn(topPad, topPad + chartH)
                     val lowY = rawLowY.coerceIn(topPad, topPad + chartH)
                     val eqClamped = eqY.coerceIn(topPad, topPad + chartH)
+
                     if (eqClamped > highY) {
-                        drawRect(VioletAccent.copy(alpha = 0.045f), Offset(0f, highY), Size(chartW, eqClamped - highY))
-                        if (eqClamped - highY > 28f) {
-                            smallPaint.color = VioletAccent.copy(alpha = 0.75f).toArgb()
-                            drawContext.canvas.nativeCanvas.drawText("PREMIUM", 10f, highY + 20f, smallPaint)
+                        drawRect(VioletAccent.copy(alpha = 0.055f), Offset(0f, highY), Size(chartW, eqClamped - highY))
+                        if (eqClamped - highY > 26f) {
+                            val premTag = "$pdScopePrefix PREMIUM"
+                            smallPaint.color = VioletAccent.copy(alpha = 0.85f).toArgb()
+                            smallPaint.getTextBounds(premTag, 0, premTag.length, textBounds)
+                            val ty = (highY + textBounds.height() + 8f).coerceAtMost(eqClamped - 6f)
+                            if (tryReserveLabel(10f, ty - textBounds.height(), textBounds.width().toFloat(), textBounds.height().toFloat(), padPx = 2f)) {
+                                drawContext.canvas.nativeCanvas.drawText(premTag, 10f, ty, smallPaint)
+                            }
                         }
                     }
                     if (lowY > eqClamped) {
-                        drawRect(CyanInfo.copy(alpha = 0.045f), Offset(0f, eqClamped), Size(chartW, lowY - eqClamped))
-                        if (lowY - eqClamped > 28f) {
-                            smallPaint.color = CyanInfo.copy(alpha = 0.75f).toArgb()
-                            drawContext.canvas.nativeCanvas.drawText("DISCOUNT", 10f, lowY - 8f, smallPaint)
+                        drawRect(CyanInfo.copy(alpha = 0.055f), Offset(0f, eqClamped), Size(chartW, lowY - eqClamped))
+                        if (lowY - eqClamped > 26f) {
+                            val discTag = "$pdScopePrefix DISCOUNT"
+                            smallPaint.color = CyanInfo.copy(alpha = 0.85f).toArgb()
+                            smallPaint.getTextBounds(discTag, 0, discTag.length, textBounds)
+                            val ty = (lowY - 8f).coerceAtLeast(eqClamped + textBounds.height() + 6f)
+                            if (tryReserveLabel(10f, ty - textBounds.height(), textBounds.width().toFloat(), textBounds.height().toFloat(), padPx = 2f)) {
+                                drawContext.canvas.nativeCanvas.drawText(discTag, 10f, ty, smallPaint)
+                            }
                         }
                     }
                     if (rawHighY in topPad..(topPad + chartH)) {
-                        drawLine(VioletAccent.copy(alpha = 0.35f), Offset(0f, rawHighY), Offset(chartW, rawHighY), strokeWidth = 1f, pathEffect = dashEffect)
+                        drawLine(VioletAccent.copy(alpha = 0.45f), Offset(0f, rawHighY), Offset(chartW, rawHighY), strokeWidth = 1.2f, pathEffect = dashEffect)
                     }
                     if (rawLowY in topPad..(topPad + chartH)) {
-                        drawLine(CyanInfo.copy(alpha = 0.35f), Offset(0f, rawLowY), Offset(chartW, rawLowY), strokeWidth = 1f, pathEffect = dashEffect)
+                        drawLine(CyanInfo.copy(alpha = 0.45f), Offset(0f, rawLowY), Offset(chartW, rawLowY), strokeWidth = 1.2f, pathEffect = dashEffect)
                     }
                     if (eqY in topPad..(topPad + chartH)) {
-                        drawLine(AmberWarn.copy(alpha = 0.6f), Offset(0f, eqY), Offset(chartW, eqY), strokeWidth = 1.4f, pathEffect = dashEffect)
+                        drawLine(AmberWarn.copy(alpha = 0.72f), Offset(0f, eqY), Offset(chartW, eqY), strokeWidth = 1.6f, pathEffect = dashEffect)
+                        val eqTag = "$pdScopePrefix EQ 50% ${FormatUtils.formatPrice(pd.equilibrium, symbol)}"
                         smallPaint.color = AmberWarn.toArgb()
-                        drawContext.canvas.nativeCanvas.drawText("EQ 50%", 10f, (eqY - 6f).coerceAtLeast(topPad + 16f), smallPaint)
+                        smallPaint.getTextBounds(eqTag, 0, eqTag.length, textBounds)
+                        val ty = (eqY - 6f).coerceAtLeast(topPad + textBounds.height() + 4f)
+                        if (tryReserveLabel(10f, ty - textBounds.height(), textBounds.width().toFloat(), textBounds.height().toFloat(), padPx = 2f)) {
+                            drawContext.canvas.nativeCanvas.drawText(eqTag, 10f, ty, smallPaint)
+                        }
+                    } else if (isCetfView) {
+                        val eqEdgeTag = if (eqY < topPad) {
+                            "▲ $pdScopePrefix EQ 50% ${FormatUtils.formatPrice(pd.equilibrium, symbol)} (Price in Discount)"
+                        } else {
+                            "▼ $pdScopePrefix EQ 50% ${FormatUtils.formatPrice(pd.equilibrium, symbol)} (Price in Premium)"
+                        }
+                        smallPaint.color = AmberWarn.toArgb()
+                        smallPaint.getTextBounds(eqEdgeTag, 0, eqEdgeTag.length, textBounds)
+                        val ey = if (eqY < topPad) topPad + textBounds.height() + 28f else topPad + chartH - 8f
+                        if (tryReserveLabel(10f, ey - textBounds.height(), textBounds.width().toFloat(), textBounds.height().toFloat(), padPx = 2f)) {
+                            drawContext.canvas.nativeCanvas.drawText(eqEdgeTag, 10f, ey, smallPaint)
+                        }
                     }
                     smallPaint.color = TextSecondary.toArgb()
                 }
@@ -774,9 +858,124 @@ fun InteractiveCandlestickChart(
                     }
                 }
 
-                // Active Signal Levels (Entry, SL, TP1, TP2) + Shaded R:R Zone
+                // Qualifying HTF PD Array Highlight & Zone Label
+                signalSnapshot?.htfPdArrayInteraction?.pdArray?.let { htfPd ->
+                    val rawX1 = if (htfPd.timestampMs < slice.first().openTimeMs) 0f else timeToX(htfPd.timestampMs)
+                    if (rawX1 < chartW) {
+                        val x1 = rawX1.coerceAtLeast(0f)
+                        val rawYTop = priceToY(htfPd.upper)
+                        val rawYBot = priceToY(htfPd.lower)
+                        if (rawYBot >= topPad && rawYTop <= topPad + chartH) {
+                            val yTop = rawYTop.coerceAtLeast(topPad)
+                            val yBot = rawYBot.coerceAtMost(topPad + chartH)
+                            val boxH = (yBot - yTop).coerceAtLeast(4f)
+                            val isQualifiedZone = when (signalSnapshot.decision) {
+                                SignalDecision.BUY -> htfPd.zoneClassification == PdArrayZoneClass.DISCOUNT
+                                SignalDecision.SELL -> htfPd.zoneClassification == PdArrayZoneClass.PREMIUM
+                                else -> htfPd.zoneClassification == PdArrayZoneClass.DISCOUNT || htfPd.zoneClassification == PdArrayZoneClass.PREMIUM
+                            }
+                            val htfColor = when {
+                                !isQualifiedZone -> AmberWarn
+                                htfPd.direction == MarketBias.BULLISH -> BullishGreen
+                                else -> BearishRed
+                            }
+                            drawRect(htfColor.copy(alpha = 0.14f), Offset(x1, yTop), Size((chartW - x1).coerceAtLeast(16f), boxH))
+                            drawRect(
+                                htfColor.copy(alpha = 0.9f),
+                                Offset(x1, yTop),
+                                Size((chartW - x1).coerceAtLeast(16f), boxH),
+                                style = Stroke(width = 2.0f)
+                            )
+                            val zoneShort = htfPd.zoneClassification?.label ?: ""
+                            val tag = "${htfPd.sourceRole.shortLabel} ${htfPd.timeframe} ${htfPd.type.label}" +
+                                if (zoneShort.isNotBlank()) " · $zoneShort" else ""
+                            smallPaint.color = htfColor.toArgb()
+                            smallPaint.getTextBounds(tag, 0, tag.length, textBounds)
+                            val tw = textBounds.width().toFloat()
+                            val th = textBounds.height().toFloat()
+                            val tx = (x1 + 8f).coerceIn(6f, (chartW - tw - 12f).coerceAtLeast(6f))
+                            val ty = if (boxH >= th + 10f) yTop + th + 6f else (yTop - 6f).coerceAtLeast(topPad + th + 4f)
+                            if (tryReserveLabel(tx - 4f, ty - th - 2f, tw + 8f, th + 6f, padPx = 2f)) {
+                                drawRoundRect(
+                                    color = ObsidianBg.copy(alpha = 0.85f),
+                                    topLeft = Offset(tx - 4f, ty - th - 2f),
+                                    size = Size(tw + 8f, th + 6f),
+                                    cornerRadius = CornerRadius(4f, 4f)
+                                )
+                                drawContext.canvas.nativeCanvas.drawText(tag, tx, ty, smallPaint)
+                            }
+                            smallPaint.color = TextSecondary.toArgb()
+                        }
+                    }
+                }
+
+                // CETF CHoCH / MSS Confirmation Candle Highlight
+                val confirmTs = signalSnapshot?.confirmationEventTimestampMs
+                val confirmEvType = signalSnapshot?.confirmationEventType
+                if (isCetfView && confirmTs != null && confirmEvType != null) {
+                    val confirmAbsIdx = candles.indexOfFirst { c ->
+                        confirmTs in c.openTimeMs..c.closeTimeMs || abs(c.openTimeMs - confirmTs) < candleStepMs
+                    }
+                    if (confirmAbsIdx in startIdx until endIdx) {
+                        val c = candles[confirmAbsIdx]
+                        val cx = absIdxToX(confirmAbsIdx)
+                        val cyTop = priceToY(c.high).coerceIn(topPad, topPad + chartH)
+                        val cyBot = priceToY(c.low).coerceIn(topPad, topPad + chartH)
+                        val markCol = when {
+                            !signalSnapshot.isApprovedSignal -> AmberWarn
+                            signalSnapshot.decision == SignalDecision.BUY -> BullishGreen
+                            else -> BearishRed
+                        }
+                        val boxW = (candleStep * 0.92f).coerceAtLeast(10f)
+                        drawRect(
+                            markCol.copy(alpha = 0.16f),
+                            Offset(cx - boxW / 2f, (cyTop - 4f).coerceAtLeast(topPad)),
+                            Size(boxW, (cyBot - cyTop + 8f).coerceAtLeast(12f))
+                        )
+                        drawRect(
+                            markCol.copy(alpha = 0.9f),
+                            Offset(cx - boxW / 2f, (cyTop - 4f).coerceAtLeast(topPad)),
+                            Size(boxW, (cyBot - cyTop + 8f).coerceAtLeast(12f)),
+                            style = Stroke(width = 1.6f)
+                        )
+                        val tag = if (signalSnapshot.isApprovedSignal) {
+                            "CETF ${confirmEvType.label} ✓"
+                        } else {
+                            "CETF ${confirmEvType.label}"
+                        }
+                        smallPaint.color = markCol.toArgb()
+                        smallPaint.getTextBounds(tag, 0, tag.length, textBounds)
+                        val tw = textBounds.width().toFloat()
+                        val th = textBounds.height().toFloat()
+                        val tx = (cx - tw / 2f).coerceIn(6f, (chartW - tw - 10f).coerceAtLeast(6f))
+                        val ty = if (signalSnapshot.decision == SignalDecision.SELL) {
+                            (cyTop - 10f).coerceAtLeast(topPad + th + 4f)
+                        } else {
+                            (cyBot + th + 12f).coerceAtMost(topPad + chartH - 4f)
+                        }
+                        if (tryReserveLabel(tx - 4f, ty - th - 2f, tw + 8f, th + 6f, padPx = 2f)) {
+                            drawRoundRect(
+                                color = ObsidianBg.copy(alpha = 0.9f),
+                                topLeft = Offset(tx - 4f, ty - th - 2f),
+                                size = Size(tw + 8f, th + 6f),
+                                cornerRadius = CornerRadius(4f, 4f)
+                            )
+                            drawContext.canvas.nativeCanvas.drawText(tag, tx, ty, smallPaint)
+                        }
+                        smallPaint.color = TextSecondary.toArgb()
+                    }
+                }
+
+                // Active Signal Levels (Entry Zone + Mid, SL, TP1, TP2) + Shaded R:R Zone
                 activeTradePlan?.let { plan ->
                     val yEntry = priceToY(plan.entryMid).coerceIn(topPad, topPad + chartH)
+                    val yEntryLow = priceToY(plan.entryZoneLow).coerceIn(topPad, topPad + chartH)
+                    val yEntryHigh = priceToY(plan.entryZoneHigh).coerceIn(topPad, topPad + chartH)
+                    val ezTop = minOf(yEntryLow, yEntryHigh)
+                    val ezH = abs(yEntryLow - yEntryHigh)
+                    if (ezH >= 2f) {
+                        drawRect(GoldAccent.copy(alpha = 0.10f), Offset(0f, ezTop), Size(chartW, ezH))
+                    }
                     val ySl = priceToY(plan.stopLoss).coerceIn(topPad, topPad + chartH)
                     val yTp2 = priceToY(plan.takeProfit2).coerceIn(topPad, topPad + chartH)
                     val riskTop = minOf(yEntry, ySl)

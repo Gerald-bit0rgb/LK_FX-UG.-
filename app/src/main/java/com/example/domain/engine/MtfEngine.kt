@@ -246,18 +246,19 @@ object MtfEngine {
             required = config.requireEtfConfirmation
         )
 
-        // 5. Strict Premium / Discount alignment (buy <= 50% Discount, sell >= 50% Premium) + OTE callout
-        val pd = dtf.premiumDiscount ?: mtf.premiumDiscount
+        // 5. Strict ETF Premium / Discount alignment (never use DTF dealing range; buy < 50% Discount, sell > 50% Premium; exact 50% excluded)
+        val pd = mtf.premiumDiscount
         val pdAligned = when (primaryBias) {
-            MarketBias.BULLISH -> pd != null && pd.rangePercent <= 50.0
-            MarketBias.BEARISH -> pd != null && pd.rangePercent >= 50.0
+            MarketBias.BULLISH -> pd != null && pd.swingHigh > pd.swingLow && pd.rangePercent < 50.0
+            MarketBias.BEARISH -> pd != null && pd.swingHigh > pd.swingLow && pd.rangePercent > 50.0
             else -> false
         }
         val oteNote = if (pd != null && pd.isInOteFor(primaryBias)) " · ${pd.oteLabel}" else ""
         checks += ValidationCheck(
-            "Premium / Discount zone",
+            "ETF Premium / Discount zone",
             pdAligned,
-            if (pd != null) "Price in ${pd.zoneLabel} (${pd.rangePercent.toInt()}%)$oteNote" else "No confirmed external dealing range",
+            if (pd != null) "ETF (${config.middleTf.code}) in ${pd.zoneLabel} (${pd.rangePercent.toInt()}%, EQ ${FormatUtils.formatPrice(pd.equilibrium, symbol)})$oteNote"
+            else "No valid ETF (${config.middleTf.code}) dealing range",
             required = config.requirePdAlignment
         )
 

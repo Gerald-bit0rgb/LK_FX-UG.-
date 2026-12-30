@@ -138,6 +138,16 @@ class SignalStore(context: Context, userScopeId: String = "guest") {
         put("decision", s.decision.name)
         put("summaryExplanation", s.summaryExplanation)
         s.htfPdArrayInteraction?.let { put("htfPdArrayInteraction", encodeInteraction(it)) }
+        s.etfDealingRange?.let { pd ->
+            put("etfDealingRange", JSONObject().apply {
+                put("swingHigh", pd.swingHigh)
+                put("swingLow", pd.swingLow)
+                put("highTimeMs", pd.highTimeMs)
+                put("lowTimeMs", pd.lowTimeMs)
+                put("currentPrice", pd.currentPrice)
+                put("tier", pd.tier.name)
+            })
+        }
         s.confirmationEventType?.let { put("confirmationEventType", it.name) }
         s.confirmationEventTimestampMs?.let { put("confirmationEventTimestampMs", it) }
         put("supportingEvidence", JSONArray(s.supportingEvidence))
@@ -165,6 +175,22 @@ class SignalStore(context: Context, userScopeId: String = "guest") {
         decision = SignalDecision.fromRaw(o.optString("decision", "NO_TRADE")),
         summaryExplanation = o.optString("summaryExplanation"),
         htfPdArrayInteraction = o.optJSONObject("htfPdArrayInteraction")?.let(::decodeInteraction),
+        etfDealingRange = o.optJSONObject("etfDealingRange")?.let { pd ->
+            val sh = pd.optDouble("swingHigh")
+            val sl = pd.optDouble("swingLow")
+            if (sh.isFinite() && sl.isFinite() && sh > sl) {
+                com.example.data.model.PremiumDiscountRange(
+                    swingHigh = sh,
+                    swingLow = sl,
+                    highTimeMs = pd.optLong("highTimeMs"),
+                    lowTimeMs = pd.optLong("lowTimeMs"),
+                    currentPrice = pd.optDouble("currentPrice", (sh + sl) / 2.0),
+                    tier = runCatching {
+                        com.example.data.model.StructureTier.valueOf(pd.optString("tier", "EXTERNAL"))
+                    }.getOrDefault(com.example.data.model.StructureTier.EXTERNAL)
+                )
+            } else null
+        },
         confirmationEventType = o.optString("confirmationEventType").takeIf { it.isNotBlank() }
             ?.let { runCatching { StructureEventType.valueOf(it) }.getOrNull() },
         confirmationEventTimestampMs = if (o.has("confirmationEventTimestampMs") && !o.isNull("confirmationEventTimestampMs")) {
@@ -221,6 +247,10 @@ class SignalStore(context: Context, userScopeId: String = "guest") {
             put("upper", i.pdArray.upper)
             put("timestampMs", i.pdArray.timestampMs)
             put("mitigation", i.pdArray.mitigation.name)
+            i.pdArray.zoneClassification?.let { put("zoneClassification", it.name) }
+            i.pdArray.etfEquilibrium?.let { put("etfEquilibrium", it) }
+            i.pdArray.etfSwingHigh?.let { put("etfSwingHigh", it) }
+            i.pdArray.etfSwingLow?.let { put("etfSwingLow", it) }
         })
         put("candleIndex", i.candleIndex)
         put("candleTimestampMs", i.candleTimestampMs)
@@ -240,7 +270,13 @@ class SignalStore(context: Context, userScopeId: String = "guest") {
             lower = p.optDouble("lower"),
             upper = p.optDouble("upper"),
             timestampMs = p.optLong("timestampMs"),
-            mitigation = runCatching { MitigationStatus.valueOf(p.optString("mitigation")) }.getOrDefault(MitigationStatus.UNMITIGATED)
+            mitigation = runCatching { MitigationStatus.valueOf(p.optString("mitigation")) }.getOrDefault(MitigationStatus.UNMITIGATED),
+            zoneClassification = p.optString("zoneClassification").takeIf { it.isNotBlank() }?.let {
+                runCatching { com.example.data.model.PdArrayZoneClass.valueOf(it) }.getOrNull()
+            },
+            etfEquilibrium = if (p.has("etfEquilibrium") && !p.isNull("etfEquilibrium")) p.optDouble("etfEquilibrium") else null,
+            etfSwingHigh = if (p.has("etfSwingHigh") && !p.isNull("etfSwingHigh")) p.optDouble("etfSwingHigh") else null,
+            etfSwingLow = if (p.has("etfSwingLow") && !p.isNull("etfSwingLow")) p.optDouble("etfSwingLow") else null
         )
         return PdArrayInteraction(
             pdArray = ref,

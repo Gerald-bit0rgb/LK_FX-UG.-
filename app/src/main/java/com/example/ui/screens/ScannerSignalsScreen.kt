@@ -331,8 +331,9 @@ fun ScannerSignalsScreen(
                         }
                         snap.htfPdArrayInteraction?.let { inter ->
                             Spacer(Modifier.height(4.dp))
+                            val zoneTag = inter.pdArray.zoneClassification?.label?.let { " · $it" }.orEmpty()
                             Text(
-                                "HTF PD Array: ${inter.pdArray.sourceRole.shortLabel} ${inter.pdArray.timeframe} ${inter.pdArray.type.label}" +
+                                "HTF PD Array: ${inter.pdArray.sourceRole.shortLabel} ${inter.pdArray.timeframe} ${inter.pdArray.type.label}$zoneTag" +
                                     (snap.confirmationEventType?.let { " · CETF ${it.label}" } ?: ""),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = CyanInfo

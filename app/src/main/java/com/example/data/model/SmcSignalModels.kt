@@ -44,6 +44,13 @@ enum class PdArrayType(val label: String) {
     REJECTION_BLOCK("RB")
 }
 
+enum class PdArrayZoneClass(val label: String) {
+    DISCOUNT("Discount"),
+    PREMIUM("Premium"),
+    EQUILIBRIUM("At 50% Equilibrium"),
+    CROSSING_EQUILIBRIUM("Crossing 50% Equilibrium")
+}
+
 /**
  * Represents a higher-timeframe (DTF or ETF) PD array eligible for CETF interaction.
  * CETF-local PD arrays are NEVER accepted as the qualifying HTF POI.
@@ -57,7 +64,11 @@ data class HtfPdArrayRef(
     val lower: Double,
     val upper: Double,
     val timestampMs: Long,
-    val mitigation: MitigationStatus
+    val mitigation: MitigationStatus,
+    val zoneClassification: PdArrayZoneClass? = null,
+    val etfEquilibrium: Double? = null,
+    val etfSwingHigh: Double? = null,
+    val etfSwingLow: Double? = null
 ) {
     val midpoint: Double get() = (lower + upper) / 2.0
     val isHigherTimeframe: Boolean get() = sourceRole == TimeframeRole.DTF || sourceRole == TimeframeRole.ETF
@@ -149,6 +160,7 @@ data class SmcSignalSnapshot(
     val decision: SignalDecision,
     val summaryExplanation: String,
     val htfPdArrayInteraction: PdArrayInteraction? = null,
+    val etfDealingRange: PremiumDiscountRange? = null,
     val confirmationEventType: StructureEventType? = null,
     val confirmationEventTimestampMs: Long? = null,
     val supportingEvidence: List<String> = emptyList(),

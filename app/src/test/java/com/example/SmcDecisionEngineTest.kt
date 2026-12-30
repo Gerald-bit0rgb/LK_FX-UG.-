@@ -6,6 +6,7 @@ import com.example.core.SignalNotificationHelper
 import com.example.data.local.PreferencesStore
 import com.example.data.local.SignalStore
 import com.example.data.model.BreakMethod
+import com.example.data.model.BreakerBlock
 import com.example.data.model.Candle
 import com.example.data.model.FeedStatus
 import com.example.data.model.FvgZone
@@ -14,6 +15,11 @@ import com.example.data.model.MarketQuote
 import com.example.data.model.MitigationStatus
 import com.example.data.model.MtfConfig
 import com.example.data.model.OrderBlock
+import com.example.data.model.PdArrayType
+import com.example.data.model.PdArrayZoneClass
+import com.example.data.model.PremiumDiscountRange
+import com.example.data.model.RejectionBlock
+import com.example.data.model.SetupStatus
 import com.example.data.model.SignalDecision
 import com.example.data.model.SignalLifecycleStatus
 import com.example.data.model.SmcAnalysisResult
@@ -22,6 +28,7 @@ import com.example.data.model.StructureEvent
 import com.example.data.model.StructureEventType
 import com.example.data.model.StructureTier
 import com.example.data.model.Timeframe
+import com.example.domain.engine.MtfEngine
 import com.example.domain.engine.SignalSafetyValidator
 import com.example.domain.engine.SmcDecisionEngine
 import kotlinx.coroutines.flow.first
@@ -42,6 +49,17 @@ class SmcDecisionEngineTest {
 
     private val baseNowMs = 1_760_000_000_000L
     private val defaultCfg = MtfConfig(Timeframe.H4, Timeframe.H1, Timeframe.M15, minRiskReward = 1.5)
+
+    // Standard ETF dealing range: [1.07500 .. 1.08700] -> 50% equilibrium = 1.08100
+    // Discount < 1.08100, Premium > 1.08100
+    private val defaultEtfRange = PremiumDiscountRange(
+        swingHigh = 1.08700,
+        swingLow = 1.07500,
+        highTimeMs = baseNowMs - 8 * 3_600_000L,
+        lowTimeMs = baseNowMs - 24 * 3_600_000L,
+        currentPrice = 1.08020,
+        tier = StructureTier.EXTERNAL
+    )
 
     private fun buildClosedCandles(
         count: Int,
@@ -80,10 +98,13 @@ class SmcDecisionEngineTest {
         bias: MarketBias,
         fvgZones: List<FvgZone> = emptyList(),
         obs: List<OrderBlock> = emptyList(),
+        bbs: List<BreakerBlock> = emptyList(),
+        rbs: List<RejectionBlock> = emptyList(),
         events: List<StructureEvent> = emptyList(),
+        premiumDiscount: PremiumDiscountRange? = if (tf == "H1") defaultEtfRange else null,
         lastClosedIdx: Int = 34,
         atr: Double = 0.00100,
-        currentPrice: Double = 1.08110
+        currentPrice: Double = 1.08020
     ): SmcAnalysisResult = SmcAnalysisResult(
         symbol = symbol,
         timeframe = tf,
@@ -96,9 +117,11 @@ class SmcDecisionEngineTest {
         structureEvents = events,
         fvgs = fvgZones,
         orderBlocks = obs,
+        breakerBlocks = bbs,
+        rejectionBlocks = rbs,
         liquidityLevels = emptyList(),
         sweeps = emptyList(),
-        premiumDiscount = null,
+        premiumDiscount = premiumDiscount,
         displacements = emptyList(),
         consolidation = bias == MarketBias.RANGING,
         atrValue = atr,
@@ -106,6 +129,7 @@ class SmcDecisionEngineTest {
         summaryExplanation = "$tf $bias structure"
     )
 
+    // Strictly below ETF 50% equilibrium (1.08100): [1.07850 .. 1.08050]
     private fun makeHtfBullOb(tf: String = "H1"): OrderBlock = OrderBlock(
         id = "ob_bull_1",
         direction = MarketBias.BULLISH,
@@ -119,14 +143,15 @@ class SmcDecisionEngineTest {
         mitigation = MitigationStatus.UNMITIGATED
     )
 
+    // Strictly above ETF 50% equilibrium (1.08100): [1.08150 .. 1.08350]
     private fun makeHtfBearOb(tf: String = "H1"): OrderBlock = OrderBlock(
         id = "ob_bear_1",
         direction = MarketBias.BEARISH,
         originIndex = 5,
         timestampMs = baseNowMs - 12 * 3_600_000L,
         timeframe = tf,
-        upper = 1.08250,
-        lower = 1.08050,
+        upper = 1.08350,
+        lower = 1.08150,
         relatedBreakId = "brk_2",
         relatedBreakLabel = "BOS",
         mitigation = MitigationStatus.UNMITIGATED
@@ -137,7 +162,7 @@ class SmcDecisionEngineTest {
         type: StructureEventType,
         dir: MarketBias,
         level: Double = 1.08050,
-        breakPx: Double = 1.08120,
+        breakPx: Double = 1.08080,
         idx: Int = 18,
         ts: Long = baseNowMs - 30 * 60_000L,
         tf: String = "M15"
@@ -169,15 +194,16 @@ class SmcDecisionEngineTest {
         )
 
     @Test
-    fun `approves valid BUY signal on closed-candle CETF CHoCH after HTF PD array tap`() {
+    fun `approves valid BUY signal with bullish DTF, bullish ETF, Discount PD array, and CETF CHoCH inside array`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        // Confirmation candle index 33 dips into Discount OB [1.07850..1.08050] (low=1.07960) and closes bullish at 1.08090
         val cetfCandles = buildClosedCandles(
             35,
-            basePrice = 1.08100,
-            lowOverride = { if (it == 31) 1.07950 else null },
-            highOverride = { if (it == 33) 1.08200 else null },
-            closeOverride = { if (it == 33) 1.08160 else 1.08110 }
+            basePrice = 1.08080,
+            lowOverride = { if (it == 33) 1.07960 else null },
+            highOverride = { if (it == 33) 1.08120 else null },
+            closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
 
         val dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH)
@@ -196,14 +222,17 @@ class SmcDecisionEngineTest {
             dtfSmc = dtfSmc,
             etfSmc = etfSmc,
             cetfSmc = cetfSmc,
-            quote = liveQuote(price = 1.08120, spread = 0.00010),
+            quote = liveQuote(price = 1.08090, spread = 0.00010),
             nowMs = baseNowMs
         )
 
         assertTrue("Expected approved BUY signal, got rejections=${snap.rejectionReasons}", snap.isApprovedSignal)
         assertEquals(SignalDecision.BUY, snap.decision)
         assertEquals(StructureEventType.CHOCH, snap.confirmationEventType)
+        assertNotNull(snap.etfDealingRange)
         assertNotNull(snap.htfPdArrayInteraction)
+        assertEquals(33, snap.htfPdArrayInteraction!!.candleIndex)
+        assertEquals(PdArrayZoneClass.DISCOUNT, snap.htfPdArrayInteraction.pdArray.zoneClassification)
         assertNotNull(snap.signalPlan)
         val plan = snap.signalPlan!!
         assertTrue(plan.stopLoss < plan.entryMid && plan.entryMid < plan.takeProfit1 && plan.takeProfit1 < plan.takeProfit2)
@@ -211,22 +240,23 @@ class SmcDecisionEngineTest {
     }
 
     @Test
-    fun `approves valid SELL signal on closed-candle CETF MSS after HTF PD array tap`() {
+    fun `approves valid SELL signal with bearish DTF, bearish ETF, Premium PD array, and CETF MSS inside array`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        // Confirmation candle 33 wicks inside Bearish Premium OB [1.08150..1.08350] (high=1.08220) and closes bearish at 1.08080
         val cetfCandles = buildClosedCandles(
             35,
-            basePrice = 1.08000,
-            highOverride = { if (it == 30) 1.08120 else null },
-            lowOverride = { if (it == 33) 1.07850 else null },
-            closeOverride = { if (it == 33) 1.07890 else 1.07980 }
+            basePrice = 1.08120,
+            highOverride = { if (it == 33) 1.08220 else null },
+            lowOverride = { if (it == 33) 1.08050 else null },
+            closeOverride = { if (it == 33) 1.08080 else 1.08110 }
         )
 
         val dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BEARISH)
         val etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BEARISH, obs = listOf(makeHtfBearOb("H1")))
         val cetfSmc = makeSmcResult(
             "EURUSD", "M15", MarketBias.BEARISH,
-            events = listOf(makeEvent("mss_1", StructureEventType.MSS, MarketBias.BEARISH, level = 1.07950, breakPx = 1.07890, idx = 33, ts = cetfCandles[33].closeTimeMs))
+            events = listOf(makeEvent("mss_1", StructureEventType.MSS, MarketBias.BEARISH, level = 1.08100, breakPx = 1.08080, idx = 33, ts = cetfCandles[33].closeTimeMs))
         )
 
         val snap = SmcDecisionEngine.evaluateAnalyzed(
@@ -238,22 +268,253 @@ class SmcDecisionEngineTest {
             dtfSmc = dtfSmc,
             etfSmc = etfSmc,
             cetfSmc = cetfSmc,
-            quote = liveQuote(price = 1.07950, spread = 0.00010),
+            quote = liveQuote(price = 1.08110, spread = 0.00010),
             nowMs = baseNowMs
         )
 
         assertTrue("Expected approved SELL signal, got rejections=${snap.rejectionReasons}", snap.isApprovedSignal)
         assertEquals(SignalDecision.SELL, snap.decision)
         assertEquals(StructureEventType.MSS, snap.confirmationEventType)
+        assertEquals(PdArrayZoneClass.PREMIUM, snap.htfPdArrayInteraction!!.pdArray.zoneClassification)
         val plan = snap.signalPlan!!
         assertTrue(plan.stopLoss > plan.entryMid && plan.entryMid > plan.takeProfit1 && plan.takeProfit1 > plan.takeProfit2)
+    }
+
+    @Test
+    fun `rejects bullish PD array located in ETF Premium`() {
+        val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
+        val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        // Confirmation candle overlaps [1.08150..1.08350], which is ABOVE ETF equilibrium 1.08100 (Premium!)
+        val cetfCandles = buildClosedCandles(
+            35,
+            basePrice = 1.08200,
+            lowOverride = { if (it == 33) 1.08160 else null },
+            highOverride = { if (it == 33) 1.08320 else null },
+            closeOverride = { if (it == 33) 1.08300 else 1.08210 }
+        )
+
+        val bullishObInPremium = makeHtfBullOb("H1").copy(lower = 1.08150, upper = 1.08350)
+        val snap = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
+            etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(bullishObInPremium)),
+            cetfSmc = makeSmcResult("EURUSD", "M15", MarketBias.BULLISH, events = listOf(makeEvent("choch_prem", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 33, ts = cetfCandles[33].closeTimeMs))),
+            quote = liveQuote(price = 1.08250),
+            nowMs = baseNowMs
+        )
+
+        assertFalse("Bullish PD array in ETF Premium must be rejected", snap.isApprovedSignal)
+        assertEquals(SignalDecision.WAIT, snap.decision)
+        assertNull(snap.signalPlan)
+        assertTrue(snap.rejectionReasons.any { it.contains("Discount", ignoreCase = true) || it.contains("Premium", ignoreCase = true) })
+    }
+
+    @Test
+    fun `rejects bearish PD array located in ETF Discount`() {
+        val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
+        val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        val cetfCandles = buildClosedCandles(
+            35,
+            basePrice = 1.07950,
+            highOverride = { if (it == 33) 1.08020 else null },
+            lowOverride = { if (it == 33) 1.07880 else null },
+            closeOverride = { if (it == 33) 1.07900 else 1.07950 }
+        )
+
+        val bearishObInDiscount = makeHtfBearOb("H1").copy(lower = 1.07850, upper = 1.08050)
+        val snap = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BEARISH),
+            etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BEARISH, obs = listOf(bearishObInDiscount)),
+            cetfSmc = makeSmcResult("EURUSD", "M15", MarketBias.BEARISH, events = listOf(makeEvent("mss_disc", StructureEventType.MSS, MarketBias.BEARISH, idx = 33, ts = cetfCandles[33].closeTimeMs))),
+            quote = liveQuote(price = 1.07950),
+            nowMs = baseNowMs
+        )
+
+        assertFalse("Bearish PD array in ETF Discount must be rejected", snap.isApprovedSignal)
+        assertEquals(SignalDecision.WAIT, snap.decision)
+        assertNull(snap.signalPlan)
+        assertTrue(snap.rejectionReasons.any { it.contains("Premium", ignoreCase = true) || it.contains("Discount", ignoreCase = true) })
+    }
+
+    @Test
+    fun `rejects PD array crossing equilibrium or located at exact 50 pct equilibrium`() {
+        val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
+        val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        val cetfCandles = buildClosedCandles(
+            35,
+            basePrice = 1.08100,
+            lowOverride = { if (it == 33) 1.08020 else null },
+            highOverride = { if (it == 33) 1.08180 else null },
+            closeOverride = { if (it == 33) 1.08150 else 1.08110 }
+        )
+
+        // Equilibrium is 1.08100; [1.08050 .. 1.08150] crosses 50% equilibrium
+        val crossingOb = makeHtfBullOb("H1").copy(lower = 1.08050, upper = 1.08150)
+        val crossSnap = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
+            etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(crossingOb)),
+            cetfSmc = makeSmcResult("EURUSD", "M15", MarketBias.BULLISH, events = listOf(makeEvent("choch_cross", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 33, ts = cetfCandles[33].closeTimeMs))),
+            quote = liveQuote(price = 1.08100),
+            nowMs = baseNowMs
+        )
+        assertFalse("PD array crossing 50% equilibrium must be rejected", crossSnap.isApprovedSignal)
+        assertEquals(SignalDecision.WAIT, crossSnap.decision)
+        assertNull(crossSnap.signalPlan)
+        assertTrue(crossSnap.rejectionReasons.any { it.contains("equilibrium", ignoreCase = true) })
+
+        // Exact 50% equilibrium: upper == 1.08100 (or exact 1.08100..1.08100)
+        val exactEqOb = makeHtfBullOb("H1").copy(lower = 1.08020, upper = 1.08100)
+        val eqSnap = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
+            etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(exactEqOb)),
+            cetfSmc = makeSmcResult("EURUSD", "M15", MarketBias.BULLISH, events = listOf(makeEvent("choch_eq", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 33, ts = cetfCandles[33].closeTimeMs))),
+            quote = liveQuote(price = 1.08100),
+            nowMs = baseNowMs
+        )
+        assertFalse("PD array at exact 50% equilibrium must be rejected", eqSnap.isApprovedSignal)
+        assertEquals(SignalDecision.WAIT, eqSnap.decision)
+        assertNull(eqSnap.signalPlan)
+        assertTrue(eqSnap.rejectionReasons.any { it.contains("equilibrium", ignoreCase = true) })
+    }
+
+    @Test
+    fun `rejects missing or invalid ETF dealing range and never substitutes DTF dealing range`() {
+        val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
+        val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        val cetfCandles = buildClosedCandles(
+            35,
+            basePrice = 1.08080,
+            lowOverride = { if (it == 33) 1.07960 else null },
+            closeOverride = { if (it == 33) 1.08090 else 1.08085 }
+        )
+
+        // DTF has a wide range making everything look Discount, while ETF dealing range is MISSING (null)
+        val dtfWideRange = defaultEtfRange.copy(swingHigh = 1.15000, swingLow = 1.05000)
+        val missingEtfSnap = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH, premiumDiscount = dtfWideRange),
+            etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(makeHtfBullOb("H1")), premiumDiscount = null),
+            cetfSmc = makeSmcResult("EURUSD", "M15", MarketBias.BULLISH, events = listOf(makeEvent("choch_no_etf_pd", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 33, ts = cetfCandles[33].closeTimeMs))),
+            quote = liveQuote(),
+            nowMs = baseNowMs
+        )
+        assertFalse("Missing ETF dealing range must not be substituted with DTF dealing range", missingEtfSnap.isApprovedSignal)
+        assertEquals(SignalDecision.WAIT, missingEtfSnap.decision)
+        assertNull(missingEtfSnap.signalPlan)
+        assertTrue(missingEtfSnap.rejectionReasons.any { it.contains("ETF", ignoreCase = true) && it.contains("dealing range", ignoreCase = true) })
+
+        // Verify direct isolation: Bullish ETF OB [1.08150..1.08350] is in ETF Premium (eq=1.08100) even though DTF eq is 1.10000
+        val bullishObInEtfPremium = makeHtfBullOb("H1").copy(lower = 1.08150, upper = 1.08350)
+        val etfExtracted = SmcDecisionEngine.extractHtfPdArrays(
+            direction = MarketBias.BULLISH,
+            dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH, premiumDiscount = dtfWideRange),
+            etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(bullishObInEtfPremium), premiumDiscount = defaultEtfRange)
+        )
+        assertTrue("ETF OB in ETF Premium must be excluded regardless of DTF dealing range", etfExtracted.isEmpty())
+
+        // Verify MtfEngine also ignores DTF dealing range when ETF dealing range is missing
+        val mtfNoEtfPd = MtfEngine.analyze(
+            symbol = "EURUSD",
+            config = defaultCfg.copy(requirePdAlignment = true, requireEtfConfirmation = false),
+            dtf = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH, premiumDiscount = dtfWideRange, currentPrice = 1.08020),
+            mtf = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, premiumDiscount = null),
+            etf = makeSmcResult("EURUSD", "M15", MarketBias.BULLISH)
+        )
+        val pdCheck = mtfNoEtfPd.validationChecks.first { it.title.contains("Premium / Discount", ignoreCase = true) }
+        assertFalse("MtfEngine must not use DTF dealing range as ETF fallback", pdCheck.passed)
+    }
+
+    @Test
+    fun `rejects when CETF confirmation candle is outside qualifying PD array even if an earlier CETF bar interacted`() {
+        val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
+        val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+
+        // Bar 30 dips into Discount OB [1.07850..1.08050],
+        // Bar 33 (actual CHoCH confirmation candle) trades completely ABOVE the OB [1.08160..1.08240]
+        val cetfCandles = buildClosedCandles(
+            35,
+            basePrice = 1.08180,
+            lowOverride = { if (it == 30) 1.07950 else if (it == 33) 1.08160 else 1.08165 },
+            highOverride = { if (it == 33) 1.08240 else 1.08200 },
+            closeOverride = { if (it == 33) 1.08220 else 1.08185 }
+        )
+
+        val snapWithEarlyTap = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
+            etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(makeHtfBullOb("H1"))),
+            cetfSmc = makeSmcResult(
+                "EURUSD", "M15", MarketBias.BULLISH,
+                events = listOf(makeEvent("choch_late", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 33, ts = cetfCandles[33].closeTimeMs))
+            ),
+            quote = liveQuote(price = 1.08220),
+            nowMs = baseNowMs
+        )
+        assertFalse("Earlier tap must NOT substitute for confirmation candle inside PD array", snapWithEarlyTap.isApprovedSignal)
+        assertEquals(SignalDecision.WAIT, snapWithEarlyTap.decision)
+        assertNull(snapWithEarlyTap.htfPdArrayInteraction)
+        assertNull(snapWithEarlyTap.signalPlan)
+        assertTrue(snapWithEarlyTap.rejectionReasons.any { it.contains("earlier", ignoreCase = true) || it.contains("outside", ignoreCase = true) })
+
+        // Completely outside (neither earlier bar nor confirmation candle ever touched [1.07850..1.08050])
+        val allOutsideCandles = buildClosedCandles(
+            35,
+            basePrice = 1.08250,
+            lowOverride = { 1.08200 },
+            closeOverride = { 1.08260 }
+        )
+        val snapAllOutside = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = allOutsideCandles,
+            dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
+            etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(makeHtfBullOb("H1"))),
+            cetfSmc = makeSmcResult(
+                "EURUSD", "M15", MarketBias.BULLISH,
+                events = listOf(makeEvent("choch_out", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 33, ts = allOutsideCandles[33].closeTimeMs))
+            ),
+            quote = liveQuote(price = 1.08260),
+            nowMs = baseNowMs
+        )
+        assertFalse("Confirmation candle completely outside PD array must be rejected", snapAllOutside.isApprovedSignal)
+        assertEquals(SignalDecision.WAIT, snapAllOutside.decision)
+        assertNull(snapAllOutside.signalPlan)
     }
 
     @Test
     fun `rejects BOS-only confirmation on CETF`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
-        val cetfCandles = buildClosedCandles(35, basePrice = 1.08100, lowOverride = { if (it == 31) 1.07950 else null })
+        val cetfCandles = buildClosedCandles(35, basePrice = 1.08080, lowOverride = { if (it == 33) 1.07960 else null })
 
         val snap = SmcDecisionEngine.evaluateAnalyzed(
             symbol = "EURUSD",
@@ -271,6 +532,41 @@ class SmcDecisionEngineTest {
         assertFalse("BOS alone must NEVER qualify", snap.isApprovedSignal)
         assertEquals(SignalDecision.WAIT, snap.decision)
         assertNull(snap.signalPlan)
+    }
+
+    @Test
+    fun `rejects unclosed confirmation candle cleanly`() {
+        val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
+        val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        val unclosedConfirmCetf = buildClosedCandles(
+            35,
+            basePrice = 1.08080,
+            lowOverride = { if (it == 34) 1.07950 else null },
+            highOverride = { if (it == 34) 1.08120 else null },
+            closeOverride = { if (it == 34) 1.08100 else 1.08085 },
+            closedOverride = { it != 34 } // Latest confirmation bar is still forming!
+        )
+
+        val snap = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = unclosedConfirmCetf,
+            dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
+            etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(makeHtfBullOb("H1"))),
+            cetfSmc = makeSmcResult(
+                "EURUSD", "M15", MarketBias.BULLISH,
+                events = listOf(makeEvent("choch_live", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 34, ts = unclosedConfirmCetf[34].closeTimeMs))
+            ),
+            quote = liveQuote(price = 1.08100),
+            nowMs = baseNowMs
+        )
+
+        assertFalse("Unclosed confirmation candle must NEVER qualify", snap.isApprovedSignal)
+        assertEquals(SignalDecision.WAIT, snap.decision)
+        assertNull(snap.signalPlan)
+        assertTrue(snap.rejectionReasons.any { it.contains("unclosed", ignoreCase = true) })
     }
 
     @Test
@@ -306,7 +602,7 @@ class SmcDecisionEngineTest {
     fun `rejects DTF and ETF disagreement or ranging bias`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
-        val cetfCandles = buildClosedCandles(35, basePrice = 1.08100, lowOverride = { if (it == 31) 1.07950 else null })
+        val cetfCandles = buildClosedCandles(35, basePrice = 1.08080, lowOverride = { if (it == 33) 1.07960 else null })
 
         val mismatch = SmcDecisionEngine.evaluateAnalyzed(
             symbol = "EURUSD",
@@ -340,14 +636,55 @@ class SmcDecisionEngineTest {
     }
 
     @Test
+    fun `recognizes all supported Discount PD-array types FVG IFVG BB RB`() {
+        val bullFvg = FvgZone(
+            id = "fvg_1", direction = MarketBias.BULLISH, formationIndex = 5,
+            timestampMs = baseNowMs - 10 * 3_600_000L, timeframe = "H1",
+            upper = 1.07980, lower = 1.07880,
+            mitigation = MitigationStatus.UNMITIGATED, mitigationPercent = 0.0
+        )
+        val bullIfvg = bullFvg.copy(id = "ifvg_1", isInversion = true)
+        val bullBb = BreakerBlock(
+            id = "bb_1", direction = MarketBias.BULLISH, originIndex = 4,
+            timestampMs = baseNowMs - 11 * 3_600_000L, timeframe = "H1",
+            upper = 1.07960, lower = 1.07860,
+            mitigation = MitigationStatus.UNMITIGATED
+        )
+        val bullRb = RejectionBlock(
+            id = "rb_1", direction = MarketBias.BULLISH, originIndex = 6,
+            timestampMs = baseNowMs - 9 * 3_600_000L, timeframe = "H1",
+            upper = 1.07940, lower = 1.07840, wickRatio = 0.65,
+            mitigation = MitigationStatus.UNMITIGATED
+        )
+        val etfSmc = makeSmcResult(
+            "EURUSD", "H1", MarketBias.BULLISH,
+            fvgZones = listOf(bullFvg, bullIfvg),
+            bbs = listOf(bullBb),
+            rbs = listOf(bullRb)
+        )
+        val extracted = SmcDecisionEngine.extractHtfPdArrays(
+            MarketBias.BULLISH,
+            makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
+            etfSmc
+        )
+        val types = extracted.map { it.type }.toSet()
+        assertTrue(PdArrayType.FVG in types)
+        assertTrue(PdArrayType.INVERSION_FVG in types)
+        assertTrue(PdArrayType.BREAKER_BLOCK in types)
+        assertTrue(PdArrayType.REJECTION_BLOCK in types)
+        assertTrue(extracted.all { it.zoneClassification == PdArrayZoneClass.DISCOUNT })
+    }
+
+    @Test
     fun `rejects stale candles and wide spread relative to risk`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
         val staleCetf = buildClosedCandles(
             35,
-            basePrice = 1.08100,
+            basePrice = 1.08080,
             endTimeMs = baseNowMs - 6 * 3_600_000L, // 6h old on M15 -> stale!
-            lowOverride = { if (it == 31) 1.07950 else null }
+            lowOverride = { if (it == 33) 1.07960 else null },
+            closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
 
         val staleSnap = SmcDecisionEngine.evaluateAnalyzed(
@@ -367,9 +704,9 @@ class SmcDecisionEngineTest {
 
         val freshCetf = buildClosedCandles(
             35,
-            basePrice = 1.08100,
-            lowOverride = { if (it == 31) 1.07950 else null },
-            closeOverride = { if (it == 33) 1.08160 else 1.08110 }
+            basePrice = 1.08080,
+            lowOverride = { if (it == 33) 1.07960 else null },
+            closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
         val wideSpreadSnap = SmcDecisionEngine.evaluateAnalyzed(
             symbol = "EURUSD",
@@ -380,7 +717,7 @@ class SmcDecisionEngineTest {
             dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
             etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(makeHtfBullOb("H1"))),
             cetfSmc = makeSmcResult("EURUSD", "M15", MarketBias.BULLISH, events = listOf(makeEvent("choch_ws", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 33, ts = freshCetf[33].closeTimeMs))),
-            quote = liveQuote(price = 1.08120, spread = 0.00200), // spread huge relative to risk
+            quote = liveQuote(price = 1.08090, spread = 0.00200), // spread huge relative to risk
             nowMs = baseNowMs
         )
         assertFalse("Excessive spread relative to risk must be rejected", wideSpreadSnap.isApprovedSignal)
@@ -388,7 +725,7 @@ class SmcDecisionEngineTest {
     }
 
     @Test
-    fun `prevents duplicate notifications for the same CETF event key while allowing distinct events`() {
+    fun `prevents duplicate notifications and duplicate approval for the same CETF event key`() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val store = SignalStore(ctx, "dedup_test_${System.nanoTime()}")
         val key1 = SignalSafetyValidator.buildEventKey("EURUSD", defaultCfg, StructureEventType.CHOCH, 1_000L)
@@ -397,6 +734,33 @@ class SmcDecisionEngineTest {
         assertTrue(store.markSignalNotificationSent(key1))
         assertFalse("Same CETF event key must not alert twice", store.markSignalNotificationSent(key1))
         assertTrue("Distinct new CETF event key must alert once", store.markSignalNotificationSent(key2))
+
+        // Verify engine duplicate prevention blocks already-approved CETF confirmation event
+        val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
+        val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        val cetfCandles = buildClosedCandles(
+            35,
+            basePrice = 1.08080,
+            lowOverride = { if (it == 33) 1.07960 else null },
+            closeOverride = { if (it == 33) 1.08090 else 1.08085 }
+        )
+        val evTs = cetfCandles[33].closeTimeMs
+        val evKey = SignalSafetyValidator.buildEventKey("EURUSD", defaultCfg, StructureEventType.CHOCH, evTs)
+        val dupSnap = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
+            etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(makeHtfBullOb("H1"))),
+            cetfSmc = makeSmcResult("EURUSD", "M15", MarketBias.BULLISH, events = listOf(makeEvent("choch_dup", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 33, ts = evTs))),
+            quote = liveQuote(price = 1.08090, spread = 0.00010),
+            recentApprovedEventKeys = setOf(evKey),
+            nowMs = baseNowMs
+        )
+        assertFalse("Duplicate confirmation event key must not be approved twice", dupSnap.isApprovedSignal)
+        assertTrue(dupSnap.rejectionReasons.any { it.contains("Duplicate", ignoreCase = true) || it.contains("already sent", ignoreCase = true) })
     }
 
     @Test
@@ -405,9 +769,9 @@ class SmcDecisionEngineTest {
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
         val cetfCandles = buildClosedCandles(
             35,
-            basePrice = 1.08100,
-            lowOverride = { if (it == 31) 1.07950 else null },
-            closeOverride = { if (it == 33) 1.08160 else 1.08110 }
+            basePrice = 1.08080,
+            lowOverride = { if (it == 33) 1.07960 else null },
+            closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
         val base = SmcDecisionEngine.evaluateAnalyzed(
             symbol = "EURUSD",
@@ -418,18 +782,16 @@ class SmcDecisionEngineTest {
             dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
             etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(makeHtfBullOb("H1"))),
             cetfSmc = makeSmcResult("EURUSD", "M15", MarketBias.BULLISH, events = listOf(makeEvent("choch_lc", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 33, ts = cetfCandles[33].closeTimeMs))),
-            quote = liveQuote(price = 1.08120, spread = 0.00010),
+            quote = liveQuote(price = 1.08090, spread = 0.00010),
             nowMs = baseNowMs
         )
         assertTrue(base.isApprovedSignal)
         val plan = base.signalPlan!!
 
-        // Expiry before entry
         assertEquals(
             SignalLifecycleStatus.EXPIRED,
             SignalSafetyValidator.evaluateLifecycleTransition(base, livePrice = plan.takeProfit1, nowMs = base.expiresAtMs + 1L)
         )
-        // Entry -> TP1 -> Breakeven -> TP2
         assertEquals(
             SignalLifecycleStatus.ENTRY_REACHED,
             SignalSafetyValidator.evaluateLifecycleTransition(base, livePrice = plan.entryMid, nowMs = baseNowMs + 10_000L)
@@ -468,7 +830,6 @@ class SmcDecisionEngineTest {
         assertTrue("XAUUSD" in prefs.manualWatchlistSymbols)
         assertEquals(setOf("BTCUSDT", "ETHUSDT"), prefs.autoWatchlistSymbols)
 
-        // Scanner removes BTCUSDT (no longer aligned) and adds GBPUSD — manual must remain untouched
         store.updateAutoWatchlistSymbols(setOf("ETHUSDT", "GBPUSD"))
         prefs = store.preferencesFlow.first()
         assertTrue("EURUSD" in prefs.manualWatchlistSymbols)
@@ -479,14 +840,14 @@ class SmcDecisionEngineTest {
     }
 
     @Test
-    fun `signal notification text contains full DTF ETF CETF plan with zero AI branding`() {
+    fun `signal notification text contains DTF ETF CETF plan, Discount classification, PD array type, with zero AI branding`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
         val cetfCandles = buildClosedCandles(
             35,
-            basePrice = 1.08100,
-            lowOverride = { if (it == 31) 1.07950 else null },
-            closeOverride = { if (it == 33) 1.08160 else 1.08110 }
+            basePrice = 1.08080,
+            lowOverride = { if (it == 33) 1.07960 else null },
+            closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
         val snap = SmcDecisionEngine.evaluateAnalyzed(
             symbol = "EURUSD",
@@ -497,7 +858,7 @@ class SmcDecisionEngineTest {
             dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
             etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(makeHtfBullOb("H1"))),
             cetfSmc = makeSmcResult("EURUSD", "M15", MarketBias.BULLISH, events = listOf(makeEvent("choch_notif", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 33, ts = cetfCandles[33].closeTimeMs))),
-            quote = liveQuote(price = 1.08120, spread = 0.00010),
+            quote = liveQuote(price = 1.08090, spread = 0.00010),
             nowMs = baseNowMs
         )
         val payload = SignalNotificationHelper.buildSmcSignalNotificationText(snap)
@@ -506,9 +867,9 @@ class SmcDecisionEngineTest {
         assertTrue(title.contains("EURUSD") && title.contains("BUY"))
         assertTrue(shortBody.startsWith("Entry "))
         assertTrue(shortBody.contains("SL ") && shortBody.contains("TP1 ") && shortBody.contains("TP2 "))
-        assertTrue(shortBody.contains("H4") && shortBody.contains("H1") && shortBody.contains("M15"))
+        assertTrue(shortBody.contains("Discount") && shortBody.contains("OB"))
         assertTrue(expanded.contains("Entry:") && expanded.contains("SL:") && expanded.contains("TP1:") && expanded.contains("TP2:"))
-        assertTrue(expanded.contains("CHoCH", ignoreCase = true))
+        assertTrue(expanded.contains("Discount") && expanded.contains("CHoCH", ignoreCase = true))
         assertFalse("Notification must not reference AI/Gemini", (title + shortBody + expanded).contains("Gemini", ignoreCase = true))
         assertFalse("Notification must not reference AI provider", (title + shortBody + expanded).contains("OpenAI", ignoreCase = true))
     }
@@ -516,7 +877,7 @@ class SmcDecisionEngineTest {
     @Test
     fun `notification helpers return false when POST_NOTIFICATIONS is not granted`() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
-        val app = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
         org.robolectric.Shadows.shadowOf(app).denyPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
 
         assertFalse(SignalNotificationHelper.notifyTestSignalPreview(ctx))
@@ -529,7 +890,7 @@ class SmcDecisionEngineTest {
     }
 
     @Test
-    fun `SignalStore in-memory cache stays consistent across saveSnapshot and updateLifecycle`() {
+    fun `SignalStore in-memory cache stays consistent and persists etfDealingRange and zoneClassification`() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val scope = "cache_test_${System.nanoTime()}"
         val store = SignalStore(ctx, scope)
@@ -538,9 +899,9 @@ class SmcDecisionEngineTest {
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
         val cetfCandles = buildClosedCandles(
             35,
-            basePrice = 1.08100,
-            lowOverride = { if (it == 31) 1.07950 else null },
-            closeOverride = { if (it == 33) 1.08160 else 1.08110 }
+            basePrice = 1.08080,
+            lowOverride = { if (it == 33) 1.07960 else null },
+            closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
         val snap = SmcDecisionEngine.evaluateAnalyzed(
             symbol = "EURUSD",
@@ -551,7 +912,7 @@ class SmcDecisionEngineTest {
             dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
             etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(makeHtfBullOb("H1"))),
             cetfSmc = makeSmcResult("EURUSD", "M15", MarketBias.BULLISH, events = listOf(makeEvent("choch_cache", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 33, ts = cetfCandles[33].closeTimeMs))),
-            quote = liveQuote(price = 1.08120, spread = 0.00010),
+            quote = liveQuote(price = 1.08090, spread = 0.00010),
             nowMs = baseNowMs
         )
 
@@ -560,45 +921,42 @@ class SmcDecisionEngineTest {
         store.updateLifecycle(snap.id, SignalLifecycleStatus.ENTRY_REACHED, 1.07950, baseNowMs + 5_000L)
         assertEquals(SignalLifecycleStatus.ENTRY_REACHED, store.loadHistory().first().lifecycleStatus)
 
-        // Clear cache and verify SharedPreferences persistence matches
         SignalStore.clearCacheForScope(scope)
         val reloaded = SignalStore(ctx, scope).loadHistory()
         assertEquals(1, reloaded.size)
-        assertEquals(SignalLifecycleStatus.ENTRY_REACHED, reloaded.first().lifecycleStatus)
+        val first = reloaded.first()
+        assertEquals(SignalLifecycleStatus.ENTRY_REACHED, first.lifecycleStatus)
+        assertNotNull(first.etfDealingRange)
+        assertEquals(defaultEtfRange.equilibrium, first.etfDealingRange!!.equilibrium, 1e-6)
+        assertEquals(PdArrayZoneClass.DISCOUNT, first.htfPdArrayInteraction?.pdArray?.zoneClassification)
     }
 
     @Test
     fun `editable SpreadGuardConfig controls spread threshold, custom spread override, and advisory mode`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        // Bar 33 (confirmation bar) overlaps Bearish Premium OB [1.08060..1.08140] (with etfRange eq=1.08000)
+        val sgEtfRange = defaultEtfRange.copy(swingHigh = 1.08500, swingLow = 1.07500) // eq = 1.08000
         val cetfCandles = buildClosedCandles(
             35,
-            basePrice = 1.08080,
-            highOverride = { if (it == 30) 1.08115 else 1.08090 },
-            lowOverride = { if (it == 33) 1.07980 else 1.08065 },
+            basePrice = 1.08070,
+            highOverride = { if (it == 33) 1.08095 else 1.08080 },
+            lowOverride = { if (it == 33) 1.07980 else 1.08060 },
             closeOverride = { if (it == 33) 1.08000 else 1.08075 }
         )
 
         val dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BEARISH)
         val etfSmc = makeSmcResult(
             "EURUSD", "H1", MarketBias.BEARISH,
-            obs = listOf(makeHtfBearOb("H1").copy(lower = 1.08060, upper = 1.08140))
+            obs = listOf(makeHtfBearOb("H1").copy(lower = 1.08060, upper = 1.08140)),
+            premiumDiscount = sgEtfRange
         )
-        val cetfSmc = makeSmcResult(
-            "EURUSD", "M15", MarketBias.BEARISH,
-            atr = 0.00020,
-            events = listOf(
-                makeEvent(
-                    "choch_sg",
-                    StructureEventType.CHOCH,
-                    MarketBias.BEARISH,
-                    level = 1.08050,
-                    breakPx = 1.08000,
-                    idx = 33,
-                    ts = cetfCandles[33].closeTimeMs
-                )
-            )
+        val interaction33 = SmcDecisionEngine.findHtfPdArrayInteraction(
+            SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc),
+            cetfCandles,
+            33
         )
+        assertNotNull(interaction33)
         val quote15 = liveQuote(symbol = "EURUSD", price = 1.08093, spread = 0.00015)
 
         // With a tight risk (~0.00034), a 0.00015 spread is ~44% of risk:
@@ -613,11 +971,7 @@ class SmcDecisionEngineTest {
             dtfBias = MarketBias.BEARISH,
             etfBias = MarketBias.BEARISH,
             cetfBias = MarketBias.BEARISH,
-            htfPdInteraction = SmcDecisionEngine.findHtfPdArrayInteraction(
-                SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc),
-                cetfCandles,
-                33
-            ),
+            htfPdInteraction = interaction33,
             confirmationEventType = StructureEventType.CHOCH,
             confirmationCandleClosed = true,
             entryLow = 1.08080,
@@ -629,7 +983,9 @@ class SmcDecisionEngineTest {
             quote = quote15,
             minRiskReward = 1.5,
             nowMs = baseNowMs,
-            spreadGuard = SpreadGuardConfig()
+            spreadGuard = SpreadGuardConfig(),
+            etfDealingRange = sgEtfRange,
+            confirmationBreakCandleIndex = 33
         )
         assertFalse("Default 25% Spread Guard should reject 44% spread/risk", vDefault.approved)
         assertTrue(vDefault.rejectionReasons.any { it.contains("Spread Guard", ignoreCase = true) })
@@ -645,11 +1001,7 @@ class SmcDecisionEngineTest {
             dtfBias = MarketBias.BEARISH,
             etfBias = MarketBias.BEARISH,
             cetfBias = MarketBias.BEARISH,
-            htfPdInteraction = SmcDecisionEngine.findHtfPdArrayInteraction(
-                SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc),
-                cetfCandles,
-                33
-            ),
+            htfPdInteraction = interaction33,
             confirmationEventType = StructureEventType.CHOCH,
             confirmationCandleClosed = true,
             entryLow = 1.08080,
@@ -661,7 +1013,9 @@ class SmcDecisionEngineTest {
             quote = quote15,
             minRiskReward = 1.5,
             nowMs = baseNowMs,
-            spreadGuard = SpreadGuardConfig(enabled = true, maxSpreadToRiskPct = 50.0)
+            spreadGuard = SpreadGuardConfig(enabled = true, maxSpreadToRiskPct = 50.0),
+            etfDealingRange = sgEtfRange,
+            confirmationBreakCandleIndex = 33
         )
         assertTrue("50% limit should approve 44% spread/risk, got ${vRaisedLimit.rejectionReasons}", vRaisedLimit.approved)
 
@@ -676,11 +1030,7 @@ class SmcDecisionEngineTest {
             dtfBias = MarketBias.BEARISH,
             etfBias = MarketBias.BEARISH,
             cetfBias = MarketBias.BEARISH,
-            htfPdInteraction = SmcDecisionEngine.findHtfPdArrayInteraction(
-                SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc),
-                cetfCandles,
-                33
-            ),
+            htfPdInteraction = interaction33,
             confirmationEventType = StructureEventType.CHOCH,
             confirmationCandleClosed = true,
             entryLow = 1.08080,
@@ -697,7 +1047,9 @@ class SmcDecisionEngineTest {
                 maxSpreadToRiskPct = 25.0,
                 useCustomSpread = true,
                 customSpreadBySymbol = mapOf("EURUSD" to 0.00005)
-            )
+            ),
+            etfDealingRange = sgEtfRange,
+            confirmationBreakCandleIndex = 33
         )
         assertTrue("Custom spread override 0.00005 should pass 25% guard", vCustom.approved)
 
@@ -712,11 +1064,7 @@ class SmcDecisionEngineTest {
             dtfBias = MarketBias.BEARISH,
             etfBias = MarketBias.BEARISH,
             cetfBias = MarketBias.BEARISH,
-            htfPdInteraction = SmcDecisionEngine.findHtfPdArrayInteraction(
-                SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc),
-                cetfCandles,
-                33
-            ),
+            htfPdInteraction = interaction33,
             confirmationEventType = StructureEventType.CHOCH,
             confirmationCandleClosed = true,
             entryLow = 1.08080,
@@ -728,7 +1076,9 @@ class SmcDecisionEngineTest {
             quote = quote15.copy(updatedAtMs = baseNowMs - 200_000L), // older than 120s
             minRiskReward = 1.5,
             nowMs = baseNowMs,
-            spreadGuard = SpreadGuardConfig(enabled = false, maxQuoteAgeSec = 120)
+            spreadGuard = SpreadGuardConfig(enabled = false, maxQuoteAgeSec = 120),
+            etfDealingRange = sgEtfRange,
+            confirmationBreakCandleIndex = 33
         )
         assertTrue("Disabled Spread Guard should not block approval", vAdvisory.approved)
         val guardItem = vAdvisory.checks.first { it.name.contains("Spread Guard") }
@@ -745,11 +1095,7 @@ class SmcDecisionEngineTest {
             dtfBias = MarketBias.BEARISH,
             etfBias = MarketBias.BEARISH,
             cetfBias = MarketBias.BEARISH,
-            htfPdInteraction = SmcDecisionEngine.findHtfPdArrayInteraction(
-                SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc),
-                cetfCandles,
-                33
-            ),
+            htfPdInteraction = interaction33,
             confirmationEventType = StructureEventType.CHOCH,
             confirmationCandleClosed = true,
             entryLow = 1.08080,
@@ -761,7 +1107,9 @@ class SmcDecisionEngineTest {
             quote = quote15.copy(updatedAtMs = baseNowMs - 200_000L),
             minRiskReward = 1.5,
             nowMs = baseNowMs,
-            spreadGuard = SpreadGuardConfig(enabled = true, maxSpreadToRiskPct = 50.0, maxQuoteAgeSec = 300)
+            spreadGuard = SpreadGuardConfig(enabled = true, maxSpreadToRiskPct = 50.0, maxQuoteAgeSec = 300),
+            etfDealingRange = sgEtfRange,
+            confirmationBreakCandleIndex = 33
         )
         assertTrue("Extended quote age 300s should accept 200s-old quote", vExtendedAge.approved)
     }
