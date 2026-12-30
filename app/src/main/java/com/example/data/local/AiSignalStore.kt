@@ -101,7 +101,7 @@ class AiSignalStore(context: Context, userScopeId: String = "guest") {
                 dtf = snap.dtf.copy(annotations = emptyList()),
                 etf = snap.etf.copy(annotations = emptyList()),
                 cetf = snap.cetf.copy(annotations = emptyList()),
-                providerLabel = "Custom Gemini Key #1",
+                providerLabel = snap.providerLabel,
                 drawingsGeneratedByKey2 = false
             )
             root.put(sym, encodeSnapshot(stripped))
@@ -203,7 +203,10 @@ class AiSignalStore(context: Context, userScopeId: String = "guest") {
         val etf = decodeTfAnalysis(o.getJSONObject("etf"))
         val cetf = decodeTfAnalysis(o.getJSONObject("cetf"))
         val providerLabel = o.optString("providerLabel", "Google Gemini")
-        val isKey1 = providerLabel.startsWith("Custom Gemini Key #1")
+        // Open-chart snapshots are never trade-authorizing, regardless of which Gemini
+        // provider generated them. Keep the legacy Key #1 label readable for saved data.
+        val isOpenChart = providerLabel.startsWith("Custom Gemini Key #1") ||
+            providerLabel.startsWith("Open Chart", ignoreCase = true)
         return AiSmcAnalysisSnapshot(
             id = o.optString("id"),
             symbol = o.optString("symbol"),
@@ -223,7 +226,7 @@ class AiSignalStore(context: Context, userScopeId: String = "guest") {
             conflictingEvidence = jsonStringList(o.optJSONArray("conflictingEvidence")),
             missingConfirmations = jsonStringList(o.optJSONArray("missingConfirmations")),
             invalidatingConditions = jsonStringList(o.optJSONArray("invalidatingConditions")),
-            signalPlan = if (isKey1) null else o.optJSONObject("signalPlan")?.let(::decodeSignalPlan),
+            signalPlan = if (isOpenChart) null else o.optJSONObject("signalPlan")?.let(::decodeSignalPlan),
             safetyValidation = decodeSafety(o.optJSONObject("safetyValidation")),
             comparison = o.optJSONObject("comparison")?.let(::decodeComparison),
             lifecycleStatus = runCatching {

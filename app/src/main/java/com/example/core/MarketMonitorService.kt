@@ -26,6 +26,7 @@ import com.example.data.model.ProviderType
 import com.example.data.model.SupportedInstruments
 import com.example.data.network.MarketDataService
 import com.example.domain.engine.AiSafetyValidator
+import com.example.domain.engine.AlgorithmicSmcEngine
 import com.example.domain.engine.MtfEngine
 import com.example.domain.engine.SessionEngine
 import com.example.domain.engine.SmcEngine
@@ -38,6 +39,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -190,7 +196,30 @@ class MarketMonitorService : Service() {
                     val allActiveAlerts = (guestAlerts + cloudAlerts).distinctBy { it.id.ifBlank { "${it.symbol}_${it.targetValue}" } }
                     val allOpenTrades = (guestTrades + cloudTrades).distinctBy { it.id.ifBlank { "${it.symbol}_${it.entryPrice}" } }
 
-                    val watchedSymbols = prefs.watchlistSymbols
+                    // Automatic pair discovery: DTF/ETF alignment only adds candidates.
+                    // CETF remains the AI entry-confirmation stage, not an auto-add gate.
+                    val discoveryNow = System.currentTimeMillis()
+                    val lastDiscovery = dedupPrefs.getLong(KEY_LAST_AUTO_DISCOVERY_MS, 0L)
+                    if (discoveryNow - lastDiscovery >= AUTO_DISCOVERY_INTERVAL_MS) {
+                        try {
+                            val aligned = discoverAlignedPairs(marketService, prefs, discoveryNow)
+                            if (aligned.isNotEmpty()) {
+                                val mergedWatchlist = prefsStore.preferencesFlow.first().watchlistSymbols + aligned
+                                prefsStore.updateWatchlistSymbols(mergedWatchlist)
+                                Log.i(TAG, "Auto-discovery added ${(mergedWatchlist - prefs.watchlistSymbols).size} aligned pair(s)")
+                            } else {
+                                Log.i(TAG, "Auto-discovery completed: no new DTF/ETF-aligned pairs")
+                            }
+                            dedupPrefs.edit().putLong(KEY_LAST_AUTO_DISCOVERY_MS, System.currentTimeMillis()).apply()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (scanError: Exception) {
+                            Log.w(TAG, "Automatic DTF/ETF discovery failed: ${scanError.message}", scanError)
+                        }
+                    }
+
+                    // Re-read persisted preferences so newly discovered pairs enter the AI scan in this cycle.
+                    val watchedSymbols = prefsStore.preferencesFlow.first().watchlistSymbols
                     val totalTargetSymbols = (watchedSymbols + allActiveAlerts.map { it.symbol } + allOpenTrades.map { it.symbol }).distinct()
 
                     if (totalTargetSymbols.isEmpty()) {
@@ -204,7 +233,7 @@ class MarketMonitorService : Service() {
 
                     // 1. Fetch live quotes for monitored universe
                     val now = System.currentTimeMillis()
-                    val quotes = runCatching { marketService.fetchAllQuotes() }.getOrDefault(emptyMap())
+                    val quotes = runCatching { marketService.fetchQuotesForSymbols(totalTargetSymbols) }.getOrDefault(emptyMap())
                     val calendarEvents = runCatching { marketService.fetchEconomicCalendar().getOrNull().orEmpty() }.getOrDefault(emptyList())
 
                     // 2. Evaluate active price alerts
@@ -477,6 +506,44 @@ class MarketMonitorService : Service() {
         }
     }
 
+    private suspend fun discoverAlignedPairs(
+        marketService: MarketDataService,
+        prefs: com.example.data.local.AppPreferences,
+        nowMs: Long
+    ): Set<String> = coroutineScope {
+        val cfg = prefs.mtfConfig
+        val semaphore = Semaphore(4)
+        SupportedInstruments.scannerSymbols.map { inst ->
+            async {
+                semaphore.withPermit {
+                    try {
+                        val dtf = marketService.fetchCandles(inst, cfg.directionTf, 160).getOrNull()
+                            ?: return@withPermit null
+                        val etf = marketService.fetchCandles(inst, cfg.middleTf, 160).getOrNull()
+                            ?: return@withPermit null
+                        val dtfClosed = dtf.filter { it.closed }.ifEmpty { dtf.dropLast(1) }
+                        val etfClosed = etf.filter { it.closed }.ifEmpty { etf.dropLast(1) }
+                        if (dtfClosed.size < 40 || etfClosed.size < 40) return@withPermit null
+
+                        val levels = SessionEngine.computeSessionLevels(dtf, nowMs = nowMs)
+                        val dtfSmc = SmcEngine.analyze(
+                            inst.symbol, cfg.directionTf.code, dtfClosed, prefs.smcConfig, nowMs, levels
+                        )
+                        val etfSmc = SmcEngine.analyze(
+                            inst.symbol, cfg.middleTf.code, etfClosed, prefs.smcConfig, nowMs, levels
+                        )
+                        if (AlgorithmicSmcEngine.isDtfEtfAligned(dtfSmc.bias, etfSmc.bias)) inst.symbol else null
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (pairError: Exception) {
+                        Log.w(TAG, "Auto-discovery skipped ${inst.symbol}: ${pairError.message}")
+                        null
+                    }
+                }
+            }
+        }.awaitAll().filterNotNull().toSet()
+    }
+
     private fun isImminentNews(warning: String): Boolean {
         if (warning.contains("released", ignoreCase = true)) return true
         val match = Regex("news in (\\d+)m").find(warning) ?: return false
@@ -517,6 +584,8 @@ class MarketMonitorService : Service() {
         const val ACTION_STOP = "com.example.core.action.STOP_MONITOR"
         private const val PREF_DEDUP = "lkfx_service_signal_dedup"
         private const val CYCLE_INTERVAL_MS = 25_000L
+        private const val AUTO_DISCOVERY_INTERVAL_MS = 5 * 60_000L
+        private const val KEY_LAST_AUTO_DISCOVERY_MS = "last_auto_discovery_scan_ms"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning = _isRunning.asStateFlow()

@@ -57,12 +57,13 @@ class WatchlistSignalWorker(
         val smcCfg = prefs.smcConfig
         val now = System.currentTimeMillis()
         val fxClosed = SessionEngine.isFxWeekendClosed(now)
-        val quotes = runCatching { service.fetchAllQuotes() }.getOrDefault(emptyMap())
-        val calendarEvents = runCatching { service.fetchEconomicCalendar().getOrNull().orEmpty() }
-            .getOrDefault(emptyList())
-
         val userScopeId = runCatching { Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() } }.getOrNull() ?: "guest"
         val aiStore = AiSignalStore(applicationContext, userScopeId)
+        val quoteSymbols = (prefs.watchlistSymbols + activeGuestAlerts.map { it.symbol } +
+            aiStore.loadHistory().filter { it.isApprovedAiSignal }.map { it.symbol }).distinct()
+        val quotes = runCatching { service.fetchQuotesForSymbols(quoteSymbols) }.getOrDefault(emptyMap())
+        val calendarEvents = runCatching { service.fetchEconomicCalendar().getOrNull().orEmpty() }
+            .getOrDefault(emptyList())
 
         // 1. Evaluate lifecycle transitions on existing approved AI watchlist signals
         for (snap in aiStore.loadHistory()) {

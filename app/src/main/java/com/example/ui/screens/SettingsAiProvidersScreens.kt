@@ -101,7 +101,7 @@ fun AiProvidersScreen(
         item {
             SectionHeader(
                 "AI Architecture & Backup Failover",
-                "Main Keyless Firebase Gemini analyses both the open chart and watchlist. Custom Gemini Key #1 and Key #2 are sequential backups when the main engine is cooling down or unavailable. SMC drawings are produced as part of the same analysis and displayed on the chart."
+                "Main Keyless Firebase Gemini is primary for open-chart and automatic watchlist SMC. Backup #1 and Backup #2 are sequential replacements for the same workflow; whichever backup is active performs the analysis AND generates candle-grounded chart drawings. Neither key is reserved for a separate task."
             )
         }
         if (geminiWatchlistCfg != null) {

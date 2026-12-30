@@ -171,12 +171,21 @@ class MarketDataService(context: android.content.Context? = null) {
         return parsed
     }
 
-    suspend fun fetchAllQuotes(): Map<String, MarketQuote> = withContext(Dispatchers.IO) {
+    suspend fun fetchAllQuotes(): Map<String, MarketQuote> =
+        fetchQuotesForSymbols(SupportedInstruments.list.map { it.symbol })
+
+    /** Fetch only the requested instruments so background monitoring does not poll the full catalogue. */
+    suspend fun fetchQuotesForSymbols(symbols: Collection<String>): Map<String, MarketQuote> = withContext(Dispatchers.IO) {
+        val requestedSymbols = symbols.asSequence().map { it.trim().uppercase() }.filter { it.isNotBlank() }.toSet()
+        if (requestedSymbols.isEmpty()) return@withContext emptyMap()
+        val targetInstruments = SupportedInstruments.list.filter { it.symbol in requestedSymbols }
+        if (targetInstruments.isEmpty()) return@withContext emptyMap()
         val result = mutableMapOf<String, MarketQuote>()
         val now = System.currentTimeMillis()
 
         // 1. Binance Public 24hr tickers (crypto + PAXGUSDT) with official market-data mirror fallback
-        val cryptoSymbols = SupportedInstruments.list.filter { it.provider == ProviderType.BINANCE_PUBLIC }
+        val cryptoSymbols = targetInstruments.filter { it.provider == ProviderType.BINANCE_PUBLIC }
+        if (cryptoSymbols.isNotEmpty()) {
         val symbolsJson = cryptoSymbols.joinToString(",", "[", "]") { "\"${it.providerSymbol}\"" }
         val encoded = java.net.URLEncoder.encode(symbolsJson, "UTF-8")
         var binanceError: String? = null
@@ -193,8 +202,9 @@ class MarketDataService(context: android.content.Context? = null) {
                     if (resp.isSuccessful) {
                         val body = resp.body?.string().orEmpty()
                         val parsed = parseBinanceTickers(body, now)
-                        if (parsed.isNotEmpty()) {
-                            result.putAll(parsed)
+                        val requestedParsed = parsed.filterKeys { it in requestedSymbols }
+                        if (requestedParsed.isNotEmpty()) {
+                            result.putAll(requestedParsed)
                             binanceOk = true
                         } else {
                             binanceError = "Binance returned empty ticker list"
@@ -265,15 +275,17 @@ class MarketDataService(context: android.content.Context? = null) {
             }
         }
 
+        }
+
         // 2. OANDA-primary (via server proxy) + Deriv Public WebSocket (Synthetics primary & verified backup)
-        val routedInstruments = SupportedInstruments.list.filter {
+        val routedInstruments = targetInstruments.filter {
             it.provider == ProviderType.OANDA_PROXY || it.provider == ProviderType.DERIV_PUBLIC
         }
         val routedQuotes = providerRouter.fetchRoutedQuotes(routedInstruments, now)
         result.putAll(routedQuotes)
 
         // 2b. Frankfurter ECB Daily FX fallback ONLY when both OANDA and Deriv are unavailable (honestly labeled DELAYED)
-        val fxInstruments = SupportedInstruments.list.filter { it.assetClass == AssetClass.FOREX }
+        val fxInstruments = targetInstruments.filter { it.assetClass == AssetClass.FOREX }
         val needsFxFallback = fxInstruments.any { inst -> result[inst.symbol]?.price == null }
         if (needsFxFallback) {
             var fxError: String? = null
@@ -347,7 +359,7 @@ class MarketDataService(context: android.content.Context? = null) {
         }
 
         // 3. No fake prices: any Twelve Data legacy symbols (if ever added) require backend/key.
-        val tdSymbols = SupportedInstruments.list.filter { it.provider == ProviderType.TWELVE_DATA }
+        val tdSymbols = targetInstruments.filter { it.provider == ProviderType.TWELVE_DATA }
         tdSymbols.forEach { inst ->
             result[inst.symbol] = MarketQuote(
                 symbol = inst.symbol,
@@ -361,7 +373,7 @@ class MarketDataService(context: android.content.Context? = null) {
         }
 
         // 4. Populate honest unavailable statuses for markets without free public feeds
-        SupportedInstruments.list.forEach { inst ->
+        targetInstruments.forEach { inst ->
             if (!result.containsKey(inst.symbol)) {
                 result[inst.symbol] = MarketQuote(
                     symbol = inst.symbol,

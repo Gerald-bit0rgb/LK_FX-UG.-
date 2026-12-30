@@ -86,9 +86,10 @@ data class GeminiTestResult(
 )
 
 /**
- * Direct HTTPS Gemini client for the two user-provided encrypted API keys:
- * - Key #1: Open Chart Analysis (DTF -> ETF -> CETF SMC structure, POIs, and bias only — never Entry/SL/TP)
- * - Key #2: Chart Drawings & Annotations (consumes Key #1 output verbatim; draws grounded SMC marks only — never Entry/SL/TP)
+ * Direct HTTPS Gemini client for the two user-provided encrypted sequential backup keys.
+ * Either backup can replace Main Gemini for a complete workflow: three-timeframe SMC
+ * analysis, signal evaluation, and candle-grounded chart drawings. Backup #1 is tried
+ * before Backup #2; a provider is accepted only when all required stages succeed.
  *
  * Security:
  * - API key is sent EXCLUSIVELY in the `x-goog-api-key` HTTP header (NEVER in the URL query string).
@@ -437,7 +438,7 @@ class GeminiDirectClient(
                 bias = bias,
                 structureSummary = obj.optString("structureSummary"),
                 keyEvidence = jsonStringList(obj.optJSONArray("keyEvidence")),
-                annotations = emptyList() // Drawings are produced exclusively by Key #2
+                annotations = emptyList() // Grounded drawings are added by the same active backup provider.
             )
         }
 
@@ -468,7 +469,7 @@ class GeminiDirectClient(
         val expiresAtMs = nowMs + AiSafetyValidator.DEFAULT_SIGNAL_EXPIRY_MS
         val hierarchyOk = MtfEngine.isValidHierarchy(config)
         val validation = com.example.data.model.SafetyValidationResult(
-            approved = false, // Open Chart Key #1 performs SMC analysis only; Watchlist AI exclusively issues trade signals with Entry/SL/TP.
+            approved = false, // Open-chart analysis is not independently signal-authorizing; only the validated AI signal workflow can approve trades.
             checks = listOf(
                 com.example.data.model.SafetyCheckItem(
                     name = "3-TF SMC Hierarchy (DTF > ETF > CETF)",
@@ -479,7 +480,7 @@ class GeminiDirectClient(
                 com.example.data.model.SafetyCheckItem(
                     name = "Open Chart Scope (No Entry/SL/TP)",
                     passed = true,
-                    detail = "Key #1 provides SMC structure & POIs only; Entry/SL/TP signals come exclusively from Watchlist AI.",
+                    detail = "Open-chart SMC analysis and drawings do not independently authorize Entry/SL/TP alerts.",
                     blocking = false
                 )
             ),
@@ -500,7 +501,7 @@ class GeminiDirectClient(
                 note = if (agrees) {
                     "Diagnostic engine agrees (DTF ${detBias.label}, ${det.status.label})."
                 } else {
-                    "Diagnostic SmcEngine/MtfEngine differs (DTF ${detBias.label}, ${det.status.label}). Gemini Key #1 holds chart analysis authority."
+                    "Diagnostic SmcEngine/MtfEngine differs (DTF ${detBias.label}, ${det.status.label}). The active Gemini backup holds chart-analysis authority."
                 }
             )
         }
@@ -512,7 +513,7 @@ class GeminiDirectClient(
             expiresAtMs = expiresAtMs,
             candleFingerprint = candleFingerprint,
             isAiGenerated = true,
-            providerLabel = "Custom Gemini Key #1",
+            providerLabel = "Open Chart · Custom Gemini Backup",
             modelName = modelName,
             dtf = dtf,
             etf = etf,
@@ -935,9 +936,9 @@ class GeminiDirectClient(
         }
 
         /**
-         * Merges Chart Drawings (Key #2) onto Chart Analysis (Key #1) while STRICTLY preserving
-         * the original decision, direction, biases, summaries, POIs, Entry, SL, TP1, TP2,
-         * calculated R:R, safety validation, and lifecycle status.
+         * Merges candle-grounded drawings from the active Gemini provider while STRICTLY
+         * preserving the original decision, direction, biases, summaries, POIs, Entry, SL,
+         * TP1, TP2, calculated R:R, safety validation, and lifecycle status.
          */
         fun mergeDrawingsIntoSnapshot(
             original: AiSmcAnalysisSnapshot,

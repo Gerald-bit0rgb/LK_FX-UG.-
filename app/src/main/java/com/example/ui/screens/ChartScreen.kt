@@ -148,7 +148,8 @@ fun ChartScreen(
     var hoveredDirCandle by remember { mutableStateOf<Candle?>(null) }
     var hoveredEntryCandle by remember { mutableStateOf<Candle?>(null) }
     var viewMode by remember { mutableStateOf(DualChartViewMode.DUAL) }
-    var useTradingViewChart by remember { mutableStateOf(true) }
+    // Keep the reliable native renderer as the default. Lightweight Charts currently loads a remote JS bundle and can be blank offline/on restricted mobile networks.
+    var useTradingViewChart by remember { mutableStateOf(false) }
     var aiStripExpanded by remember { mutableStateOf(false) }
     var selectedAnnotation by remember { mutableStateOf<AiChartAnnotation?>(null) }
 
@@ -856,7 +857,7 @@ private fun LiveChartPane(
     aiAnnotations: List<AiChartAnnotation> = emptyList(),
     onAnnotationTapped: ((AiChartAnnotation) -> Unit)? = null,
     aiPaneBias: MarketBias? = null,
-    useTradingViewChart: Boolean = true,
+    useTradingViewChart: Boolean = false,
     onToggleChartStyle: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {

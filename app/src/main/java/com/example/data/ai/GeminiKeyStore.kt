@@ -18,12 +18,12 @@ enum class GeminiJobRole(
     CHART_ANALYSIS(
         id = "chart_analysis",
         displayName = "Gemini Backup #1",
-        jobDescription = "Backup for the main Gemini engine across open-chart analysis and watchlist scanning when the primary is cooling down or unavailable."
+        jobDescription = "First sequential backup for the full Gemini SMC workflow: three-timeframe analysis, candle-grounded chart drawings, and automatic watchlist scanning when Main Gemini is unavailable."
     ),
     CHART_DRAWINGS(
         id = "chart_drawings",
         displayName = "Gemini Backup #2",
-        jobDescription = "Second backup for the main Gemini engine across open-chart analysis and watchlist scanning when the primary and Backup #1 are unavailable."
+        jobDescription = "Second sequential backup for the same full SMC workflow: three-timeframe analysis, candle-grounded chart drawings, and automatic watchlist scanning when Main Gemini and Backup #1 are unavailable."
     )
 }
 
