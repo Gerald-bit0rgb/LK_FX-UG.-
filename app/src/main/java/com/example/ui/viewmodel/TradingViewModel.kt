@@ -1435,65 +1435,17 @@ class TradingViewModel(
                 var providerStatus = "Main Gemini"
                 var drawingsError: String? = null
 
-                // User-provided keys are sequential backups for the SAME SMC engine.
-                val backups = listOf(
-                    GeminiJobRole.CHART_ANALYSIS to "Gemini Backup #1",
-                    GeminiJobRole.CHART_DRAWINGS to "Gemini Backup #2"
-                )
-                for ((role, label) in backups) {
-                    if (selected != null) break
-                    val backup = geminiKeyStore?.load(role) ?: continue
-                    if (backup.apiKey.isBlank()) continue
-                    val backupResult = geminiDirectClient.analyzeOpenChart(
-                        apiKey = backup.apiKey,
-                        modelId = backup.modelId,
-                        symbol = inst.symbol,
-                        config = cfg,
-                        dtfCandles = dtfCandles,
-                        etfCandles = etfCandles,
-                        cetfCandles = cetfCandles,
-                        quote = _state.value.quotes[inst.symbol],
-                        calendarEvents = _state.value.calendarEvents,
-                        recentApprovedFingerprints = recentFps,
-                        nowMs = now
-                    )
-                    val backupSnapshot = backupResult.getOrNull() ?: continue
-                    // A backup is successful only when the same key completes BOTH analysis and drawings.
-                    val drawingResult = geminiDirectClient.generateChartDrawings(
-                        apiKey = backup.apiKey,
-                        modelId = backup.modelId,
-                        analysisSnapshot = backupSnapshot.copy(providerLabel = "Open Chart · $label"),
-                        dtfCandles = dtfCandles,
-                        etfCandles = etfCandles,
-                        cetfCandles = cetfCandles
-                    )
-                    val drawings = drawingResult.getOrNull()
-                    if (drawings == null) {
-                        drawingsError = SecretRedactor.sanitize(
-                            drawingResult.exceptionOrNull()?.localizedMessage
-                                ?: "$label failed to generate grounded chart drawings.",
-                            backup.apiKey
-                        )
-                        // Continue to the next backup; do not lock the workflow to an analysis-only provider.
-                        continue
-                    }
-                    selected = GeminiDirectClient.mergeDrawingsIntoSnapshot(
-                        backupSnapshot.copy(providerLabel = "Open Chart · $label"),
-                        drawings
-                    )
-                    providerStatus = label
-                    break
-                }
-
+                // User-provided Gemini API keys are WATCHLIST-ONLY backups.
+                // Open-chart analysis intentionally uses only the keyless Firebase AI Logic engine.
                 val resolved = selected ?: run {
                     val primaryError = primaryResult.exceptionOrNull()?.localizedMessage
-                        ?: "Main Gemini and configured backup keys are unavailable."
+                        ?: "Keyless Firebase Gemini is unavailable for open-chart analysis."
                     val safeError = SecretRedactor.sanitize(primaryError)
                     _state.update {
                         it.copy(
                             aiSmcRunning = false,
                             aiSmcError = safeError,
-                            openChartAiStatus = "Gemini unavailable"
+                            openChartAiStatus = "Main Gemini unavailable"
                         )
                     }
                     return@launch
@@ -2281,11 +2233,8 @@ class TradingViewModel(
                             statusMessage = "${testRes.message} Saved encrypted with Android Keystore."
                         )
                     }
-                    // Either backup can now own analysis and drawings, so clear both legacy error slots.
-                    _state.update { st ->
-                        st.copy(aiSmcError = null, openChartDrawingsError = null)
-                    }
-                    runOpenChartAiAnalysis(symbol = _state.value.selectedSymbol, force = false)
+                    // Saving a watchlist-only Gemini backup must not trigger open-chart analysis.
+                    // Open-chart remains exclusively on keyless Firebase AI Logic.
                 } else {
                     updateCustomGeminiUiState(role) {
                         it.copy(
