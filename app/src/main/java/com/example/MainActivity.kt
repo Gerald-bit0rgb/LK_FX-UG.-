@@ -735,7 +735,12 @@ private fun AuthenticatedTerminal(
                     },
                     onSendToRiskCalc = openRiskCalc,
                     onToggleAutoSmcMonitor = { enabled -> tradingVm.updateAutoSmcMonitorEnabled(enabled) },
-                    onScanWatchlistSmc = { force -> tradingVm.runWatchlistSmcScan(force = force) }
+                    onScanWatchlistSmc = { force -> tradingVm.runWatchlistSmcScan(force = force) },
+                    spreadGuardConfig = prefs.spreadGuard,
+                    onUpdateSpreadGuard = { cfg, sym ->
+                        tradingVm.updateSpreadGuard(cfg, sym)
+                        scope.launch { snackbarHostState.showSnackbar("Spread guard updated. Re-evaluating setups...") }
+                    }
                 )
                 TerminalTab.SIGNALS -> ScannerSignalsScreen(
                     state = marketState,
@@ -762,7 +767,12 @@ private fun AuthenticatedTerminal(
                         currentTab = TerminalTab.MORE
                     },
                     onUpdateMtfConfig = { tradingVm.updateMtfConfig(it) },
-                    onSendToRiskCalc = openRiskCalc
+                    onSendToRiskCalc = openRiskCalc,
+                    spreadGuardConfig = prefs.spreadGuard,
+                    onUpdateSpreadGuard = { cfg, sym ->
+                        tradingVm.updateSpreadGuard(cfg, sym)
+                        scope.launch { snackbarHostState.showSnackbar("Spread guard updated. Re-evaluating setups...") }
+                    }
                 )
                 TerminalTab.MORE -> MoreToolsHubScreen(
                     selectedTool = selectedMoreTool,
@@ -835,6 +845,10 @@ private fun AuthenticatedTerminal(
                     onTimezoneChange = { tradingVm.updateTimezone(it) },
                     onUpdateMtfConfig = { tradingVm.updateMtfConfig(it) },
                     onRiskDefaultsChange = { b, r, rr -> tradingVm.updateRiskDefaults(b, r, rr) },
+                    onUpdateSpreadGuard = { cfg ->
+                        tradingVm.updateSpreadGuard(cfg, marketState.selectedSymbol)
+                        scope.launch { snackbarHostState.showSnackbar("Live quote & spread guard saved. Re-evaluating...") }
+                    },
                     onSmcConfigChange = { ext, intB, bm -> tradingVm.updateSmcConfig(ext, intB, bm) },
                     onNotificationsToggle = { tradingVm.updateNotificationsEnabled(it) },
                     onBackgroundMonitorToggle = { enabled ->

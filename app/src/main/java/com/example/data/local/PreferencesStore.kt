@@ -16,6 +16,7 @@ import com.example.data.model.PriceAlert
 import com.example.data.model.SavedAnalysis
 import com.example.data.model.SavedDrawing
 import com.example.data.model.SmcConfig
+import com.example.data.model.SpreadGuardConfig
 import com.example.data.model.Timeframe
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -54,7 +55,9 @@ data class AppPreferences(
     /** Pairs added manually by the user — NEVER auto-removed by the scanner. */
     val manualWatchlistSymbols: Set<String> = emptySet(),
     /** Pairs managed automatically by the DTF+ETF scanner — added on align, removed on misalign. */
-    val autoWatchlistSymbols: Set<String> = emptySet()
+    val autoWatchlistSymbols: Set<String> = emptySet(),
+    /** Configurable Live Quote & Spread Guard parameters. */
+    val spreadGuard: SpreadGuardConfig = SpreadGuardConfig()
 ) {
     /** Effective union of user-managed and scanner-managed watchlist symbols. */
     val watchlistSymbols: Set<String>
@@ -99,6 +102,13 @@ class PreferencesStore(private val context: Context) {
         val MTF_DTF = stringPreferencesKey("mtf_dtf")
         val MTF_MTF = stringPreferencesKey("mtf_mtf")
         val MTF_ETF = stringPreferencesKey("mtf_etf")
+
+        val SPREAD_GUARD_ENABLED = booleanPreferencesKey("spread_guard_enabled")
+        val SPREAD_MAX_RISK_PCT = doublePreferencesKey("spread_max_risk_pct")
+        val SPREAD_MAX_QUOTE_AGE_SEC = intPreferencesKey("spread_max_quote_age_sec")
+        val SPREAD_USE_CUSTOM = booleanPreferencesKey("spread_use_custom")
+        val SPREAD_DEFAULT_CUSTOM = doublePreferencesKey("spread_default_custom")
+        val SPREAD_CUSTOM_BY_SYMBOL = stringPreferencesKey("spread_custom_by_symbol_json")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.lkfxDataStore.data.map { p ->
@@ -151,6 +161,14 @@ class PreferencesStore(private val context: Context) {
                 middleTf = mtf,
                 entryTf = etf,
                 minRiskReward = minRrVal
+            ),
+            spreadGuard = SpreadGuardConfig(
+                enabled = p[Keys.SPREAD_GUARD_ENABLED] ?: true,
+                maxSpreadToRiskPct = (p[Keys.SPREAD_MAX_RISK_PCT] ?: 25.0).coerceIn(5.0, 500.0),
+                maxQuoteAgeSec = (p[Keys.SPREAD_MAX_QUOTE_AGE_SEC] ?: 120).coerceIn(10, 3600),
+                useCustomSpread = p[Keys.SPREAD_USE_CUSTOM] ?: false,
+                defaultCustomSpread = (p[Keys.SPREAD_DEFAULT_CUSTOM] ?: 0.0).coerceAtLeast(0.0),
+                customSpreadBySymbol = decodeCustomSpreadsJson(p[Keys.SPREAD_CUSTOM_BY_SYMBOL])
             )
         )
     }
@@ -297,6 +315,23 @@ class PreferencesStore(private val context: Context) {
             it[Keys.MTF_DTF] = config.directionTf.name
             it[Keys.MTF_MTF] = config.middleTf.name
             it[Keys.MTF_ETF] = config.entryTf.name
+        }
+    }
+
+    suspend fun updateSpreadGuard(config: SpreadGuardConfig) {
+        val cleanMap = config.customSpreadBySymbol
+            .entries
+            .mapNotNull { (sym, v) ->
+                val cleanSym = sym.trim().uppercase()
+                if (cleanSym.isNotBlank() && v.isFinite() && v > 0.0) cleanSym to v else null
+            }.toMap()
+        context.lkfxDataStore.edit {
+            it[Keys.SPREAD_GUARD_ENABLED] = config.enabled
+            it[Keys.SPREAD_MAX_RISK_PCT] = config.maxSpreadToRiskPct.coerceIn(5.0, 500.0)
+            it[Keys.SPREAD_MAX_QUOTE_AGE_SEC] = config.maxQuoteAgeSec.coerceIn(10, 3600)
+            it[Keys.SPREAD_USE_CUSTOM] = config.useCustomSpread
+            it[Keys.SPREAD_DEFAULT_CUSTOM] = config.defaultCustomSpread.takeIf { v -> v.isFinite() && v > 0.0 } ?: 0.0
+            it[Keys.SPREAD_CUSTOM_BY_SYMBOL] = encodeCustomSpreadsJson(cleanMap)
         }
     }
 
@@ -653,5 +688,31 @@ class PreferencesStore(private val context: Context) {
             )
         }
         return arr.toString()
+    }
+
+    private fun decodeCustomSpreadsJson(raw: String?): Map<String, Double> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val out = mutableMapOf<String, Double>()
+            obj.keys().forEach { k ->
+                val cleanKey = k.trim().uppercase()
+                val v = obj.optDouble(k, Double.NaN)
+                if (cleanKey.isNotBlank() && v.isFinite() && v > 0.0) {
+                    out[cleanKey] = v
+                }
+            }
+            out.toMap()
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun encodeCustomSpreadsJson(map: Map<String, Double>): String {
+        val obj = JSONObject()
+        map.forEach { (sym, v) ->
+            if (sym.isNotBlank() && v.isFinite() && v > 0.0) {
+                obj.put(sym.uppercase(), v)
+            }
+        }
+        return obj.toString()
     }
 }

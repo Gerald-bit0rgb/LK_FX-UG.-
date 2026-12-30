@@ -29,6 +29,7 @@ import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -63,6 +64,7 @@ import com.example.data.model.MtfConfig
 import com.example.data.model.ProviderType
 import com.example.data.model.SetupStatus
 import com.example.data.model.SignalDecision
+import com.example.data.model.SpreadGuardConfig
 import com.example.data.model.SupportedInstruments
 import com.example.data.model.TradePlan
 import com.example.data.model.WatchlistPairScanState
@@ -71,6 +73,7 @@ import com.example.domain.engine.TradeLifecycleEngine
 import com.example.ui.components.BiasBadge
 import com.example.ui.components.CopyablePriceCell
 import com.example.ui.components.EmptyStateView
+import com.example.ui.components.LiveQuoteSpreadGuardDialog
 import com.example.ui.components.LoadingStateView
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.SetupStatusBadge
@@ -110,13 +113,16 @@ fun ScannerSignalsScreen(
     onInspectSymbol: (String) -> Unit,
     onLogSignalToJournal: (JournalTrade) -> Unit,
     onUpdateMtfConfig: (MtfConfig) -> Unit = {},
-    onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit = { _, _, _, _, _ -> }
+    onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit = { _, _, _, _, _ -> },
+    spreadGuardConfig: SpreadGuardConfig = SpreadGuardConfig(),
+    onUpdateSpreadGuard: (SpreadGuardConfig, String?) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     var statusFilter by remember { mutableStateOf<SetupStatus?>(null) }
     var classFilter by remember { mutableStateOf<AssetClass?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var showAddPairDialog by remember { mutableStateOf(false) }
+    var spreadGuardDialogSymbol by remember { mutableStateOf<String?>(null) }
     var hasNotifPerm by remember { mutableStateOf(SignalNotificationHelper.hasNotificationPermission(context)) }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasNotifPerm = granted
@@ -205,18 +211,31 @@ fun ScannerSignalsScreen(
                 val busy = state.watchlistChecking || state.autoMonitorStatus.scanningNow
                 val progressText = if (busy) {
                     state.autoMonitorStatus.engineStatus.takeIf { it.startsWith("Scanning") }
-                        ?: "Scanning Watchlist with SMC engine..."
+                        ?: "Scanning Watchlist..."
                 } else {
-                    "Evaluate Watchlist (${combinedWatchlist.size} pairs)"
+                    "Evaluate Watchlist (${combinedWatchlist.size})"
                 }
-                OutlinedButton(
-                    onClick = onCheckWatchlist,
-                    enabled = !busy,
-                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("check_watchlist_button")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Outlined.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(progressText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    OutlinedButton(
+                        onClick = onCheckWatchlist,
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("check_watchlist_button")
+                    ) {
+                        Icon(Icons.Outlined.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(progressText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = { spreadGuardDialogSymbol = state.selectedSymbol },
+                        modifier = Modifier.height(48.dp).testTag("watchlist_spread_guard_button")
+                    ) {
+                        Icon(Icons.Outlined.Tune, contentDescription = "Spread Guard settings", modifier = Modifier.size(18.dp), tint = CyanInfo)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Spread")
+                    }
                 }
             }
 
@@ -347,6 +366,17 @@ fun ScannerSignalsScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
+                            if (snap.rejectionReasons.any { it.contains("Spread", ignoreCase = true) || it.contains("Quote", ignoreCase = true) }) {
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = { spreadGuardDialogSymbol = sym },
+                                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("edit_spread_guard_${sym.lowercase()}")
+                                ) {
+                                    Icon(Icons.Outlined.Tune, contentDescription = null, modifier = Modifier.size(18.dp), tint = CyanInfo)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Edit Spread Guard ($sym)")
+                                }
+                            }
                         }
                     } else {
                         Spacer(Modifier.height(4.dp))
@@ -539,6 +569,17 @@ fun ScannerSignalsScreen(
                         if (!reason.isNullOrBlank()) {
                             Spacer(Modifier.height(8.dp))
                             Text(reason, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            if (reason.contains("Spread", ignoreCase = true) || reason.contains("Quote", ignoreCase = true)) {
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = { spreadGuardDialogSymbol = row.instrument.symbol },
+                                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                                ) {
+                                    Icon(Icons.Outlined.Tune, contentDescription = null, modifier = Modifier.size(18.dp), tint = CyanInfo)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Edit Spread Guard (${row.instrument.symbol})")
+                                }
+                            }
                         }
                     }
                 }
@@ -558,6 +599,18 @@ fun ScannerSignalsScreen(
                 }
             },
             onDismiss = { showAddPairDialog = false }
+        )
+    }
+
+    spreadGuardDialogSymbol?.let { sym ->
+        val clean = sym.uppercase()
+        LiveQuoteSpreadGuardDialog(
+            symbol = clean,
+            quote = state.quotes[clean] ?: state.quotes[sym],
+            snapshot = state.smcSnapshotsBySymbol[clean],
+            config = spreadGuardConfig,
+            onSave = { onUpdateSpreadGuard(it, clean) },
+            onDismiss = { spreadGuardDialogSymbol = null }
         )
     }
 }

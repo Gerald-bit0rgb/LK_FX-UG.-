@@ -19,6 +19,7 @@ import com.example.data.model.SmcAnalysisResult
 import com.example.data.model.SmcConfig
 import com.example.data.model.SmcSignalPlan
 import com.example.data.model.SmcSignalSnapshot
+import com.example.data.model.SpreadGuardConfig
 import com.example.data.model.StructureEvent
 import com.example.data.model.StructureEventType
 import com.example.data.model.SwingType
@@ -191,7 +192,8 @@ object SmcDecisionEngine {
         quote: MarketQuote? = null,
         sessionLevels: SessionLevelSet? = null,
         recentApprovedEventKeys: Set<String> = emptySet(),
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        spreadGuard: SpreadGuardConfig = SpreadGuardConfig()
     ): SmcSignalSnapshot {
         val dtfClosed = dtfCandles.filter { it.closed }.ifEmpty { dtfCandles.dropLast(1) }
         val etfClosed = etfCandles.filter { it.closed }.ifEmpty { etfCandles.dropLast(1) }
@@ -223,7 +225,8 @@ object SmcDecisionEngine {
             cetfSmc = cetfSmc,
             quote = quote,
             recentApprovedEventKeys = recentApprovedEventKeys,
-            nowMs = nowMs
+            nowMs = nowMs,
+            spreadGuard = spreadGuard
         )
     }
 
@@ -242,7 +245,8 @@ object SmcDecisionEngine {
         cetfSmc: SmcAnalysisResult,
         quote: MarketQuote? = null,
         recentApprovedEventKeys: Set<String> = emptySet(),
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        spreadGuard: SpreadGuardConfig = SpreadGuardConfig()
     ): SmcSignalSnapshot {
         val cleanSym = symbol.uppercase()
         val fp = buildCandleCloseFingerprint(cleanSym, config, dtfCandles, etfCandles, cetfCandles)
@@ -426,7 +430,8 @@ object SmcDecisionEngine {
             confirmEvent = confirmChochOrMss,
             supporting = supporting,
             conflicting = conflicting,
-            quote = quote
+            quote = quote,
+            spreadGuard = spreadGuard
         )
 
         val effectiveCetfBias = if (confirmChochOrMss.direction == dtfBias) dtfBias else cetfBias
@@ -454,7 +459,8 @@ object SmcDecisionEngine {
             nowMs = nowMs,
             recentApprovedEventKeys = recentApprovedEventKeys,
             eventKey = eventKey,
-            expiresAtMs = nowMs + SignalSafetyValidator.DEFAULT_SIGNAL_EXPIRY_MS
+            expiresAtMs = nowMs + SignalSafetyValidator.DEFAULT_SIGNAL_EXPIRY_MS,
+            spreadGuard = spreadGuard
         )
 
         val validatedPlan = plan?.copy(
@@ -510,7 +516,8 @@ object SmcDecisionEngine {
         confirmEvent: StructureEvent,
         supporting: List<String>,
         conflicting: List<String>,
-        quote: MarketQuote?
+        quote: MarketQuote?,
+        spreadGuard: SpreadGuardConfig = SpreadGuardConfig()
     ): SmcSignalPlan? {
         val isBuy = decision == SignalDecision.BUY
         val entryLowRaw = minOf(tappedPd.lower, tappedPd.upper)
@@ -519,14 +526,24 @@ object SmcDecisionEngine {
         val entryHigh = SignalSafetyValidator.roundToTick(entryHighRaw, symbol)
         val entryMid = SignalSafetyValidator.roundToTick((entryLow + entryHigh) / 2.0, symbol)
 
+        val customSpread = spreadGuard.customSpreadFor(symbol)
         val atr = cetfSmc.atrValue.takeIf { it > 0.0 } ?: etfSmc.atrValue
         val atrBuf = if (atr > 0.0) {
             (atr * 0.35).coerceIn(entryMid * 0.0002, entryMid * 0.015)
         } else {
             entryMid * 0.0012
         }
-        val spreadBuf = (quote?.effectiveSpread ?: 0.0).coerceAtLeast(0.0) * 1.25
+        val activeSpreadForBuf = customSpread ?: quote?.effectiveSpread ?: 0.0
+        val spreadBuf = activeSpreadForBuf.coerceAtLeast(0.0) * 1.25
         val buffer = maxOf(atrBuf, spreadBuf)
+
+        val maxSpreadRatio = spreadGuard.effectiveMaxSpreadRatio
+        val maxSpreadPctInt = (maxSpreadRatio * 100.0).toInt()
+        val liveOrCustomSpread = customSpread ?: quote?.let { q ->
+            val b = q.bid
+            val a = q.ask
+            if (b != null && a != null && a > b) a - b else null
+        }
 
         val stopLoss: Double
         val tp1: Double
@@ -563,13 +580,8 @@ object SmcDecisionEngine {
                 ?: (entryMid + risk * 1.5).coerceAtMost(entryMid + (tp2 - entryMid) * 0.6)
             tp1 = SignalSafetyValidator.roundToTick(rawTp1, symbol)
 
-            val liveSpread = quote?.let { q ->
-                val b = q.bid
-                val a = q.ask
-                if (b != null && a != null && a > b) a - b else null
-            }
-            spreadWarn = if (liveSpread != null && liveSpread > risk * SignalSafetyValidator.MAX_SPREAD_TO_RISK_RATIO) {
-                "Spread ${FormatUtils.formatPrice(liveSpread, symbol)} exceeds 25% of risk."
+            spreadWarn = if (liveOrCustomSpread != null && liveOrCustomSpread > risk * maxSpreadRatio) {
+                "Spread ${FormatUtils.formatPrice(liveOrCustomSpread, symbol)} exceeds $maxSpreadPctInt% of risk."
             } else null
         } else {
             val protectedHigh = listOfNotNull(
@@ -602,13 +614,8 @@ object SmcDecisionEngine {
                 ?: (entryMid - risk * 1.5).coerceAtLeast(entryMid - (entryMid - tp2) * 0.6)
             tp1 = SignalSafetyValidator.roundToTick(rawTp1, symbol)
 
-            val liveSpread = quote?.let { q ->
-                val b = q.bid
-                val a = q.ask
-                if (b != null && a != null && a > b) a - b else null
-            }
-            spreadWarn = if (liveSpread != null && liveSpread > risk * SignalSafetyValidator.MAX_SPREAD_TO_RISK_RATIO) {
-                "Spread ${FormatUtils.formatPrice(liveSpread, symbol)} exceeds 25% of risk."
+            spreadWarn = if (liveOrCustomSpread != null && liveOrCustomSpread > risk * maxSpreadRatio) {
+                "Spread ${FormatUtils.formatPrice(liveOrCustomSpread, symbol)} exceeds $maxSpreadPctInt% of risk."
             } else null
         }
 

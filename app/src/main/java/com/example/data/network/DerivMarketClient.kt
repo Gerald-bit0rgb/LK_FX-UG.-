@@ -64,14 +64,28 @@ class DerivMarketClient(private val client: OkHttpClient) {
     ): Map<String, MarketQuote> = withContext(Dispatchers.IO) {
         if (instruments.isEmpty()) return@withContext emptyMap()
         val now = System.currentTimeMillis()
-        if (!forceRefresh && (now - lastQuoteFetchMs) < quoteTtlMs && quoteCache.isNotEmpty()) {
-            return@withContext instruments.mapNotNull { inst ->
-                quoteCache[inst.symbol]?.let { inst.symbol to it }
+        val freshFromCache = if (!forceRefresh) {
+            instruments.mapNotNull { inst ->
+                val cached = quoteCache[inst.symbol]
+                if (cached != null &&
+                    cached.price != null &&
+                    cached.feedStatus != FeedStatus.ERROR &&
+                    cached.updatedAtMs > 0L &&
+                    (now - cached.updatedAtMs) < quoteTtlMs
+                ) {
+                    inst.symbol to cached
+                } else null
             }.toMap()
+        } else {
+            emptyMap()
+        }
+        if (freshFromCache.size == instruments.size) {
+            return@withContext freshFromCache
         }
 
+        val targetInstruments = instruments.filter { it.symbol !in freshFromCache }
         // Prioritize 24/7 Deriv synthetics before FX pairs so they arrive first
-        val ordered = instruments.sortedBy { if (it.assetClass == AssetClass.DERIV) 0 else 1 }
+        val ordered = targetInstruments.sortedBy { if (it.assetClass == AssetClass.DERIV) 0 else 1 }
         var lastError = "Deriv WebSocket unreachable"
         val combined = mutableMapOf<String, MarketQuote>()
         var remaining = ordered
@@ -115,9 +129,11 @@ class DerivMarketClient(private val client: OkHttpClient) {
             lastQuoteFetchMs = now
         }
 
-        ordered.associate { inst ->
+        instruments.associate { inst ->
+            val cachedFresh = freshFromCache[inst.symbol]
             val current = combined[inst.symbol]
             inst.symbol to when {
+                cachedFresh != null -> cachedFresh
                 current?.price != null && current.feedStatus != FeedStatus.ERROR -> current
                 quoteCache[inst.symbol] != null -> quoteCache[inst.symbol]!!.copy(
                     feedStatus = FeedStatus.DELAYED,

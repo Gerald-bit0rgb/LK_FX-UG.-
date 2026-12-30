@@ -18,6 +18,7 @@ import androidx.compose.material.icons.outlined.AddAlert
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -46,11 +47,13 @@ import com.example.data.model.MtfConfig
 import com.example.data.model.PriceAlert
 import com.example.data.model.SavedAnalysis
 import com.example.data.model.SignalDecision
+import com.example.data.model.SpreadGuardConfig
 import com.example.domain.engine.TradeLifecycleEngine
 import com.example.ui.components.AutoMonitorStatusCard
 import com.example.ui.components.BiasBadge
 import com.example.ui.components.CopyablePriceCell
 import com.example.ui.components.ErrorStateView
+import com.example.ui.components.LiveQuoteSpreadGuardDialog
 import com.example.ui.components.LoadingStateView
 import com.example.ui.components.MetricCell
 import com.example.ui.components.QuickPriceAlertDialog
@@ -98,7 +101,9 @@ fun AnalysisScreen(
     onInspectSymbol: (String) -> Unit = {},
     onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit = { _, _, _, _, _ -> },
     onToggleAutoSmcMonitor: (Boolean) -> Unit = {},
-    onScanWatchlistSmc: (force: Boolean) -> Unit = {}
+    onScanWatchlistSmc: (force: Boolean) -> Unit = {},
+    spreadGuardConfig: SpreadGuardConfig = SpreadGuardConfig(),
+    onUpdateSpreadGuard: (SpreadGuardConfig, String?) -> Unit = { _, _ -> }
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     val tabs = listOf("SMC Decision", "Signal History")
@@ -131,7 +136,9 @@ fun AnalysisScreen(
                 onOpenSavedAnalyses = onOpenSavedAnalyses,
                 onSendToRiskCalc = onSendToRiskCalc,
                 onToggleAutoSmcMonitor = onToggleAutoSmcMonitor,
-                onScanWatchlistSmc = onScanWatchlistSmc
+                onScanWatchlistSmc = onScanWatchlistSmc,
+                spreadGuardConfig = spreadGuardConfig,
+                onUpdateSpreadGuard = onUpdateSpreadGuard
             )
             1 -> SmcHistoryTab(
                 state = state,
@@ -159,9 +166,12 @@ private fun SmcDecisionTab(
     onOpenSavedAnalyses: () -> Unit,
     onSendToRiskCalc: (symbol: String, direction: MarketBias, entry: Double, sl: Double, tp: Double) -> Unit,
     onToggleAutoSmcMonitor: (Boolean) -> Unit,
-    onScanWatchlistSmc: (force: Boolean) -> Unit
+    onScanWatchlistSmc: (force: Boolean) -> Unit,
+    spreadGuardConfig: SpreadGuardConfig,
+    onUpdateSpreadGuard: (SpreadGuardConfig, String?) -> Unit
 ) {
     var showAlertDialog by remember { mutableStateOf(false) }
+    var showSpreadGuardDialog by remember { mutableStateOf(false) }
     val snap = state.smcSnapshot
     val plan = snap?.toTradePlanOrNull()
 
@@ -354,6 +364,17 @@ private fun SmcDecisionTab(
                             snap.rejectionReasons.forEach { reason ->
                                 Text("• $reason", style = MaterialTheme.typography.bodySmall, color = BearishRed)
                             }
+                            if (snap.rejectionReasons.any { it.contains("Spread", ignoreCase = true) || it.contains("Quote", ignoreCase = true) }) {
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = { showSpreadGuardDialog = true },
+                                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("analysis_edit_spread_guard_button")
+                                ) {
+                                    Icon(Icons.Outlined.Tune, contentDescription = null, modifier = Modifier.size(18.dp), tint = CyanInfo)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Edit Live Quote & Spread Guard")
+                                }
+                            }
                         }
                     }
                 }
@@ -382,7 +403,10 @@ private fun SmcDecisionTab(
 
                 // Deterministic Signal Safety Checklist
                 item {
-                    SafetyChecklistCard(validation = snap.safetyValidation)
+                    SafetyChecklistCard(
+                        validation = snap.safetyValidation,
+                        onEditSpreadGuard = { showSpreadGuardDialog = true }
+                    )
                 }
 
                 // Recent Closed-Candle Structure Events
@@ -422,6 +446,18 @@ private fun SmcDecisionTab(
                 onAddAlert(it)
                 showAlertDialog = false
             }
+        )
+    }
+
+    if (showSpreadGuardDialog) {
+        val targetSym = snap?.symbol ?: state.selectedSymbol
+        LiveQuoteSpreadGuardDialog(
+            symbol = targetSym,
+            quote = state.quotes[targetSym] ?: state.selectedQuote,
+            snapshot = snap,
+            config = spreadGuardConfig,
+            onSave = { onUpdateSpreadGuard(it, targetSym) },
+            onDismiss = { showSpreadGuardDialog = false }
         )
     }
 }

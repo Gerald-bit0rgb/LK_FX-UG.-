@@ -42,6 +42,7 @@ import com.example.data.model.JournalTrade
 import com.example.data.model.MtfConfig
 import com.example.data.model.PriceAlert
 import com.example.data.model.SavedAnalysis
+import com.example.data.model.SpreadGuardConfig
 import com.example.domain.engine.PerformanceSummary
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.TerminalCard
@@ -97,6 +98,7 @@ fun MoreToolsHubScreen(
     onTimezoneChange: (String) -> Unit,
     onUpdateMtfConfig: (MtfConfig) -> Unit = {},
     onRiskDefaultsChange: (Double, Double, Double) -> Unit = { _, _, _ -> },
+    onUpdateSpreadGuard: (SpreadGuardConfig) -> Unit = {},
     onSmcConfigChange: (Int, Int, BreakMethod) -> Unit,
     onNotificationsToggle: (Boolean) -> Unit,
     onBackgroundMonitorToggle: (Boolean) -> Unit = {},
@@ -180,6 +182,10 @@ fun MoreToolsHubScreen(
                     onTimezoneChange = onTimezoneChange,
                     onUpdateMtfConfig = onUpdateMtfConfig,
                     onRiskDefaultsChange = onRiskDefaultsChange,
+                    activeSymbol = marketState.selectedSymbol,
+                    activeQuote = marketState.selectedQuote,
+                    activeSnapshot = marketState.smcSnapshot,
+                    onUpdateSpreadGuard = onUpdateSpreadGuard,
                     onSmcConfigChange = onSmcConfigChange,
                     onNotificationsToggle = onNotificationsToggle,
                     onBackgroundMonitorToggle = onBackgroundMonitorToggle,

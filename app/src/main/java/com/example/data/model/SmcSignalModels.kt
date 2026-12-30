@@ -228,3 +228,38 @@ data class AutoMonitorStatus(
     val pairStatuses: Map<String, WatchlistPairStatus> = emptyMap(),
     val lastCompletedScanMs: Long = 0L
 )
+
+/**
+ * User-editable configuration for the Live Quote & Spread Guard safety check.
+ * Allows adjusting spread-to-risk %, quote freshness threshold, blocking enforcement,
+ * and per-symbol or default custom spread overrides (e.g., when a feed estimates synthetic spread).
+ */
+data class SpreadGuardConfig(
+    val enabled: Boolean = true,
+    val maxSpreadToRiskPct: Double = 25.0,
+    val maxQuoteAgeSec: Int = 120,
+    val useCustomSpread: Boolean = false,
+    val defaultCustomSpread: Double = 0.0,
+    val customSpreadBySymbol: Map<String, Double> = emptyMap()
+) {
+    val effectiveMaxSpreadRatio: Double
+        get() = (maxSpreadToRiskPct / 100.0).coerceIn(0.05, 5.0)
+
+    val effectiveMaxQuoteAgeMs: Long
+        get() = maxQuoteAgeSec.coerceIn(10, 3600) * 1000L
+
+    fun customSpreadFor(symbol: String): Double? {
+        if (!useCustomSpread) return null
+        val key = symbol.trim().uppercase()
+        val symVal = customSpreadBySymbol[key]?.takeIf { it.isFinite() && it > 0.0 }
+        return symVal ?: defaultCustomSpread.takeIf { it.isFinite() && it > 0.0 }
+    }
+
+    fun cacheSignature(): String {
+        val mapStr = customSpreadBySymbol.entries
+            .sortedBy { it.key }
+            .joinToString(",") { "${it.key}=${it.value}" }
+        return "$enabled|$maxSpreadToRiskPct|$maxQuoteAgeSec|$useCustomSpread|$defaultCustomSpread|$mapStr"
+    }
+}
+

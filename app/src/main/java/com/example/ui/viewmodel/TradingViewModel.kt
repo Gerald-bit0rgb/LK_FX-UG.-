@@ -31,6 +31,7 @@ import com.example.data.model.SignalLifecycleStatus
 import com.example.data.model.SmcAnalysisResult
 import com.example.data.model.SmcConfig
 import com.example.data.model.SmcSignalSnapshot
+import com.example.data.model.SpreadGuardConfig
 import com.example.data.model.SupportedInstruments
 import com.example.data.model.Timeframe
 import com.example.data.model.TradePlan
@@ -352,7 +353,6 @@ class TradingViewModel(
 
     private fun startTickerAndSessionLoop() {
         viewModelScope.launch {
-            refreshQuotes(silent = false)
             delay(2_000L)
             if (preferences.value.autoSmcMonitorEnabled && preferences.value.watchlistSymbols.isNotEmpty()) {
                 runWatchlistSmcScan(force = false)
@@ -408,18 +408,54 @@ class TradingViewModel(
         }
     }
 
+    private suspend fun ensureFreshQuotesFor(
+        symbols: Collection<String>,
+        maxAgeMs: Long = 120_000L
+    ): Map<String, MarketQuote> {
+        val clean = symbols.asSequence().map { it.trim().uppercase() }.filter { it.isNotBlank() }.distinct().toList()
+        if (clean.isEmpty()) return _state.value.quotes
+        val now = System.currentTimeMillis()
+        val currentQuotes = _state.value.quotes
+        val staleOrMissing = clean.filter { sym ->
+            val q = currentQuotes[sym]
+            q == null || q.price == null || q.feedStatus == FeedStatus.ERROR ||
+                q.updatedAtMs <= 0L || (now - q.updatedAtMs) > maxAgeMs
+        }
+        if (staleOrMissing.isEmpty()) return currentQuotes
+        val fetched = runCatching { marketService.fetchQuotesForSymbols(staleOrMissing) }.getOrDefault(emptyMap())
+        if (fetched.isNotEmpty()) {
+            _state.update { st ->
+                st.copy(
+                    quotes = st.quotes + fetched,
+                    lastQuoteRefreshMs = System.currentTimeMillis()
+                )
+            }
+        }
+        return _state.value.quotes
+    }
+
     fun selectInstrument(symbol: String) {
         val inst = SupportedInstruments.bySymbol(symbol)
         val validEntryTf = _state.value.selectedTimeframe.takeIf { it in inst.supportedTimeframes }
             ?: inst.supportedTimeframes.firstOrNull { it != Timeframe.M1 } ?: Timeframe.M15
         val validDirTf = _state.value.directionTimeframe.takeIf { it in inst.supportedTimeframes }
             ?: inst.supportedTimeframes.lastOrNull() ?: Timeframe.H4
+        val switchingSymbol = !inst.symbol.equals(_state.value.selectedSymbol, ignoreCase = true)
         oandaStreamJob?.cancel()
         _state.update {
             it.copy(
                 selectedSymbol = inst.symbol,
                 selectedTimeframe = validEntryTf,
                 directionTimeframe = validDirTf,
+                candles = if (switchingSymbol) emptyList() else it.candles,
+                smcResult = if (switchingSymbol) null else it.smcResult,
+                chartSignalPlan = if (switchingSymbol) null else it.chartSignalPlan,
+                directionCandles = if (switchingSymbol) emptyList() else it.directionCandles,
+                directionSmcResult = if (switchingSymbol) null else it.directionSmcResult,
+                cetfCandles = if (switchingSymbol) emptyList() else it.cetfCandles,
+                cetfSmcResult = if (switchingSymbol) null else it.cetfSmcResult,
+                mtfResult = if (switchingSymbol) null else it.mtfResult,
+                mtfError = if (switchingSymbol) null else it.mtfError,
                 smcSnapshot = it.smcSnapshotsBySymbol[inst.symbol.uppercase()],
                 smcScanError = null
             )
@@ -555,7 +591,8 @@ class TradingViewModel(
                     symbol = inst.symbol,
                     smc = smc,
                     quote = _state.value.quotes[inst.symbol],
-                    minRiskReward = preferences.value.minRiskReward
+                    minRiskReward = preferences.value.minRiskReward,
+                    spreadGuard = preferences.value.spreadGuard
                 )
                 _state.update {
                     if (it.selectedSymbol != inst.symbol || it.selectedTimeframe != tf) return@update it
@@ -628,7 +665,13 @@ class TradingViewModel(
                         SmcEngine.analyze(inst.symbol, st.selectedTimeframe.code, entryUpdated, lastSmcConfig, sessionLevels = combined)
                     } else st.smcResult
                     val entryPlan = if (entrySmc != null && entryRecompute) {
-                        MtfEngine.buildChartTradePlan(inst.symbol, entrySmc, mq, preferences.value.minRiskReward)
+                        MtfEngine.buildChartTradePlan(
+                            symbol = inst.symbol,
+                            smc = entrySmc,
+                            quote = mq,
+                            minRiskReward = preferences.value.minRiskReward,
+                            spreadGuard = preferences.value.spreadGuard
+                        )
                     } else st.chartSignalPlan
                     val dirSmc = if (dirRecompute) {
                         SmcEngine.analyze(inst.symbol, st.directionTimeframe.code, dirUpdated, lastSmcConfig, sessionLevels = combined)
@@ -722,7 +765,13 @@ class TradingViewModel(
                         SmcEngine.analyze(inst.symbol, tf.code, trimmed, lastSmcConfig, sessionLevels = combined)
                     } else st.smcResult
                     val newChartPlan = if (newSmc != null && (recompute || st.chartSignalPlan == null)) {
-                        MtfEngine.buildChartTradePlan(inst.symbol, newSmc, liveQuote ?: st.quotes[inst.symbol], preferences.value.minRiskReward)
+                        MtfEngine.buildChartTradePlan(
+                            symbol = inst.symbol,
+                            smc = newSmc,
+                            quote = liveQuote ?: st.quotes[inst.symbol],
+                            minRiskReward = preferences.value.minRiskReward,
+                            spreadGuard = preferences.value.spreadGuard
+                        )
                     } else st.chartSignalPlan
                     st.copy(
                         candles = trimmed,
@@ -801,17 +850,19 @@ class TradingViewModel(
                 }
                 return@launch
             }
+            val latestPrefs = preferencesStore.preferencesFlow.first()
+            val sg = latestPrefs.spreadGuard
             val now = System.currentTimeMillis()
             val dtfCandles = dtfRes.getOrThrow()
             val etfCandles = etfRes.getOrThrow()
             val cetfCandles = cetfRes.getOrThrow()
             val sessionLevels = mergeSessionLevels(dtfCandles, etfCandles, now)
-            val quote = _state.value.quotes[inst.symbol]
+            val quote = ensureFreshQuotesFor(listOf(inst.symbol), sg.effectiveMaxQuoteAgeMs)[inst.symbol]
             val dtfSmc = SmcEngine.analyze(inst.symbol, cfg.directionTf.code, dtfCandles, lastSmcConfig, now, sessionLevels)
             val etfSmc = SmcEngine.analyze(inst.symbol, cfg.middleTf.code, etfCandles, lastSmcConfig, now, sessionLevels)
             val cetfSmc = SmcEngine.analyze(inst.symbol, cfg.entryTf.code, cetfCandles, lastSmcConfig, now, sessionLevels)
 
-            val mtfResult = MtfEngine.analyze(inst.symbol, cfg, dtfSmc, etfSmc, cetfSmc, quote = quote)
+            val mtfResult = MtfEngine.analyze(inst.symbol, cfg, dtfSmc, etfSmc, cetfSmc, quote = quote, spreadGuard = sg)
             val snap = SmcDecisionEngine.evaluateAnalyzed(
                 symbol = inst.symbol,
                 config = cfg,
@@ -823,7 +874,8 @@ class TradingViewModel(
                 cetfSmc = cetfSmc,
                 quote = quote,
                 recentApprovedEventKeys = signalStore?.getRecentApprovedEventKeys().orEmpty(),
-                nowMs = now
+                nowMs = now,
+                spreadGuard = sg
             )
 
             persistAndEmitIfNewApproved(snap)
@@ -918,7 +970,11 @@ class TradingViewModel(
                 val cfg = _state.value.mtfConfig.copy(minRiskReward = preferences.value.minRiskReward)
                 val prefsSnapshot = preferencesStore.preferencesFlow.first()
                 val scannerSmcConfig = prefsSnapshot.smcConfig
-                val quotesSnapshot = _state.value.quotes
+                val scannerSpreadGuard = prefsSnapshot.spreadGuard
+                val quotesSnapshot = ensureFreshQuotesFor(
+                    SupportedInstruments.scannerSymbols.map { it.symbol },
+                    scannerSpreadGuard.effectiveMaxQuoteAgeMs
+                )
                 val semaphore = Semaphore(4)
                 val scanErrors = AtomicInteger(0)
                 val alignedSymbols = ConcurrentHashMap.newKeySet<String>()
@@ -957,7 +1013,11 @@ class TradingViewModel(
                                 }
                                 val eClosed = e.filter { it.closed }.ifEmpty { e.dropLast(1) }
                                 val cetfSmc = SmcEngine.analyze(inst.symbol, cfg.entryTf.code, eClosed, scannerSmcConfig, now, sessionLevels)
-                                val mtfRes = MtfEngine.analyze(inst.symbol, cfg, dtfSmc, etfSmc, cetfSmc, quote = quotesSnapshot[inst.symbol])
+                                val mtfRes = MtfEngine.analyze(
+                                    inst.symbol, cfg, dtfSmc, etfSmc, cetfSmc,
+                                    quote = quotesSnapshot[inst.symbol],
+                                    spreadGuard = scannerSpreadGuard
+                                )
                                 val snap = SmcDecisionEngine.evaluateAnalyzed(
                                     symbol = inst.symbol,
                                     config = cfg,
@@ -969,7 +1029,8 @@ class TradingViewModel(
                                     cetfSmc = cetfSmc,
                                     quote = quotesSnapshot[inst.symbol],
                                     recentApprovedEventKeys = signalStore?.getRecentApprovedEventKeys().orEmpty(),
-                                    nowMs = now
+                                    nowMs = now,
+                                    spreadGuard = scannerSpreadGuard
                                 )
                                 Triple(ScannerRow(inst, quotesSnapshot[inst.symbol], mtfRes), sessionLevels, snap)
                             }
@@ -1092,6 +1153,8 @@ class TradingViewModel(
         if (force) watchlistSmcScanJob?.cancel()
 
         watchlistSmcScanJob = viewModelScope.launch {
+            val latestPrefs = preferencesStore.preferencesFlow.first()
+            val sg = latestPrefs.spreadGuard
             val pairMap = _state.value.autoMonitorStatus.pairStatuses.filterKeys { it in watched }.toMutableMap()
             watched.forEach { sym ->
                 val prev = pairMap[sym]
@@ -1117,6 +1180,7 @@ class TradingViewModel(
                 )
             }
 
+            val freshQuotes = ensureFreshQuotesFor(watched, sg.effectiveMaxQuoteAgeMs)
             var updatedAny = false
             var firstError: String? = null
             val semaphore = Semaphore(3)
@@ -1156,10 +1220,11 @@ class TradingViewModel(
                                 val mClosed = m.filter { it.closed }.ifEmpty { m.dropLast(1) }
                                 val eClosed = e.filter { it.closed }.ifEmpty { e.dropLast(1) }
                                 val fp = SmcDecisionEngine.buildCandleCloseFingerprint(inst.symbol, cfg, dClosed, mClosed, eClosed)
+                                val scanKey = "$fp|sg:${sg.cacheSignature()}"
                                 val lastFp = smcCandleFingerprints[inst.symbol] ?: signalStore?.getLastCandleFingerprint(inst.symbol)
 
                                 val existingSnap = _state.value.smcSnapshotsBySymbol[inst.symbol.uppercase()]
-                                if (!force && lastFp == fp && existingSnap != null) {
+                                if (!force && lastFp == scanKey && existingSnap != null) {
                                     pairMap[sym] = WatchlistPairStatus(
                                         symbol = sym,
                                         state = WatchlistPairScanState.WAITING_CLOSE,
@@ -1175,8 +1240,12 @@ class TradingViewModel(
                                 val dtfSmc = SmcEngine.analyze(inst.symbol, cfg.directionTf.code, dClosed, lastSmcConfig, now, sessionLevels)
                                 val etfSmc = SmcEngine.analyze(inst.symbol, cfg.middleTf.code, mClosed, lastSmcConfig, now, sessionLevels)
                                 val cetfSmc = SmcEngine.analyze(inst.symbol, cfg.entryTf.code, eClosed, lastSmcConfig, now, sessionLevels)
-                                val quote = _state.value.quotes[inst.symbol]
-                                val mtfRes = MtfEngine.analyze(inst.symbol, cfg, dtfSmc, etfSmc, cetfSmc, quote = quote)
+                                val quote = freshQuotes[inst.symbol] ?: _state.value.quotes[inst.symbol]
+                                val mtfRes = MtfEngine.analyze(
+                                    inst.symbol, cfg, dtfSmc, etfSmc, cetfSmc,
+                                    quote = quote,
+                                    spreadGuard = sg
+                                )
 
                                 val snap = SmcDecisionEngine.evaluateAnalyzed(
                                     symbol = inst.symbol,
@@ -1189,11 +1258,12 @@ class TradingViewModel(
                                     cetfSmc = cetfSmc,
                                     quote = quote,
                                     recentApprovedEventKeys = signalStore?.getRecentApprovedEventKeys().orEmpty(),
-                                    nowMs = now
+                                    nowMs = now,
+                                    spreadGuard = sg
                                 )
 
-                                smcCandleFingerprints[inst.symbol] = fp
-                                signalStore?.setLastCandleFingerprint(inst.symbol, fp)
+                                smcCandleFingerprints[inst.symbol] = scanKey
+                                signalStore?.setLastCandleFingerprint(inst.symbol, scanKey)
                                 persistAndEmitIfNewApproved(snap)
                                 updatedAny = true
 
@@ -1285,12 +1355,12 @@ class TradingViewModel(
     }
 
     private fun evaluateLifecycles(quotes: Map<String, MarketQuote>) {
-        if (!preferences.value.notificationsEnabled) return
         val now = System.currentTimeMillis()
         val store = signalStore
         val historySnapshot = store?.loadHistory()?.ifEmpty { _state.value.smcHistory } ?: _state.value.smcHistory
         if (historySnapshot.isEmpty()) return
 
+        val notifyEnabled = preferences.value.notificationsEnabled
         var anyUpdated = false
         val updatedHistory = historySnapshot.map { snap ->
             if (!snap.isApprovedSignal) return@map snap
@@ -1298,13 +1368,15 @@ class TradingViewModel(
             val next = SignalSafetyValidator.evaluateLifecycleTransition(snap, live, now) ?: return@map snap
             anyUpdated = true
             store?.updateLifecycle(snap.id, next, live, now)
-            val alreadySent = store?.hasSentLifecycleNotification(snap.id, next) == true
-            val canPost = appCtx?.let { com.example.core.SignalNotificationHelper.hasNotificationPermission(it) } ?: true
-            if (!alreadySent) {
-                if (canPost) {
-                    store?.markLifecycleNotificationSent(snap.id, next)
+            if (notifyEnabled) {
+                val alreadySent = store?.hasSentLifecycleNotification(snap.id, next) == true
+                val canPost = appCtx?.let { com.example.core.SignalNotificationHelper.hasNotificationPermission(it) } ?: true
+                if (!alreadySent) {
+                    if (canPost) {
+                        store?.markLifecycleNotificationSent(snap.id, next)
+                    }
+                    _smcLifecycleEvents.tryEmit(SmcLifecycleAlertEvent(snap, next, live))
                 }
-                _smcLifecycleEvents.tryEmit(SmcLifecycleAlertEvent(snap, next, live))
             }
             snap.copy(lifecycleStatus = next, lastOutcomePrice = live, lastOutcomeAtMs = now)
         }
@@ -1403,7 +1475,15 @@ class TradingViewModel(
         val rawDirSess = if (dirCandles.isNotEmpty()) SessionEngine.computeSessionLevels(dirCandles) else _state.value.directionSessionLevels
         val combined = mergeTwoSessionLevels(rawDirSess, rawEntrySess)
         val entrySmc = if (candles.isNotEmpty()) SmcEngine.analyze(sym, _state.value.selectedTimeframe.code, candles, lastSmcConfig, sessionLevels = combined) else _state.value.smcResult
-        val chartPlan = entrySmc?.let { MtfEngine.buildChartTradePlan(sym, it, quote, preferences.value.minRiskReward) }
+        val chartPlan = entrySmc?.let {
+            MtfEngine.buildChartTradePlan(
+                symbol = sym,
+                smc = it,
+                quote = quote,
+                minRiskReward = preferences.value.minRiskReward,
+                spreadGuard = preferences.value.spreadGuard
+            )
+        }
         val dirSmc = if (dirCandles.isNotEmpty()) SmcEngine.analyze(sym, _state.value.directionTimeframe.code, dirCandles, lastSmcConfig, sessionLevels = combined) else _state.value.directionSmcResult
         _state.update {
             it.copy(
@@ -1427,7 +1507,13 @@ class TradingViewModel(
         viewModelScope.launch { preferencesStore.setRiskDefaults(balance, riskPct, clampedMinRr) }
         val cur = _state.value
         val updatedPlan = cur.smcResult?.let {
-            MtfEngine.buildChartTradePlan(cur.selectedSymbol, it, cur.quotes[cur.selectedSymbol], clampedMinRr)
+            MtfEngine.buildChartTradePlan(
+                symbol = cur.selectedSymbol,
+                smc = it,
+                quote = cur.quotes[cur.selectedSymbol],
+                minRiskReward = clampedMinRr,
+                spreadGuard = preferences.value.spreadGuard
+            )
         }
         _state.update {
             it.copy(
@@ -1436,6 +1522,38 @@ class TradingViewModel(
             )
         }
         if (cur.candles.isNotEmpty() || cur.mtfResult != null) runMtfAnalysis()
+    }
+
+    fun updateSpreadGuard(config: SpreadGuardConfig, targetSymbol: String? = null) {
+        viewModelScope.launch {
+            preferencesStore.updateSpreadGuard(config)
+            val cur = _state.value
+            val updatedPlan = cur.smcResult?.let {
+                MtfEngine.buildChartTradePlan(
+                    symbol = cur.selectedSymbol,
+                    smc = it,
+                    quote = cur.quotes[cur.selectedSymbol],
+                    minRiskReward = cur.mtfConfig.minRiskReward,
+                    spreadGuard = config
+                )
+            }
+            _state.update { it.copy(chartSignalPlan = updatedPlan) }
+            if (cur.candles.isNotEmpty() || cur.mtfResult != null || cur.smcSnapshot != null) {
+                runMtfAnalysis()
+            }
+            val latestPrefs = preferencesStore.preferencesFlow.first()
+            val watched = latestPrefs.watchlistSymbols
+            if (watched.isNotEmpty()) {
+                runWatchlistSmcScan(force = true)
+            }
+            val targetClean = targetSymbol?.trim()?.uppercase()
+            if (targetClean != null &&
+                !targetClean.equals(cur.selectedSymbol, ignoreCase = true) &&
+                targetClean !in watched
+            ) {
+                runWatchlistSmcScan(force = true, symbolsOverride = setOf(targetClean))
+            }
+        }
     }
 
     fun updateNotificationsEnabled(enabled: Boolean) {

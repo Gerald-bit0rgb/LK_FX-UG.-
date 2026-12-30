@@ -100,7 +100,8 @@ class WatchlistSignalWorker(
                 val mClosed = m.filter { it.closed }.ifEmpty { m.dropLast(1) }
                 val eClosed = e.filter { it.closed }.ifEmpty { e.dropLast(1) }
                 val candleFp = SmcDecisionEngine.buildCandleCloseFingerprint(inst.symbol, cfg, dClosed, mClosed, eClosed)
-                if (signalStore.getLastCandleFingerprint(inst.symbol) == candleFp) continue
+                val scanKey = "$candleFp|sg:${prefs.spreadGuard.cacheSignature()}"
+                if (signalStore.getLastCandleFingerprint(inst.symbol) == scanKey) continue
 
                 val snapshot = SmcDecisionEngine.evaluate(
                     symbol = inst.symbol,
@@ -111,10 +112,11 @@ class WatchlistSignalWorker(
                     cetfCandles = e,
                     quote = quotes[inst.symbol],
                     recentApprovedEventKeys = signalStore.getRecentApprovedEventKeys(),
-                    nowMs = now
+                    nowMs = now,
+                    spreadGuard = prefs.spreadGuard
                 )
 
-                signalStore.setLastCandleFingerprint(inst.symbol, candleFp)
+                signalStore.setLastCandleFingerprint(inst.symbol, scanKey)
                 signalStore.saveSnapshot(snapshot)
 
                 if (snapshot.isApprovedSignal && snapshot.eventKey.isNotBlank()) {

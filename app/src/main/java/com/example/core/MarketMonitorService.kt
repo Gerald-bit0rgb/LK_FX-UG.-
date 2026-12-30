@@ -349,7 +349,8 @@ class MarketMonitorService : Service() {
                                                 val mClosed = m.filter { it.closed }.ifEmpty { m.dropLast(1) }
                                                 val eClosed = e.filter { it.closed }.ifEmpty { e.dropLast(1) }
                                                 val candleFp = SmcDecisionEngine.buildCandleCloseFingerprint(inst.symbol, cfg, dClosed, mClosed, eClosed)
-                                                if (signalStore.getLastCandleFingerprint(inst.symbol) == candleFp) return@withPermit
+                                                val scanKey = "$candleFp|sg:${latestPrefs.spreadGuard.cacheSignature()}"
+                                                if (signalStore.getLastCandleFingerprint(inst.symbol) == scanKey) return@withPermit
 
                                                 val snapshot = SmcDecisionEngine.evaluate(
                                                     symbol = inst.symbol,
@@ -360,11 +361,12 @@ class MarketMonitorService : Service() {
                                                     cetfCandles = e,
                                                     quote = quotes[inst.symbol],
                                                     recentApprovedEventKeys = signalStore.getRecentApprovedEventKeys(),
-                                                    nowMs = now
+                                                    nowMs = now,
+                                                    spreadGuard = latestPrefs.spreadGuard
                                                 )
 
                                                 checkedCounter.incrementAndGet()
-                                                signalStore.setLastCandleFingerprint(inst.symbol, candleFp)
+                                                signalStore.setLastCandleFingerprint(inst.symbol, scanKey)
                                                 signalStore.saveSnapshot(snapshot)
 
                                                 if (snapshot.isApprovedSignal && snapshot.eventKey.isNotBlank()) {

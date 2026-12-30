@@ -54,7 +54,11 @@ import com.example.core.SignalNotificationHelper
 import com.example.core.TimeUtils
 import com.example.data.local.AppPreferences
 import com.example.data.model.BreakMethod
+import com.example.data.model.MarketQuote
 import com.example.data.model.MtfConfig
+import com.example.data.model.SmcSignalSnapshot
+import com.example.data.model.SpreadGuardConfig
+import com.example.ui.components.LiveQuoteSpreadGuardCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.SignalTimeframeSelectorCard
 import com.example.ui.components.StatusPill
@@ -90,6 +94,10 @@ fun SettingsProfileScreen(
     onTimezoneChange: (String) -> Unit,
     onUpdateMtfConfig: (MtfConfig) -> Unit = {},
     onRiskDefaultsChange: (balance: Double, riskPct: Double, minRr: Double) -> Unit = { _, _, _ -> },
+    activeSymbol: String = "EURUSD",
+    activeQuote: MarketQuote? = null,
+    activeSnapshot: SmcSignalSnapshot? = null,
+    onUpdateSpreadGuard: (SpreadGuardConfig) -> Unit = {},
     onSmcConfigChange: (Int, Int, BreakMethod) -> Unit,
     onNotificationsToggle: (Boolean) -> Unit,
     onBackgroundMonitorToggle: (Boolean) -> Unit = {},
@@ -350,6 +358,17 @@ fun SettingsProfileScreen(
                     Text("Save Risk Defaults")
                 }
             }
+        }
+
+        // Editable Live Quote & Spread Guard
+        item {
+            LiveQuoteSpreadGuardCard(
+                activeSymbol = activeSymbol,
+                activeQuote = activeQuote,
+                activeSnapshot = activeSnapshot,
+                config = prefs.spreadGuard,
+                onSave = onUpdateSpreadGuard
+            )
         }
 
         // Deterministic SMC Engine Rules

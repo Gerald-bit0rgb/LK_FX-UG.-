@@ -12,6 +12,7 @@ import com.example.data.model.SafetyValidationResult
 import com.example.data.model.SignalDecision
 import com.example.data.model.SignalLifecycleStatus
 import com.example.data.model.SmcSignalSnapshot
+import com.example.data.model.SpreadGuardConfig
 import com.example.data.model.StructureEventType
 import com.example.data.model.SupportedInstruments
 import com.example.data.model.Timeframe
@@ -53,7 +54,8 @@ object SignalSafetyValidator {
         nowMs: Long = System.currentTimeMillis(),
         recentApprovedEventKeys: Set<String> = emptySet(),
         eventKey: String = "",
-        expiresAtMs: Long = nowMs + DEFAULT_SIGNAL_EXPIRY_MS
+        expiresAtMs: Long = nowMs + DEFAULT_SIGNAL_EXPIRY_MS,
+        spreadGuard: SpreadGuardConfig = SpreadGuardConfig()
     ): SafetyValidationResult {
         val checks = mutableListOf<SafetyCheckItem>()
         val inst = SupportedInstruments.bySymbol(symbol)
@@ -223,30 +225,38 @@ object SignalSafetyValidator {
         )
 
         // 10. Spread Relative to Risk Guard
+        val maxQuoteAgeMs = spreadGuard.effectiveMaxQuoteAgeMs
+        val maxSpreadRatio = spreadGuard.effectiveMaxSpreadRatio
+        val maxSpreadPctInt = (maxSpreadRatio * 100.0).toInt()
+        val customSpread = spreadGuard.customSpreadFor(symbol)
         val quoteAgeMs = quote?.updatedAtMs?.let { nowMs - it }
         val quoteFresh = quote != null &&
             quote.symbol.equals(symbol, ignoreCase = true) &&
             quote.updatedAtMs > 0L && quoteAgeMs != null &&
-            quoteAgeMs in 0L..MAX_QUOTE_AGE_MS
+            quoteAgeMs in 0L..maxQuoteAgeMs
         val bid = quote?.bid?.takeIf { it.isFinite() && it > 0.0 }
         val ask = quote?.ask?.takeIf { it.isFinite() && it > 0.0 }
         val quotePrice = quote?.price?.takeIf { it.isFinite() && it > 0.0 }
-        val liveSpread = if (bid != null && ask != null && ask >= bid) ask - bid else null
-        val quoteGeometryOk = bid != null && ask != null && quotePrice != null &&
-            ask > bid && quotePrice in bid..ask
+        val liveSpread = customSpread ?: if (bid != null && ask != null && ask >= bid) ask - bid else null
+        val quoteGeometryOk = if (customSpread != null) {
+            quotePrice != null
+        } else {
+            bid != null && ask != null && quotePrice != null && ask > bid && quotePrice in bid..ask
+        }
         val spreadRatio = if (liveSpread != null && riskDist > 0.0) liveSpread / riskDist else Double.POSITIVE_INFINITY
         val spreadOk = quoteFresh && quoteGeometryOk && liveSpread != null &&
-            liveSpread > 0.0 && spreadRatio <= MAX_SPREAD_TO_RISK_RATIO
+            liveSpread > 0.0 && spreadRatio <= maxSpreadRatio
+        val spreadSourceLabel = if (customSpread != null) "Custom spread" else "Spread"
         checks += SafetyCheckItem(
             name = "Live Quote & Spread Guard",
             passed = spreadOk,
             detail = when {
-                !quoteFresh -> "Missing, mismatched, or stale quote (must be <= 120s old)."
+                !quoteFresh -> "Missing, mismatched, or stale quote (must be <= ${spreadGuard.maxQuoteAgeSec}s old)."
                 !quoteGeometryOk || liveSpread == null -> "Valid live bid/ask quote required to verify spread."
-                spreadOk -> "Spread ${FormatUtils.formatPrice(liveSpread, symbol)} (${(spreadRatio * 100).toInt()}% of risk)."
-                else -> "Spread ${FormatUtils.formatPrice(liveSpread, symbol)} exceeds 25% of risk (${(spreadRatio * 100).toInt()}%)."
+                spreadOk -> "$spreadSourceLabel ${FormatUtils.formatPrice(liveSpread, symbol)} (${(spreadRatio * 100).toInt()}% of risk; limit $maxSpreadPctInt%)."
+                else -> "$spreadSourceLabel ${FormatUtils.formatPrice(liveSpread, symbol)} exceeds $maxSpreadPctInt% of risk (${(spreadRatio * 100).toInt()}%)."
             },
-            blocking = true
+            blocking = spreadGuard.enabled
         )
 
         // 11. Duplicate Event Prevention

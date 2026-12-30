@@ -17,6 +17,7 @@ import com.example.data.model.OrderBlock
 import com.example.data.model.SignalDecision
 import com.example.data.model.SignalLifecycleStatus
 import com.example.data.model.SmcAnalysisResult
+import com.example.data.model.SpreadGuardConfig
 import com.example.data.model.StructureEvent
 import com.example.data.model.StructureEventType
 import com.example.data.model.StructureTier
@@ -564,5 +565,227 @@ class SmcDecisionEngineTest {
         val reloaded = SignalStore(ctx, scope).loadHistory()
         assertEquals(1, reloaded.size)
         assertEquals(SignalLifecycleStatus.ENTRY_REACHED, reloaded.first().lifecycleStatus)
+    }
+
+    @Test
+    fun `editable SpreadGuardConfig controls spread threshold, custom spread override, and advisory mode`() {
+        val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
+        val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
+        val cetfCandles = buildClosedCandles(
+            35,
+            basePrice = 1.08080,
+            highOverride = { if (it == 30) 1.08115 else 1.08090 },
+            lowOverride = { if (it == 33) 1.07980 else 1.08065 },
+            closeOverride = { if (it == 33) 1.08000 else 1.08075 }
+        )
+
+        val dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BEARISH)
+        val etfSmc = makeSmcResult(
+            "EURUSD", "H1", MarketBias.BEARISH,
+            obs = listOf(makeHtfBearOb("H1").copy(lower = 1.08060, upper = 1.08140))
+        )
+        val cetfSmc = makeSmcResult(
+            "EURUSD", "M15", MarketBias.BEARISH,
+            atr = 0.00020,
+            events = listOf(
+                makeEvent(
+                    "choch_sg",
+                    StructureEventType.CHOCH,
+                    MarketBias.BEARISH,
+                    level = 1.08050,
+                    breakPx = 1.08000,
+                    idx = 33,
+                    ts = cetfCandles[33].closeTimeMs
+                )
+            )
+        )
+        val quote15 = liveQuote(symbol = "EURUSD", price = 1.08093, spread = 0.00015)
+
+        // With a tight risk (~0.00034), a 0.00015 spread is ~44% of risk:
+        // 1) Default SpreadGuard (25%, enabled=true) rejects
+        val vDefault = SignalSafetyValidator.validate(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            decision = SignalDecision.SELL,
+            dtfBias = MarketBias.BEARISH,
+            etfBias = MarketBias.BEARISH,
+            cetfBias = MarketBias.BEARISH,
+            htfPdInteraction = SmcDecisionEngine.findHtfPdArrayInteraction(
+                SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc),
+                cetfCandles,
+                33
+            ),
+            confirmationEventType = StructureEventType.CHOCH,
+            confirmationCandleClosed = true,
+            entryLow = 1.08080,
+            entryHigh = 1.08090,
+            entryMid = 1.08085,
+            stopLoss = 1.08119,
+            takeProfit1 = 1.08000,
+            takeProfit2 = 1.07900,
+            quote = quote15,
+            minRiskReward = 1.5,
+            nowMs = baseNowMs,
+            spreadGuard = SpreadGuardConfig()
+        )
+        assertFalse("Default 25% Spread Guard should reject 44% spread/risk", vDefault.approved)
+        assertTrue(vDefault.rejectionReasons.any { it.contains("Spread Guard", ignoreCase = true) })
+
+        // 2) Raising maxSpreadToRiskPct to 50% approves the same setup
+        val vRaisedLimit = SignalSafetyValidator.validate(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            decision = SignalDecision.SELL,
+            dtfBias = MarketBias.BEARISH,
+            etfBias = MarketBias.BEARISH,
+            cetfBias = MarketBias.BEARISH,
+            htfPdInteraction = SmcDecisionEngine.findHtfPdArrayInteraction(
+                SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc),
+                cetfCandles,
+                33
+            ),
+            confirmationEventType = StructureEventType.CHOCH,
+            confirmationCandleClosed = true,
+            entryLow = 1.08080,
+            entryHigh = 1.08090,
+            entryMid = 1.08085,
+            stopLoss = 1.08119,
+            takeProfit1 = 1.08000,
+            takeProfit2 = 1.07900,
+            quote = quote15,
+            minRiskReward = 1.5,
+            nowMs = baseNowMs,
+            spreadGuard = SpreadGuardConfig(enabled = true, maxSpreadToRiskPct = 50.0)
+        )
+        assertTrue("50% limit should approve 44% spread/risk, got ${vRaisedLimit.rejectionReasons}", vRaisedLimit.approved)
+
+        // 3) Custom spread override for EURUSD (0.00005 -> ~14% of risk) approves at default 25%
+        val vCustom = SignalSafetyValidator.validate(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            decision = SignalDecision.SELL,
+            dtfBias = MarketBias.BEARISH,
+            etfBias = MarketBias.BEARISH,
+            cetfBias = MarketBias.BEARISH,
+            htfPdInteraction = SmcDecisionEngine.findHtfPdArrayInteraction(
+                SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc),
+                cetfCandles,
+                33
+            ),
+            confirmationEventType = StructureEventType.CHOCH,
+            confirmationCandleClosed = true,
+            entryLow = 1.08080,
+            entryHigh = 1.08090,
+            entryMid = 1.08085,
+            stopLoss = 1.08119,
+            takeProfit1 = 1.08000,
+            takeProfit2 = 1.07900,
+            quote = quote15,
+            minRiskReward = 1.5,
+            nowMs = baseNowMs,
+            spreadGuard = SpreadGuardConfig(
+                enabled = true,
+                maxSpreadToRiskPct = 25.0,
+                useCustomSpread = true,
+                customSpreadBySymbol = mapOf("EURUSD" to 0.00005)
+            )
+        )
+        assertTrue("Custom spread override 0.00005 should pass 25% guard", vCustom.approved)
+
+        // 4) Disabling enforcement makes Spread Guard non-blocking advisory
+        val vAdvisory = SignalSafetyValidator.validate(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            decision = SignalDecision.SELL,
+            dtfBias = MarketBias.BEARISH,
+            etfBias = MarketBias.BEARISH,
+            cetfBias = MarketBias.BEARISH,
+            htfPdInteraction = SmcDecisionEngine.findHtfPdArrayInteraction(
+                SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc),
+                cetfCandles,
+                33
+            ),
+            confirmationEventType = StructureEventType.CHOCH,
+            confirmationCandleClosed = true,
+            entryLow = 1.08080,
+            entryHigh = 1.08090,
+            entryMid = 1.08085,
+            stopLoss = 1.08119,
+            takeProfit1 = 1.08000,
+            takeProfit2 = 1.07900,
+            quote = quote15.copy(updatedAtMs = baseNowMs - 200_000L), // older than 120s
+            minRiskReward = 1.5,
+            nowMs = baseNowMs,
+            spreadGuard = SpreadGuardConfig(enabled = false, maxQuoteAgeSec = 120)
+        )
+        assertTrue("Disabled Spread Guard should not block approval", vAdvisory.approved)
+        val guardItem = vAdvisory.checks.first { it.name.contains("Spread Guard") }
+        assertFalse(guardItem.blocking)
+
+        // 5) Custom maxQuoteAgeSec (300s) accepts a 200s-old quote when enabled=true
+        val vExtendedAge = SignalSafetyValidator.validate(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            decision = SignalDecision.SELL,
+            dtfBias = MarketBias.BEARISH,
+            etfBias = MarketBias.BEARISH,
+            cetfBias = MarketBias.BEARISH,
+            htfPdInteraction = SmcDecisionEngine.findHtfPdArrayInteraction(
+                SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc),
+                cetfCandles,
+                33
+            ),
+            confirmationEventType = StructureEventType.CHOCH,
+            confirmationCandleClosed = true,
+            entryLow = 1.08080,
+            entryHigh = 1.08090,
+            entryMid = 1.08085,
+            stopLoss = 1.08119,
+            takeProfit1 = 1.08000,
+            takeProfit2 = 1.07900,
+            quote = quote15.copy(updatedAtMs = baseNowMs - 200_000L),
+            minRiskReward = 1.5,
+            nowMs = baseNowMs,
+            spreadGuard = SpreadGuardConfig(enabled = true, maxSpreadToRiskPct = 50.0, maxQuoteAgeSec = 300)
+        )
+        assertTrue("Extended quote age 300s should accept 200s-old quote", vExtendedAge.approved)
+    }
+
+    @Test
+    fun `PreferencesStore persists and reloads editable SpreadGuardConfig`() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val store = PreferencesStore(ctx)
+        val custom = SpreadGuardConfig(
+            enabled = true,
+            maxSpreadToRiskPct = 45.0,
+            maxQuoteAgeSec = 240,
+            useCustomSpread = true,
+            defaultCustomSpread = 0.00010,
+            customSpreadBySymbol = mapOf("EURUSD" to 0.00005, "XAUUSD" to 0.25)
+        )
+        store.updateSpreadGuard(custom)
+        val reloaded = store.preferencesFlow.first().spreadGuard
+        assertEquals(custom.enabled, reloaded.enabled)
+        assertEquals(custom.maxSpreadToRiskPct, reloaded.maxSpreadToRiskPct, 0.001)
+        assertEquals(custom.maxQuoteAgeSec, reloaded.maxQuoteAgeSec)
+        assertEquals(custom.useCustomSpread, reloaded.useCustomSpread)
+        assertEquals(custom.defaultCustomSpread, reloaded.defaultCustomSpread, 0.00001)
+        assertEquals(0.00005, reloaded.customSpreadBySymbol["EURUSD"] ?: 0.0, 0.000001)
+        assertEquals(0.25, reloaded.customSpreadBySymbol["XAUUSD"] ?: 0.0, 0.001)
     }
 }
