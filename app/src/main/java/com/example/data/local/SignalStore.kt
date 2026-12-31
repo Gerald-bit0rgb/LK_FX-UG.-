@@ -125,6 +125,33 @@ class SignalStore(context: Context, userScopeId: String = "guest") {
         return true
     }
 
+    /**
+     * Persists the honest outcome of an Android notification dispatch attempt.
+     * Failed deliveries are NOT added to the sent set so they can be diagnosed or retried.
+     */
+    fun recordNotificationOutcome(eventKey: String, delivered: Boolean, reason: String? = null) {
+        if (eventKey.isBlank()) return
+        val status = if (delivered) "DELIVERED" else "FAILED:${reason?.take(80) ?: "unknown"}"
+        val raw = prefs.getString(KEY_NOTIF_DELIVERY_LOG, null)
+        val obj = runCatching { if (!raw.isNullOrBlank()) JSONObject(raw) else JSONObject() }.getOrElse { JSONObject() }
+        obj.put(eventKey, status)
+        // Keep bounded to last 150 entries
+        while (obj.length() > 150) {
+            val firstKey = obj.keys().asSequence().firstOrNull() ?: break
+            obj.remove(firstKey)
+        }
+        prefs.edit().putString(KEY_NOTIF_DELIVERY_LOG, obj.toString()).commit()
+    }
+
+    fun getNotificationDeliveryStatus(eventKey: String): String? {
+        if (eventKey.isBlank()) return null
+        val raw = prefs.getString(KEY_NOTIF_DELIVERY_LOG, null) ?: return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            if (obj.has(eventKey)) obj.optString(eventKey).takeIf { it.isNotBlank() } else null
+        }.getOrNull()
+    }
+
     private fun encodeSnapshot(s: SmcSignalSnapshot): JSONObject = JSONObject().apply {
         put("id", s.id)
         put("eventKey", s.eventKey)
@@ -146,6 +173,13 @@ class SignalStore(context: Context, userScopeId: String = "guest") {
                 put("lowTimeMs", pd.lowTimeMs)
                 put("currentPrice", pd.currentPrice)
                 put("tier", pd.tier.name)
+                put("swingHighIndex", pd.swingHighIndex)
+                put("swingLowIndex", pd.swingLowIndex)
+                put("highConfirmed", pd.highConfirmed)
+                put("lowConfirmed", pd.lowConfirmed)
+                put("timeframe", pd.timeframe)
+                put("biasContext", pd.biasContext.name)
+                put("invalidated", pd.invalidated)
             })
         }
         s.confirmationEventType?.let { put("confirmationEventType", it.name) }
@@ -160,6 +194,20 @@ class SignalStore(context: Context, userScopeId: String = "guest") {
         put("lifecycleStatus", s.lifecycleStatus.name)
         s.lastOutcomePrice?.let { put("lastOutcomePrice", it) }
         s.lastOutcomeAtMs?.let { put("lastOutcomeAtMs", it) }
+        s.etfVerification?.let { v ->
+            put("etfVerification", JSONObject().apply {
+                put("symbol", v.symbol)
+                put("expectedEtfTimeframe", v.expectedEtfTimeframe)
+                put("actualRangeTimeframe", v.actualRangeTimeframe)
+                put("expectedBias", v.expectedBias.name)
+                put("status", v.status.name)
+                v.calculatedRangeHigh?.let { put("calculatedRangeHigh", it) }
+                v.calculatedRangeLow?.let { put("calculatedRangeLow", it) }
+                v.calculatedEq50?.let { put("calculatedEq50", it) }
+                put("failureReasons", JSONArray(v.failureReasons))
+            })
+        }
+        s.diagnosticReport?.let { put("diagnosticAuditSummary", it.auditSummary) }
     }
 
     private fun decodeSnapshot(o: JSONObject): SmcSignalSnapshot = SmcSignalSnapshot(
@@ -187,7 +235,16 @@ class SignalStore(context: Context, userScopeId: String = "guest") {
                     currentPrice = pd.optDouble("currentPrice", (sh + sl) / 2.0),
                     tier = runCatching {
                         com.example.data.model.StructureTier.valueOf(pd.optString("tier", "EXTERNAL"))
-                    }.getOrDefault(com.example.data.model.StructureTier.EXTERNAL)
+                    }.getOrDefault(com.example.data.model.StructureTier.EXTERNAL),
+                    swingHighIndex = pd.optInt("swingHighIndex", -1),
+                    swingLowIndex = pd.optInt("swingLowIndex", -1),
+                    highConfirmed = pd.optBoolean("highConfirmed", true),
+                    lowConfirmed = pd.optBoolean("lowConfirmed", true),
+                    timeframe = pd.optString("timeframe", ""),
+                    biasContext = runCatching {
+                        MarketBias.valueOf(pd.optString("biasContext", MarketBias.UNCLEAR.name))
+                    }.getOrDefault(MarketBias.UNCLEAR),
+                    invalidated = pd.optBoolean("invalidated", false)
                 )
             } else null
         },
@@ -207,7 +264,23 @@ class SignalStore(context: Context, userScopeId: String = "guest") {
             SignalLifecycleStatus.valueOf(o.optString("lifecycleStatus", SignalLifecycleStatus.WAITING_FOR_ENTRY.name))
         }.getOrDefault(SignalLifecycleStatus.WAITING_FOR_ENTRY),
         lastOutcomePrice = if (o.has("lastOutcomePrice") && !o.isNull("lastOutcomePrice")) o.optDouble("lastOutcomePrice") else null,
-        lastOutcomeAtMs = if (o.has("lastOutcomeAtMs") && !o.isNull("lastOutcomeAtMs")) o.optLong("lastOutcomeAtMs") else null
+        lastOutcomeAtMs = if (o.has("lastOutcomeAtMs") && !o.isNull("lastOutcomeAtMs")) o.optLong("lastOutcomeAtMs") else null,
+        etfVerification = o.optJSONObject("etfVerification")?.let { v ->
+            val st = runCatching {
+                com.example.data.model.VerificationStatus.valueOf(v.optString("status", com.example.data.model.VerificationStatus.MISSING.name))
+            }.getOrDefault(com.example.data.model.VerificationStatus.MISSING)
+            com.example.data.model.EtfRangeVerificationReport(
+                symbol = v.optString("symbol"),
+                expectedEtfTimeframe = v.optString("expectedEtfTimeframe"),
+                actualRangeTimeframe = v.optString("actualRangeTimeframe"),
+                expectedBias = runCatching { MarketBias.valueOf(v.optString("expectedBias", MarketBias.UNCLEAR.name)) }.getOrDefault(MarketBias.UNCLEAR),
+                status = st,
+                calculatedRangeHigh = if (v.has("calculatedRangeHigh") && !v.isNull("calculatedRangeHigh")) v.optDouble("calculatedRangeHigh") else null,
+                calculatedRangeLow = if (v.has("calculatedRangeLow") && !v.isNull("calculatedRangeLow")) v.optDouble("calculatedRangeLow") else null,
+                calculatedEq50 = if (v.has("calculatedEq50") && !v.isNull("calculatedEq50")) v.optDouble("calculatedEq50") else null,
+                failureReasons = jsonStringList(v.optJSONArray("failureReasons"))
+            )
+        }
     )
 
     private fun encodeTfSummary(t: SignalTimeframeSummary): JSONObject = JSONObject().apply {
@@ -380,6 +453,7 @@ class SignalStore(context: Context, userScopeId: String = "guest") {
         private const val KEY_APPROVED_EVENTS = "smc_approved_events_v2"
         private const val KEY_SENT_SIGNAL_NOTIFS = "smc_sent_sig_notifs_v2"
         private const val KEY_SENT_LIFECYCLE_NOTIFS = "smc_sent_life_notifs_v2"
+        private const val KEY_NOTIF_DELIVERY_LOG = "smc_notif_delivery_log_v2"
         private const val MAX_HISTORY = 60
         private val cacheLock = Any()
         private val historyCache = java.util.concurrent.ConcurrentHashMap<String, List<SmcSignalSnapshot>>()

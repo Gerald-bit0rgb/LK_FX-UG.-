@@ -47,7 +47,9 @@ import com.example.data.model.MtfConfig
 import com.example.data.model.PriceAlert
 import com.example.data.model.SavedAnalysis
 import com.example.data.model.SignalDecision
+import com.example.data.model.SignalDiagnosticReport
 import com.example.data.model.SpreadGuardConfig
+import com.example.data.model.VerificationStatus
 import com.example.domain.engine.TradeLifecycleEngine
 import com.example.ui.components.AutoMonitorStatusCard
 import com.example.ui.components.BiasBadge
@@ -404,6 +406,13 @@ private fun SmcDecisionTab(
                     }
                 }
 
+                // ETF Dealing Range & P/D Diagnostic Audit (Section 10)
+                snap.diagnosticReport?.let { diag ->
+                    item {
+                        EtfDiagnosticAuditCard(diag = diag, tzId = tzId)
+                    }
+                }
+
                 // Deterministic Signal Safety Checklist
                 item {
                     SafetyChecklistCard(
@@ -495,5 +504,94 @@ private fun SmcHistoryTab(
             )
         }
         item { Spacer(Modifier.height(16.dp)) }
+    }
+}
+
+@Composable
+private fun EtfDiagnosticAuditCard(
+    diag: SignalDiagnosticReport,
+    tzId: String
+) {
+    val rv = diag.rangeVerification
+    val (statusCol, statusBg) = when (diag.rangeStatus) {
+        VerificationStatus.VERIFIED -> BullishGreen to BullishGreenMuted
+        VerificationStatus.INVALID_OR_MISMATCH -> BearishRed to BearishRedMuted
+        VerificationStatus.MISSING -> AmberWarn to AmberContainer
+    }
+    TerminalCard(
+        modifier = Modifier.testTag("etf_diagnostic_audit_card"),
+        borderColor = statusCol.copy(alpha = 0.45f)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "ETF Dealing Range & EQ 50% Audit",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                )
+                Text(
+                    "DTF ${diag.dtfTimeframe} (${diag.dtfBias.label}) → ETF ${diag.etfTimeframe} (${diag.etfBias.label}) → CETF ${diag.cetfTimeframe} (${diag.cetfBias.label})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextTertiary
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            StatusPill(diag.rangeStatus.label, statusCol, statusBg)
+        }
+        Spacer(Modifier.height(8.dp))
+        val sym = diag.symbol
+        val highPx = rv.swingHighPrice?.let { FormatUtils.formatPrice(it, sym) } ?: "N/A"
+        val lowPx = rv.swingLowPrice?.let { FormatUtils.formatPrice(it, sym) } ?: "N/A"
+        val highTs = rv.swingHighTimeMs?.let { TimeUtils.formatDateTime(it, tzId) } ?: "N/A"
+        val lowTs = rv.swingLowTimeMs?.let { TimeUtils.formatDateTime(it, tzId) } ?: "N/A"
+        Text(
+            "• ETF Swing High: $highPx (idx=${rv.swingHighIndex ?: "-"}, confirmed=${rv.swingHighConfirmed}, $highTs)",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary
+        )
+        Text(
+            "• ETF Swing Low:  $lowPx (idx=${rv.swingLowIndex ?: "-"}, confirmed=${rv.swingLowConfirmed}, $lowTs)",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary
+        )
+        val calcEq = rv.calculatedEq50?.let { FormatUtils.formatPrice(it, sym) } ?: "N/A"
+        val dispEq = rv.displayedEq50?.let { FormatUtils.formatPrice(it, sym) } ?: "N/A"
+        val diffTxt = rv.eqDifference?.let { String.format(java.util.Locale.US, "%.8f", it) } ?: "N/A"
+        Text(
+            "• EQ 50% [${diag.eqStatus.label}]: Calc=$calcEq · Disp=$dispEq · Diff=$diffTxt · ChartSync=${rv.rangeMatchesChart}",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (diag.eqStatus == VerificationStatus.VERIFIED) BullishGreen else AmberWarn
+        )
+        if (rv.premiumZoneLow != null && rv.premiumZoneHigh != null && rv.discountZoneLow != null && rv.discountZoneHigh != null) {
+            Text(
+                "• Zones: Discount [${FormatUtils.formatPrice(rv.discountZoneLow, sym)}–${FormatUtils.formatPrice(rv.discountZoneHigh, sym)}] | Premium [${FormatUtils.formatPrice(rv.premiumZoneLow, sym)}–${FormatUtils.formatPrice(rv.premiumZoneHigh, sym)}]",
+                style = MaterialTheme.typography.labelSmall,
+                color = CyanInfo
+            )
+        }
+        val arrLabel = diag.candidatePdArrayType ?: "None"
+        val arrBounds = if (diag.candidatePdArrayLower != null && diag.candidatePdArrayUpper != null) {
+            "[${FormatUtils.formatPrice(diag.candidatePdArrayLower, sym)}–${FormatUtils.formatPrice(diag.candidatePdArrayUpper, sym)}] (${diag.candidatePdArrayZoneClass?.label ?: "Unclassified"})"
+        } else ""
+        Text(
+            "• Candidate PD Array: $arrLabel $arrBounds",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary
+        )
+        val cetfTs = diag.cetfConfirmationTimestampMs?.let { TimeUtils.formatDateTime(it, tzId) } ?: "N/A"
+        Text(
+            "• CETF Confirm: ${diag.cetfConfirmationType?.label ?: "None"} ($cetfTs) · Inside Array=${diag.cetfInteractedInsideArray}",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (diag.cetfInteractedInsideArray) BullishGreen else TextTertiary
+        )
+        if (diag.failureReasons.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            diag.failureReasons.forEach { err ->
+                Text("• Issue: $err", style = MaterialTheme.typography.labelSmall, color = BearishRed)
+            }
+        }
     }
 }

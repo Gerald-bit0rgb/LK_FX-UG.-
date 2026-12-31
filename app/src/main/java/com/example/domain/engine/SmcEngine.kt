@@ -25,9 +25,14 @@ import kotlin.math.abs
 
 /**
  * Deterministic Smart Money Concepts (SMC) & Inner Circle Trader (ICT) analysis engine.
+ * - Clean-room Kotlin implementation of dual-tier (external & internal) market structure concepts
+ *   inspired by the LuxAlgo "Smart Money Concepts [LUX]" methodology (licensed CC BY-NC-SA 4.0).
+ *   No Pine Script source code is copied verbatim; calculations are written from scratch in Kotlin.
  * - Uses only closed candles for confirmed historical structure to prevent repainting / look-ahead bias.
- * - Keeps internal and external swings strictly separated.
- * - Generates transparent human-readable explanations for every detected event.
+ * - Keeps internal and external swings strictly separated (deduplicating identical external levels).
+ * - Computes Strong/Weak trailing High & Low labels (visual context only; signal safety strictly
+ *   uses confirmed external swing boundaries).
+ * - Fixes Pine Script's minor parenthesis typo in internal confluence and copy-paste alert messages.
  */
 object SmcEngine {
 
@@ -102,11 +107,13 @@ object SmcEngine {
             timeframe = timeframe,
             method = config.breakMethod,
             displacements = displacements,
-            fvgs = fvgs
+            fvgs = fvgs,
+            excludedExternalPrices = externalSwings.filter { it.confirmed }.map { it.price },
+            symbolTolRef = closedCandles.lastOrNull()?.close ?: 1.0
         )
 
         val sortedEvents = structureEvents.sortedWith(compareBy({ it.timestampMs }, { it.tier.ordinal }))
-        val orderBlocks = detectOrderBlocks(closedCandles, sortedEvents, timeframe, externalSwings)
+        val orderBlocks = detectOrderBlocks(closedCandles, sortedEvents, timeframe, externalSwings, atrSeries)
         val rejectionBlocks = detectRejectionBlocks(closedCandles, timeframe, atrSeries, externalSwings)
         val breakerBlocks = detectBreakerBlocks(closedCandles, orderBlocks, sortedEvents, timeframe)
         val liquidityLevels = detectLiquidityLevels(
@@ -123,7 +130,8 @@ object SmcEngine {
         val consolidation = detectConsolidation(closedCandles, extEvents, atrSeries)
         val bias = determineBias(extEvents, externalSwings, consolidation)
 
-        val premiumDiscount = computeActiveDealingRange(closedCandles, externalSwings, extEvents, currentPrice, bias)
+        val premiumDiscount = computeActiveDealingRange(closedCandles, externalSwings, extEvents, currentPrice, bias, timeframe)
+        val strongWeakLevels = computeStrongWeakLevels(closedCandles, externalSwings, bias, timeframe)
 
         val summary = buildSummaryExplanation(symbol, timeframe, bias, sortedEvents, fvgs, orderBlocks, sweeps, premiumDiscount, consolidation)
 
@@ -148,7 +156,8 @@ object SmcEngine {
             consolidation = consolidation,
             summaryExplanation = summary,
             atrValue = atrSeries.lastOrNull() ?: 0.0,
-            lastClosedCandleIndex = closedCandles.lastIndex.coerceAtLeast(0)
+            lastClosedCandleIndex = closedCandles.lastIndex.coerceAtLeast(0),
+            strongWeakLevels = strongWeakLevels
         )
     }
 
@@ -424,7 +433,9 @@ object SmcEngine {
         timeframe: String,
         method: BreakMethod,
         displacements: List<DisplacementEvent>,
-        fvgs: List<FvgZone>
+        fvgs: List<FvgZone>,
+        excludedExternalPrices: List<Double> = emptyList(),
+        symbolTolRef: Double = 1.0
     ): List<StructureEvent> {
         val confirmed = swings.filter { it.confirmed }
         if (confirmed.size < 2) return emptyList()
@@ -436,19 +447,26 @@ object SmcEngine {
         val brokenHighIds = mutableSetOf<Int>()
         val brokenLowIds = mutableSetOf<Int>()
         val displacementIndices = displacements.map { it.candleIndex }.toSet()
+        val dedupeEps = if (excludedExternalPrices.isNotEmpty()) {
+            maxOf(SignalSafetyValidator.estimateMinTick(symbol, symbolTolRef) * 0.5, symbolTolRef * 1e-6)
+        } else 0.0
+
+        fun isDuplicateExternal(price: Double): Boolean =
+            tier == StructureTier.INTERNAL &&
+                excludedExternalPrices.any { abs(it - price) <= dedupeEps }
 
         var swingPtr = 0
         for (i in candles.indices) {
             while (swingPtr < confirmed.size && (confirmed[swingPtr].index + rightBars) <= i) {
                 val s = confirmed[swingPtr]
                 // Zero look-ahead: swing becomes structurally actionable only after its right confirmation bars close
-                if (s.type == SwingType.HIGH) {
+                if (s.type == SwingType.HIGH && !isDuplicateExternal(s.price)) {
                     val curH = activeHigh
                     if (curH == null || curH.index in brokenHighIds || trend == MarketBias.BEARISH || s.price >= curH.price) {
                         activeHigh = s
                     }
                 }
-                if (s.type == SwingType.LOW) {
+                if (s.type == SwingType.LOW && !isDuplicateExternal(s.price)) {
                     val curL = activeLow
                     if (curL == null || curL.index in brokenLowIds || trend == MarketBias.BULLISH || s.price <= curL.price) {
                         activeLow = s
@@ -545,25 +563,53 @@ object SmcEngine {
         candles: List<Candle>,
         events: List<StructureEvent>,
         timeframe: String,
-        externalSwings: List<SwingPoint>
+        externalSwings: List<SwingPoint>,
+        atrSeries: List<Double> = emptyList()
     ): List<OrderBlock> {
         val out = mutableListOf<OrderBlock>()
         val relevantBreaks = events.filter { it.tier == StructureTier.EXTERNAL && (it.hasDisplacement || it.supportedByFvg) }
+        val cumulativeMeanRange = if (candles.isNotEmpty()) {
+            candles.map { it.totalRange }.average().coerceAtLeast(1e-9)
+        } else 0.0
+
         for (ev in relevantBreaks) {
-            val lookbackStart = (ev.breakCandleIndex - 10).coerceAtLeast(0)
-            var originIdx = -1
-            if (ev.direction == MarketBias.BULLISH) {
-                for (j in (ev.breakCandleIndex - 1) downTo lookbackStart) {
-                    if (!candles[j].bullish) {
-                        originIdx = j
-                        break
-                    }
+            val volThreshold = maxOf(
+                atrSeries.getOrNull(ev.breakCandleIndex)?.takeIf { it > 0.0 } ?: cumulativeMeanRange,
+                cumulativeMeanRange
+            ) * 2.0
+            val legStart = ev.brokenSwingIndex.coerceIn(0, (ev.breakCandleIndex - 1).coerceAtLeast(0))
+            val legEnd = (ev.breakCandleIndex - 1).coerceAtLeast(legStart)
+            // Filter out outlier news-spike bars (LuxAlgo-style volatility filter)
+            val eligibleLegIndices = (legStart..legEnd).filter { idx ->
+                val range = candles[idx].totalRange
+                volThreshold <= 0.0 || range <= volThreshold
+            }
+
+            // Primary: extreme candle in the impulse leg (lowest low for bullish OB, highest high for bearish OB)
+            var originIdx = if (eligibleLegIndices.isNotEmpty()) {
+                if (ev.direction == MarketBias.BULLISH) {
+                    eligibleLegIndices.minByOrNull { candles[it].low } ?: -1
+                } else {
+                    eligibleLegIndices.maxByOrNull { candles[it].high } ?: -1
                 }
-            } else {
-                for (j in (ev.breakCandleIndex - 1) downTo lookbackStart) {
-                    if (candles[j].bullish) {
-                        originIdx = j
-                        break
+            } else -1
+
+            // Fallback: last opposite-colored candle immediately preceding the break (max 10 bars back)
+            if (originIdx < 0) {
+                val lookbackStart = (ev.breakCandleIndex - 10).coerceAtLeast(0)
+                if (ev.direction == MarketBias.BULLISH) {
+                    for (j in (ev.breakCandleIndex - 1) downTo lookbackStart) {
+                        if (!candles[j].bullish) {
+                            originIdx = j
+                            break
+                        }
+                    }
+                } else {
+                    for (j in (ev.breakCandleIndex - 1) downTo lookbackStart) {
+                        if (candles[j].bullish) {
+                            originIdx = j
+                            break
+                        }
                     }
                 }
             }
@@ -887,72 +933,209 @@ object SmcEngine {
         }
     }
 
+    /**
+     * Computes LuxAlgo-style trailing Strong / Weak High & Low levels for chart context.
+     * - Bearish trend: trailing High is Strong High (protected), trailing Low is Weak Low (target).
+     * - Bullish trend: trailing Low is Strong Low (protected), trailing High is Weak High (target).
+     * NOTE: These trailing extremes are strictly visual chart context; signal validation and
+     * EQ 50% calculations ALWAYS use confirmed external swing boundaries from [computeActiveDealingRange].
+     */
+    private fun computeStrongWeakLevels(
+        closedCandles: List<Candle>,
+        externalSwings: List<SwingPoint>,
+        bias: MarketBias,
+        timeframe: String
+    ): List<com.example.data.model.StrongWeakLevel> {
+        if (closedCandles.isEmpty() || (bias != MarketBias.BULLISH && bias != MarketBias.BEARISH)) return emptyList()
+        val lastHigh = externalSwings.lastOrNull { it.type == SwingType.HIGH && it.confirmed }
+        val lastLow = externalSwings.lastOrNull { it.type == SwingType.LOW && it.confirmed }
+        val out = mutableListOf<com.example.data.model.StrongWeakLevel>()
+
+        if (lastHigh != null) {
+            var trailHigh = lastHigh.price
+            var trailTs = lastHigh.timestampMs
+            for (k in (lastHigh.index + 1) until closedCandles.size) {
+                if (closedCandles[k].high > trailHigh) {
+                    trailHigh = closedCandles[k].high
+                    trailTs = closedCandles[k].openTimeMs
+                }
+            }
+            out += com.example.data.model.StrongWeakLevel(
+                price = trailHigh,
+                timestampMs = trailTs,
+                isHigh = true,
+                isStrong = bias == MarketBias.BEARISH,
+                timeframe = timeframe
+            )
+        }
+        if (lastLow != null) {
+            var trailLow = lastLow.price
+            var trailTs = lastLow.timestampMs
+            for (k in (lastLow.index + 1) until closedCandles.size) {
+                if (closedCandles[k].low < trailLow) {
+                    trailLow = closedCandles[k].low
+                    trailTs = closedCandles[k].openTimeMs
+                }
+            }
+            out += com.example.data.model.StrongWeakLevel(
+                price = trailLow,
+                timestampMs = trailTs,
+                isHigh = false,
+                isStrong = bias == MarketBias.BULLISH,
+                timeframe = timeframe
+            )
+        }
+        return out
+    }
+
+    /**
+     * Identifies the active confirmed external structural dealing range belonging to the SAME
+     * directional leg (origin -> endpoint). Uses the latest confirmed external BOS/CHoCH/MSS
+     * event rather than global min/max across the entire candle buffer so obsolete swings
+     * cannot distort EQ 50% or Premium/Discount classification.
+     * Falls back to the most recent confirmed structural pair when no break event has printed yet.
+     */
     private fun computeActiveDealingRange(
         closedCandles: List<Candle>,
         externalSwings: List<SwingPoint>,
         extEvents: List<StructureEvent>,
         currentPrice: Double,
-        bias: MarketBias
+        bias: MarketBias,
+        timeframe: String
     ): PremiumDiscountRange? {
-        val lastExt = extEvents.lastOrNull()
+        if (bias != MarketBias.BULLISH && bias != MarketBias.BEARISH) return null
+        if (closedCandles.isEmpty()) return null
+
         val confirmedHighs = externalSwings.filter { it.type == SwingType.HIGH && it.confirmed }
         val confirmedLows = externalSwings.filter { it.type == SwingType.LOW && it.confirmed }
+        if (confirmedHighs.isEmpty() || confirmedLows.isEmpty()) return null
 
-        if (lastExt != null && lastExt.direction == bias && closedCandles.isNotEmpty()) {
-            val impulseEnd = (closedCandles.size - 1).coerceAtLeast(lastExt.breakCandleIndex)
-            if (bias == MarketBias.BULLISH) {
-                val originLow = confirmedLows
-                    .filter { it.index in lastExt.brokenSwingIndex..lastExt.breakCandleIndex }
+        if (bias == MarketBias.BULLISH) {
+            val lastBullBreak = extEvents.lastOrNull { it.direction == MarketBias.BULLISH }
+            var originLow: SwingPoint? = null
+            var endpointHigh: SwingPoint? = null
+
+            if (lastBullBreak != null) {
+                // Origin low initiated the leg that broke the prior external swing high
+                originLow = confirmedLows
+                    .filter { it.index in (lastBullBreak.brokenSwingIndex + 1)..lastBullBreak.breakCandleIndex }
                     .minByOrNull { it.price }
-                    ?: confirmedLows.lastOrNull { it.index <= lastExt.breakCandleIndex }
+                    ?: confirmedLows.lastOrNull { it.index < lastBullBreak.breakCandleIndex }
+
+                // Endpoint high is the confirmed external high completed on/after the break candle
                 if (originLow != null) {
-                    val impulseHighSlice = closedCandles.subList(originLow.index.coerceAtLeast(0), impulseEnd + 1)
-                    val peakCandle = impulseHighSlice.maxByOrNull { it.high }
-                    if (peakCandle != null && peakCandle.high > originLow.price) {
-                        return PremiumDiscountRange(
-                            swingHigh = peakCandle.high,
-                            swingLow = originLow.price,
-                            highTimeMs = peakCandle.openTimeMs,
-                            lowTimeMs = originLow.timestampMs,
-                            currentPrice = currentPrice,
-                            tier = StructureTier.EXTERNAL
-                        )
-                    }
+                    endpointHigh = confirmedHighs
+                        .filter { it.index >= lastBullBreak.breakCandleIndex }
+                        .maxByOrNull { it.price }
+                        ?: confirmedHighs.lastOrNull { it.index > originLow!!.index }
                 }
-            } else if (bias == MarketBias.BEARISH) {
-                val originHigh = confirmedHighs
-                    .filter { it.index in lastExt.brokenSwingIndex..lastExt.breakCandleIndex }
-                    .maxByOrNull { it.price }
-                    ?: confirmedHighs.lastOrNull { it.index <= lastExt.breakCandleIndex }
-                if (originHigh != null) {
-                    val impulseLowSlice = closedCandles.subList(originHigh.index.coerceAtLeast(0), impulseEnd + 1)
-                    val troughCandle = impulseLowSlice.minByOrNull { it.low }
-                    if (troughCandle != null && originHigh.price > troughCandle.low) {
-                        return PremiumDiscountRange(
-                            swingHigh = originHigh.price,
-                            swingLow = troughCandle.low,
-                            highTimeMs = originHigh.timestampMs,
-                            lowTimeMs = troughCandle.openTimeMs,
-                            currentPrice = currentPrice,
-                            tier = StructureTier.EXTERNAL
-                        )
+            }
+
+            // Fallback: most recent valid confirmed bullish leg (Low -> subsequent High)
+            if (originLow == null || endpointHigh == null || originLow.index >= endpointHigh.index) {
+                val lastH = confirmedHighs.lastOrNull()
+                val prevL = lastH?.let { h -> confirmedLows.lastOrNull { it.index < h.index } }
+                if (lastH != null && prevL != null && lastH.price > prevL.price) {
+                    originLow = prevL
+                    endpointHigh = lastH
+                } else {
+                    // Try scanning backwards for the latest structurally valid pair (low < high, chronological)
+                    for (h in confirmedHighs.asReversed()) {
+                        val l = confirmedLows.filter { it.index < h.index && it.price < h.price }.lastOrNull()
+                        if (l != null) {
+                            originLow = l
+                            endpointHigh = h
+                            break
+                        }
                     }
                 }
             }
-        }
 
-        val lastHigh = confirmedHighs.lastOrNull()
-        val lastLow = confirmedLows.lastOrNull()
-        return if (lastHigh != null && lastLow != null && lastHigh.price > lastLow.price) {
-            PremiumDiscountRange(
-                swingHigh = lastHigh.price,
-                swingLow = lastLow.price,
-                highTimeMs = lastHigh.timestampMs,
-                lowTimeMs = lastLow.timestampMs,
+            val o = originLow ?: return null
+            val e = endpointHigh ?: return null
+            if (o.index >= e.index || e.price <= o.price) return null
+
+            val brokenOrigin = ((o.index + 1) until closedCandles.size).any { k ->
+                closedCandles[k].close < o.price - 1e-9
+            }
+            return PremiumDiscountRange(
+                swingHigh = e.price,
+                swingLow = o.price,
+                highTimeMs = e.timestampMs,
+                lowTimeMs = o.timestampMs,
                 currentPrice = currentPrice,
-                tier = StructureTier.EXTERNAL
+                tier = StructureTier.EXTERNAL,
+                swingHighIndex = e.index,
+                swingLowIndex = o.index,
+                highConfirmed = e.confirmed,
+                lowConfirmed = o.confirmed,
+                timeframe = timeframe,
+                biasContext = MarketBias.BULLISH,
+                invalidated = brokenOrigin
             )
-        } else null
+        } else {
+            val lastBearBreak = extEvents.lastOrNull { it.direction == MarketBias.BEARISH }
+            var originHigh: SwingPoint? = null
+            var endpointLow: SwingPoint? = null
+
+            if (lastBearBreak != null) {
+                // Origin high initiated the leg that broke the prior external swing low
+                originHigh = confirmedHighs
+                    .filter { it.index in (lastBearBreak.brokenSwingIndex + 1)..lastBearBreak.breakCandleIndex }
+                    .maxByOrNull { it.price }
+                    ?: confirmedHighs.lastOrNull { it.index < lastBearBreak.breakCandleIndex }
+
+                // Endpoint low is the confirmed external low completed on/after the break candle
+                if (originHigh != null) {
+                    endpointLow = confirmedLows
+                        .filter { it.index >= lastBearBreak.breakCandleIndex }
+                        .minByOrNull { it.price }
+                        ?: confirmedLows.lastOrNull { it.index > originHigh!!.index }
+                }
+            }
+
+            // Fallback: most recent valid confirmed bearish leg (High -> subsequent Low)
+            if (originHigh == null || endpointLow == null || originHigh.index >= endpointLow.index) {
+                val lastL = confirmedLows.lastOrNull()
+                val prevH = lastL?.let { l -> confirmedHighs.lastOrNull { it.index < l.index } }
+                if (lastL != null && prevH != null && prevH.price > lastL.price) {
+                    originHigh = prevH
+                    endpointLow = lastL
+                } else {
+                    for (l in confirmedLows.asReversed()) {
+                        val h = confirmedHighs.filter { it.index < l.index && it.price > l.price }.lastOrNull()
+                        if (h != null) {
+                            originHigh = h
+                            endpointLow = l
+                            break
+                        }
+                    }
+                }
+            }
+
+            val o = originHigh ?: return null
+            val e = endpointLow ?: return null
+            if (o.index >= e.index || o.price <= e.price) return null
+
+            val brokenOrigin = ((o.index + 1) until closedCandles.size).any { k ->
+                closedCandles[k].close > o.price + 1e-9
+            }
+            return PremiumDiscountRange(
+                swingHigh = o.price,
+                swingLow = e.price,
+                highTimeMs = o.timestampMs,
+                lowTimeMs = e.timestampMs,
+                currentPrice = currentPrice,
+                tier = StructureTier.EXTERNAL,
+                swingHighIndex = o.index,
+                swingLowIndex = e.index,
+                highConfirmed = o.confirmed,
+                lowConfirmed = e.confirmed,
+                timeframe = timeframe,
+                biasContext = MarketBias.BEARISH,
+                invalidated = brokenOrigin
+            )
+        }
     }
 
     private fun detectRejectionBlocks(

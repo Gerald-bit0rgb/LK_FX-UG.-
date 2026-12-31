@@ -7,15 +7,20 @@ import com.example.data.model.MarketBias
 import com.example.data.model.MarketQuote
 import com.example.data.model.MtfConfig
 import com.example.data.model.PdArrayInteraction
+import com.example.data.model.EtfRangeVerificationReport
+import com.example.data.model.PdArrayZoneClass
+import com.example.data.model.PremiumDiscountRange
 import com.example.data.model.SafetyCheckItem
 import com.example.data.model.SafetyValidationResult
 import com.example.data.model.SignalDecision
 import com.example.data.model.SignalLifecycleStatus
+import com.example.data.model.SmcAnalysisResult
 import com.example.data.model.SmcSignalSnapshot
 import com.example.data.model.SpreadGuardConfig
 import com.example.data.model.StructureEventType
 import com.example.data.model.SupportedInstruments
 import com.example.data.model.Timeframe
+import com.example.data.model.TimeframeRole
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -56,8 +61,11 @@ object SignalSafetyValidator {
         eventKey: String = "",
         expiresAtMs: Long = nowMs + DEFAULT_SIGNAL_EXPIRY_MS,
         spreadGuard: SpreadGuardConfig = SpreadGuardConfig(),
-        etfDealingRange: com.example.data.model.PremiumDiscountRange? = null,
-        confirmationBreakCandleIndex: Int? = null
+        etfDealingRange: PremiumDiscountRange? = null,
+        confirmationBreakCandleIndex: Int? = null,
+        etfVerification: EtfRangeVerificationReport? = null,
+        displayedEtfDealingRange: PremiumDiscountRange? = null,
+        displayedEtfEq: Double? = null
     ): SafetyValidationResult {
         val checks = mutableListOf<SafetyCheckItem>()
         val inst = SupportedInstruments.bySymbol(symbol)
@@ -141,31 +149,79 @@ object SignalSafetyValidator {
             blocking = true
         )
 
-        // 6. ETF Dealing Range, PD-Array Location & Current Price Zone (Discount for BUY, Premium for SELL)
+        // 6. ETF Dealing Range & EQ 50% Independent Verification + PD-Array Location
         val expectedZone = if (decision == SignalDecision.BUY) {
-            com.example.data.model.PdArrayZoneClass.DISCOUNT
+            PdArrayZoneClass.DISCOUNT
         } else {
-            com.example.data.model.PdArrayZoneClass.PREMIUM
+            PdArrayZoneClass.PREMIUM
         }
-        val etfRangeValid = SmcDecisionEngine.isValidDealingRange(etfDealingRange)
+        val syntheticEtfSmc = etfDealingRange?.let { pd ->
+            SmcAnalysisResult(
+                symbol = symbol,
+                timeframe = pd.timeframe.ifBlank { config.middleTf.code },
+                analyzedAtMs = nowMs,
+                lastCandleTimeMs = etfCandles.lastOrNull()?.openTimeMs ?: nowMs,
+                currentPrice = pd.currentPrice,
+                bias = etfBias,
+                externalSwings = emptyList(),
+                internalSwings = emptyList(),
+                structureEvents = emptyList(),
+                fvgs = emptyList(),
+                orderBlocks = emptyList(),
+                liquidityLevels = emptyList(),
+                sweeps = emptyList(),
+                premiumDiscount = pd,
+                displacements = emptyList(),
+                consolidation = false,
+                summaryExplanation = ""
+            )
+        }
+        val effectiveVerification = etfVerification ?: EtfDealingRangeAuthority.verifyEtfDealingRange(
+            symbol = symbol,
+            expectedEtfTimeframe = config.middleTf.code,
+            expectedBias = etfBias,
+            etfSmc = syntheticEtfSmc,
+            etfCandles = etfCandles,
+            displayedRangeOverride = displayedEtfDealingRange,
+            displayedEqOverride = displayedEtfEq
+        )
+        val etfRangeValid = effectiveVerification.isVerified && SmcDecisionEngine.isValidDealingRange(etfDealingRange)
+        val calcEq = effectiveVerification.calculatedEq50 ?: etfDealingRange?.equilibrium
+
+        checks += SafetyCheckItem(
+            name = "ETF Dealing Range & EQ 50% Verification",
+            passed = etfRangeValid,
+            detail = if (etfRangeValid && calcEq != null) {
+                "Verified ETF (${config.middleTf.code}) EQ 50%=${FormatUtils.formatPrice(calcEq, symbol)} [${FormatUtils.formatPrice(effectiveVerification.calculatedRangeLow ?: 0.0, symbol)}–${FormatUtils.formatPrice(effectiveVerification.calculatedRangeHigh ?: 0.0, symbol)}]."
+            } else {
+                effectiveVerification.failureReasons.firstOrNull()
+                    ?: "ETF (${config.middleTf.code}) dealing range or EQ 50% verification failed."
+            },
+            blocking = true
+        )
+
         val pdRef = htfPdInteraction?.pdArray
+        val pdFromEtfOnly = pdRef != null && pdRef.sourceRole == TimeframeRole.ETF &&
+            (pdRef.timeframe.isBlank() || pdRef.timeframe.equals(config.middleTf.code, ignoreCase = true))
         val pdZoneAgainstEtf = if (etfRangeValid && pdRef != null) {
-            SmcDecisionEngine.classifyPdArrayZone(pdRef.lower, pdRef.upper, etfDealingRange)
+            EtfDealingRangeAuthority.classifyPdArray(pdRef.lower, pdRef.upper, effectiveVerification)
         } else null
-        val pdZoneOk = etfRangeValid && pdRef != null && pdRef.isHigherTimeframe && pdRef.direction == expectedBias &&
+        val pdInsideActiveRange = etfRangeValid && pdRef != null &&
+            EtfDealingRangeAuthority.isInsideDealingRange(pdRef.lower, pdRef.upper, effectiveVerification)
+        val pdZoneOk = etfRangeValid && pdFromEtfOnly && pdInsideActiveRange && pdRef!!.direction == expectedBias &&
             pdZoneAgainstEtf == expectedZone && pdRef.zoneClassification == expectedZone
 
         val entryZoneOk = if (etfRangeValid && entryLow != null && entryHigh != null) {
-            SmcDecisionEngine.classifyPdArrayZone(entryLow, entryHigh, etfDealingRange) == expectedZone
+            EtfDealingRangeAuthority.classifyPdArray(entryLow, entryHigh, effectiveVerification) == expectedZone
         } else true
 
         val latestCetfClose = cetfCandles.filter { it.closed }.lastOrNull()?.close
         val latestCetfZone = if (etfRangeValid && latestCetfClose != null) {
-            SmcDecisionEngine.classifyPriceZone(latestCetfClose, etfDealingRange)
+            EtfDealingRangeAuthority.classifyPrice(latestCetfClose, effectiveVerification)
         } else null
         val liveQuotePx = quote?.price?.takeIf { it.isFinite() && it > 0.0 }
         val liveQuoteZone = if (etfRangeValid && liveQuotePx != null) {
-            SmcDecisionEngine.classifyPriceZone(liveQuotePx, etfDealingRange)
+            EtfDealingRangeAuthority.classifyPrice(liveQuotePx, effectiveVerification)
         } else null
         val latestPriceOk = (latestCetfZone == null || latestCetfZone == expectedZone) &&
             (liveQuoteZone == null || liveQuoteZone == expectedZone)
@@ -181,21 +237,24 @@ object SignalSafetyValidator {
             confirmCandle.high >= pdRef.lower
 
         checks += SafetyCheckItem(
-            name = "ETF P/D Rule & HTF PD-Array",
+            name = "ETF P/D Rule & ETF PD-Array",
             passed = pdZoneOk && entryZoneOk && latestPriceOk && confirmInsidePd,
             detail = when {
                 !etfRangeValid ->
-                    "Missing or invalid ETF (${config.middleTf.code}) dealing range for 50% equilibrium."
-                pdRef == null || !pdRef.isHigherTimeframe || pdRef.direction != expectedBias ->
-                    "No valid DTF/ETF PD array interaction. CETF-local PD arrays alone do not qualify."
+                    effectiveVerification.failureReasons.firstOrNull()
+                        ?: "Missing or invalid ETF (${config.middleTf.code}) dealing range for 50% equilibrium."
+                pdRef == null || !pdFromEtfOnly || pdRef.direction != expectedBias ->
+                    "No valid ETF (${config.middleTf.code}) PD array interaction. DTF/CETF arrays do not qualify."
+                !pdInsideActiveRange ->
+                    "Rejected: ${pdRef.sourceRole.code} ${pdRef.type.label} [${FormatUtils.formatPrice(pdRef.lower, symbol)}–${FormatUtils.formatPrice(pdRef.upper, symbol)}] is outside active ETF dealing range [${FormatUtils.formatPrice(effectiveVerification.calculatedRangeLow ?: 0.0, symbol)}–${FormatUtils.formatPrice(effectiveVerification.calculatedRangeHigh ?: 0.0, symbol)}]."
                 !pdZoneOk ->
-                    "Rejected: ${pdRef.sourceRole.code} ${pdRef.type.label} (${pdZoneAgainstEtf?.label ?: pdRef.zoneClassification?.label ?: "Unclassified"}) violates ETF ${expectedZone.label} rule (EQ ${FormatUtils.formatPrice(etfDealingRange!!.equilibrium, symbol)})."
+                    "Rejected: ${pdRef.sourceRole.code} ${pdRef.type.label} (${pdZoneAgainstEtf?.label ?: pdRef.zoneClassification?.label ?: "Unclassified"}) violates ETF ${expectedZone.label} rule (EQ ${FormatUtils.formatPrice(calcEq ?: 0.0, symbol)})."
                 !entryZoneOk ->
-                    "Rejected: Trade entry zone violates ETF ${expectedZone.label} rule (EQ ${FormatUtils.formatPrice(etfDealingRange!!.equilibrium, symbol)})."
+                    "Rejected: Trade entry zone violates ETF ${expectedZone.label} rule (EQ ${FormatUtils.formatPrice(calcEq ?: 0.0, symbol)})."
                 !latestPriceOk -> {
                     val offendingPx = if (liveQuoteZone != null && liveQuoteZone != expectedZone) liveQuotePx!! else latestCetfClose!!
                     val offendingZone = if (liveQuoteZone != null && liveQuoteZone != expectedZone) liveQuoteZone else latestCetfZone
-                    "Rejected: Current price (${FormatUtils.formatPrice(offendingPx, symbol)}) is in ETF ${offendingZone?.label ?: "invalid"} (50% EQ ${FormatUtils.formatPrice(etfDealingRange!!.equilibrium, symbol)}); ${decision.label} requires price in ETF ${expectedZone.label}."
+                    "Rejected: Current price (${FormatUtils.formatPrice(offendingPx, symbol)}) is in ETF ${offendingZone?.label ?: "invalid"} (50% EQ ${FormatUtils.formatPrice(calcEq ?: 0.0, symbol)}); ${decision.label} requires price in ETF ${expectedZone.label}."
                 }
                 !confirmInsidePd ->
                     "Rejected: CETF confirmation candle did not occur inside qualifying ${pdRef.sourceRole.code} ${pdRef.type.label}."

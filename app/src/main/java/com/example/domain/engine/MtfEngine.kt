@@ -1,12 +1,14 @@
 package com.example.domain.engine
 
 import com.example.core.FormatUtils
+import com.example.data.model.EtfRangeVerificationReport
 import com.example.data.model.FeedStatus
 import com.example.data.model.MarketBias
 import com.example.data.model.MarketQuote
 import com.example.data.model.MitigationStatus
 import com.example.data.model.MtfAnalysisResult
 import com.example.data.model.MtfConfig
+import com.example.data.model.PdArrayZoneClass
 import com.example.data.model.SetupStatus
 import com.example.data.model.SmcAnalysisResult
 import com.example.data.model.SpreadGuardConfig
@@ -247,18 +249,29 @@ object MtfEngine {
         )
 
         // 5. Strict ETF Premium / Discount alignment (never use DTF dealing range; buy < 50% Discount, sell > 50% Premium; exact 50% excluded)
+        val etfReport = EtfDealingRangeAuthority.verifyEtfDealingRange(
+            symbol = symbol,
+            expectedEtfTimeframe = config.middleTf.code,
+            expectedBias = primaryBias,
+            etfSmc = mtf
+        )
         val pd = mtf.premiumDiscount
-        val pdAligned = when (primaryBias) {
-            MarketBias.BULLISH -> pd != null && pd.swingHigh > pd.swingLow && pd.rangePercent < 50.0
-            MarketBias.BEARISH -> pd != null && pd.swingHigh > pd.swingLow && pd.rangePercent > 50.0
+        val priceZone = EtfDealingRangeAuthority.classifyPrice(mtf.currentPrice, etfReport)
+        val pdAligned = etfReport.isVerified && when (primaryBias) {
+            MarketBias.BULLISH -> priceZone == PdArrayZoneClass.DISCOUNT
+            MarketBias.BEARISH -> priceZone == PdArrayZoneClass.PREMIUM
             else -> false
         }
         val oteNote = if (pd != null && pd.isInOteFor(primaryBias)) " · ${pd.oteLabel}" else ""
         checks += ValidationCheck(
             "ETF Premium / Discount zone",
             pdAligned,
-            if (pd != null) "ETF (${config.middleTf.code}) in ${pd.zoneLabel} (${pd.rangePercent.toInt()}%, EQ ${FormatUtils.formatPrice(pd.equilibrium, symbol)})$oteNote"
-            else "No valid ETF (${config.middleTf.code}) dealing range",
+            when {
+                !etfReport.isVerified -> etfReport.failureReasons.firstOrNull()
+                    ?: "No valid ETF (${config.middleTf.code}) dealing range"
+                pd != null -> "ETF (${config.middleTf.code}) in ${priceZone?.label ?: pd.zoneLabel} (${pd.rangePercent.toInt()}%, EQ ${FormatUtils.formatPrice(etfReport.calculatedEq50 ?: pd.equilibrium, symbol)})$oteNote"
+                else -> "No valid ETF (${config.middleTf.code}) dealing range"
+            },
             required = config.requirePdAlignment
         )
 
@@ -274,7 +287,9 @@ object MtfEngine {
 
         // Trade Plan calculation from REAL chart levels only when DTF, ETF, and CETF are NOT conflicting
         val conflictBlocked = etfAlign.opposite || cetfAlign.opposite || !etfAlign.aligned || (config.requireEtfConfirmation && !cetfAlign.aligned)
-        val plan = if (directional && !conflictBlocked) buildTradePlan(symbol, primaryBias, config, dtf, mtf, etf, quote, spreadGuard) else null
+        val plan = if (directional && !conflictBlocked) {
+            buildTradePlan(symbol, primaryBias, config, dtf, mtf, etf, quote, spreadGuard, etfReport)
+        } else null
         val rrOk = plan != null && plan.riskReward >= config.minRiskReward
         checks += ValidationCheck(
             "Minimum R:R (${FormatUtils.formatRatio(config.minRiskReward)})",
@@ -430,22 +445,55 @@ object MtfEngine {
         mtf: SmcAnalysisResult,
         etf: SmcAnalysisResult,
         quote: MarketQuote? = null,
-        spreadGuard: SpreadGuardConfig = SpreadGuardConfig()
+        spreadGuard: SpreadGuardConfig = SpreadGuardConfig(),
+        etfVerificationOverride: EtfRangeVerificationReport? = null
     ): TradePlan? {
         val currentPrice = etf.currentPrice
         if (currentPrice <= 0.0) return null
 
+        val isSingleChartPlan = dtf === mtf && mtf === etf
+        val etfReport = etfVerificationOverride ?: EtfDealingRangeAuthority.verifyEtfDealingRange(
+            symbol = symbol,
+            expectedEtfTimeframe = if (isSingleChartPlan) mtf.timeframe else config.middleTf.code,
+            expectedBias = bias,
+            etfSmc = mtf
+        )
+        if (!isSingleChartPlan && config.requirePdAlignment && !etfReport.isVerified) {
+            return null
+        }
+        val requiredZone = if (bias == MarketBias.BULLISH) PdArrayZoneClass.DISCOUNT else PdArrayZoneClass.PREMIUM
+        val enforceEtfPdOnPois = !isSingleChartPlan && etfReport.isVerified
+
         val evidence = mutableListOf<String>()
         if (bias == MarketBias.BULLISH) {
-            // Prefer nearest valid Bullish POI (swept-liquidity OB first, then FVG/IFVG with 50% CE refinement)
-            val candidateFvgs = (etf.unmitigatedFvgs + mtf.unmitigatedFvgs)
-                .filter { it.direction == MarketBias.BULLISH && it.lower <= currentPrice }
+            // Prefer nearest valid Bullish POI (ETF POIs strictly in verified Discount when verified)
+            val rawFvgs = if (enforceEtfPdOnPois) {
+                mtf.unmitigatedFvgs
+            } else {
+                mtf.unmitigatedFvgs + etf.unmitigatedFvgs
+            }
+            val candidateFvgs = rawFvgs
+                .filter {
+                    it.direction == MarketBias.BULLISH &&
+                        it.lower <= currentPrice &&
+                        (!enforceEtfPdOnPois || EtfDealingRangeAuthority.classifyPdArray(it.lower, it.upper, etfReport) == requiredZone)
+                }
                 .sortedWith(compareBy({ it.isInversion }, { kotlin.math.abs(currentPrice - it.midpoint) }))
-            val candidateObs = (etf.activeOrderBlocks + mtf.activeOrderBlocks)
-                .filter { it.direction == MarketBias.BULLISH && it.lower <= currentPrice }
+            val rawObs = if (enforceEtfPdOnPois) {
+                mtf.activeOrderBlocks
+            } else {
+                mtf.activeOrderBlocks + etf.activeOrderBlocks
+            }
+            val candidateObs = rawObs
+                .filter {
+                    it.direction == MarketBias.BULLISH &&
+                        it.lower <= currentPrice &&
+                        (!enforceEtfPdOnPois || EtfDealingRangeAuthority.classifyPdArray(it.lower, it.upper, etfReport) == requiredZone)
+                }
                 .sortedWith(compareBy({ !it.sweptLiquidity }, { it.tapCount }, { kotlin.math.abs(currentPrice - it.upper) }))
             val poiFvg = candidateFvgs.firstOrNull()
             val poiOb = candidateObs.firstOrNull()
+            if (enforceEtfPdOnPois && poiOb == null && poiFvg == null) return null
 
             val rawLow = poiOb?.lower ?: poiFvg?.lower ?: etf.lastConfirmedSwingLow?.price ?: return null
             val rawHigh = poiOb?.upper ?: poiFvg?.upper ?: currentPrice
@@ -520,14 +568,33 @@ object MtfEngine {
                 spreadWarning = spreadWarn
             )
         } else {
-            val candidateFvgs = (etf.unmitigatedFvgs + mtf.unmitigatedFvgs)
-                .filter { it.direction == MarketBias.BEARISH && it.upper >= currentPrice }
+            val rawFvgs = if (enforceEtfPdOnPois) {
+                mtf.unmitigatedFvgs
+            } else {
+                mtf.unmitigatedFvgs + etf.unmitigatedFvgs
+            }
+            val candidateFvgs = rawFvgs
+                .filter {
+                    it.direction == MarketBias.BEARISH &&
+                        it.upper >= currentPrice &&
+                        (!enforceEtfPdOnPois || EtfDealingRangeAuthority.classifyPdArray(it.lower, it.upper, etfReport) == requiredZone)
+                }
                 .sortedWith(compareBy({ it.isInversion }, { kotlin.math.abs(it.midpoint - currentPrice) }))
-            val candidateObs = (etf.activeOrderBlocks + mtf.activeOrderBlocks)
-                .filter { it.direction == MarketBias.BEARISH && it.upper >= currentPrice }
+            val rawObs = if (enforceEtfPdOnPois) {
+                mtf.activeOrderBlocks
+            } else {
+                mtf.activeOrderBlocks + etf.activeOrderBlocks
+            }
+            val candidateObs = rawObs
+                .filter {
+                    it.direction == MarketBias.BEARISH &&
+                        it.upper >= currentPrice &&
+                        (!enforceEtfPdOnPois || EtfDealingRangeAuthority.classifyPdArray(it.lower, it.upper, etfReport) == requiredZone)
+                }
                 .sortedWith(compareBy({ !it.sweptLiquidity }, { it.tapCount }, { kotlin.math.abs(it.lower - currentPrice) }))
             val poiFvg = candidateFvgs.firstOrNull()
             val poiOb = candidateObs.firstOrNull()
+            if (enforceEtfPdOnPois && poiOb == null && poiFvg == null) return null
 
             val rawHigh = poiOb?.upper ?: poiFvg?.upper ?: etf.lastConfirmedSwingHigh?.price ?: return null
             val rawLow = poiOb?.lower ?: poiFvg?.lower ?: currentPrice

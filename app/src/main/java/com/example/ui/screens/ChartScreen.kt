@@ -584,7 +584,9 @@ fun ChartScreen(
                         val chartEtfRange = when (activeRole) {
                             ChartViewRole.DIRECTION -> null
                             ChartViewRole.ENTRY -> if (state.selectedTimeframe == state.mtfConfig.middleTf) {
-                                state.smcResult?.premiumDiscount ?: activeSnapshot?.etfDealingRange
+                                activeSnapshot?.etfDealingRange?.takeIf {
+                                    it.timeframe.isBlank() || it.timeframe.equals(state.selectedTimeframe.code, ignoreCase = true)
+                                } ?: state.smcResult?.premiumDiscount
                             } else {
                                 state.smcResult?.premiumDiscount
                             }

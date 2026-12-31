@@ -1,6 +1,7 @@
 package com.example.domain.engine
 
 import com.example.core.FormatUtils
+import com.example.data.model.EtfRangeVerificationReport
 import com.example.data.model.Candle
 import com.example.data.model.HtfPdArrayRef
 import com.example.data.model.MarketBias
@@ -26,6 +27,7 @@ import com.example.data.model.StructureEvent
 import com.example.data.model.StructureEventType
 import com.example.data.model.SwingType
 import com.example.data.model.TimeframeRole
+import com.example.data.model.VerificationStatus
 import kotlin.math.abs
 
 /**
@@ -36,15 +38,15 @@ import kotlin.math.abs
  * Non-negotiable decision rules (DTF -> ETF -> CETF):
  * 1. DTF establishes directional bias (BULLISH or BEARISH). DTF dealing range is NEVER used
  *    to classify ETF PD arrays as Premium or Discount.
- * 2. ETF agrees with DTF bias and provides a valid ETF dealing range & 50% equilibrium.
+ * 2. ETF agrees with DTF bias and independently provides a confirmed, chronologically ordered,
+ *    non-invalidated ETF dealing range and exact unrounded 50% equilibrium.
  *    - BUY requires bullish ETF PD array strictly in ETF Discount (upper < ETF 50% eq).
  *    - SELL requires bearish ETF PD array strictly in ETF Premium (lower > ETF 50% eq).
  *    - Arrays at 50% equilibrium or crossing equilibrium are rejected.
- * 3. Qualifying HTF PD arrays come strictly from ETF (or DTF when DTF independently satisfies
- *    its own valid Premium/Discount location rule). Recognized types: OB, FVG, IFVG, BB, RB.
+ * 3. Qualifying PD arrays originate strictly from ETF (OB, FVG, IFVG, BB, RB).
  * 4. CETF must print a closed-candle CHoCH or MSS in the same direction (BOS alone never qualifies;
  *    unfinished candles never qualify).
- * 5. The actual CETF confirmation/break candle must occur inside the qualifying HTF PD array.
+ * 5. The actual CETF confirmation/break candle must occur inside the qualifying ETF PD array.
  *    Earlier CETF interactions or CETF-local PD arrays never qualify.
  * 6. Each distinct qualifying CETF confirmation event generates exactly ONE event key / alert.
  */
@@ -62,33 +64,32 @@ object SmcDecisionEngine {
 
     fun isValidDealingRange(pd: PremiumDiscountRange?): Boolean =
         pd != null &&
-            pd.swingHigh.isFinite() &&
-            pd.swingLow.isFinite() &&
-            pd.swingLow > 0.0 &&
-            pd.swingHigh > pd.swingLow &&
-            (pd.swingHigh - pd.swingLow) > 1e-9
+            pd.isValidBounds &&
+            pd.highConfirmed &&
+            pd.lowConfirmed &&
+            !pd.invalidated
 
     /**
      * Classifies a PD array using its actual [lower, upper] boundaries against the supplied
      * dealing range's 50% equilibrium.
-     * - Entire array strictly below eq => DISCOUNT
-     * - Entire array strictly above eq => PREMIUM
-     * - Straddles eq across both sides => CROSSING_EQUILIBRIUM (rejected)
-     * - Centered on or touching exact 50% equilibrium => EQUILIBRIUM (rejected)
      */
     fun classifyPdArrayZone(
         lower: Double,
         upper: Double,
-        dealingRange: PremiumDiscountRange?
+        dealingRange: PremiumDiscountRange?,
+        symbol: String = ""
     ): PdArrayZoneClass? {
         if (!isValidDealingRange(dealingRange)) return null
         val range = dealingRange!!
         if (!lower.isFinite() || !upper.isFinite() || lower <= 0.0 || upper <= 0.0) return null
         val lo = minOf(lower, upper)
         val hi = maxOf(lower, upper)
-        val eq = range.equilibrium
-        val span = range.swingHigh - range.swingLow
-        val eps = maxOf(span * 1e-6, 1e-9)
+        val eq = EtfDealingRangeAuthority.calculateEquilibriumUnrounded(range.swingHigh, range.swingLow)
+        val eps = if (symbol.isNotBlank()) {
+            EtfDealingRangeAuthority.eqToleranceFor(symbol, eq)
+        } else {
+            maxOf((range.swingHigh - range.swingLow) * 1e-6, 1e-9)
+        }
 
         return when {
             hi < eq - eps -> PdArrayZoneClass.DISCOUNT
@@ -100,20 +101,21 @@ object SmcDecisionEngine {
 
     /**
      * Classifies a single price point strictly against the supplied dealing range's 50% equilibrium.
-     * - Strictly below eq => DISCOUNT
-     * - Strictly above eq => PREMIUM
-     * - At/near 50% equilibrium => EQUILIBRIUM (rejected)
      */
     fun classifyPriceZone(
         price: Double,
-        dealingRange: PremiumDiscountRange?
+        dealingRange: PremiumDiscountRange?,
+        symbol: String = ""
     ): PdArrayZoneClass? {
         if (!isValidDealingRange(dealingRange)) return null
         val range = dealingRange!!
         if (!price.isFinite() || price <= 0.0) return null
-        val eq = range.equilibrium
-        val span = range.swingHigh - range.swingLow
-        val eps = maxOf(span * 1e-6, 1e-9)
+        val eq = EtfDealingRangeAuthority.calculateEquilibriumUnrounded(range.swingHigh, range.swingLow)
+        val eps = if (symbol.isNotBlank()) {
+            EtfDealingRangeAuthority.eqToleranceFor(symbol, eq)
+        } else {
+            maxOf((range.swingHigh - range.swingLow) * 1e-6, 1e-9)
+        }
         return when {
             price < eq - eps -> PdArrayZoneClass.DISCOUNT
             price > eq + eps -> PdArrayZoneClass.PREMIUM
@@ -140,19 +142,21 @@ object SmcDecisionEngine {
     )
 
     /**
-     * Extracts valid unmitigated/partially mitigated PD arrays strictly from ETF or DTF
-     * that satisfy their respective dealing range's Premium/Discount rule.
+     * Extracts valid unmitigated/partially mitigated PD arrays strictly from ETF
+     * that satisfy the verified ETF dealing range's Premium/Discount rule.
      */
     fun extractHtfPdArrays(
         direction: MarketBias,
         dtfSmc: SmcAnalysisResult,
-        etfSmc: SmcAnalysisResult
-    ): List<HtfPdArrayRef> = extractHtfPdArraysWithDiagnostics(direction, dtfSmc, etfSmc).qualifying
+        etfSmc: SmcAnalysisResult,
+        etfReport: EtfRangeVerificationReport? = null
+    ): List<HtfPdArrayRef> = extractHtfPdArraysWithDiagnostics(direction, dtfSmc, etfSmc, etfReport).qualifying
 
     private fun extractHtfPdArraysWithDiagnostics(
         direction: MarketBias,
         dtfSmc: SmcAnalysisResult,
-        etfSmc: SmcAnalysisResult
+        etfSmc: SmcAnalysisResult,
+        etfReport: EtfRangeVerificationReport? = null
     ): PdExtractionResult {
         if (direction != MarketBias.BULLISH && direction != MarketBias.BEARISH) {
             return PdExtractionResult(emptyList(), emptyList())
@@ -162,16 +166,25 @@ object SmcDecisionEngine {
         } else {
             PdArrayZoneClass.PREMIUM
         }
-        val etfRange = etfSmc.premiumDiscount?.takeIf(::isValidDealingRange)
-            ?: return PdExtractionResult(emptyList(), emptyList())
-        val dtfRange = dtfSmc.premiumDiscount?.takeIf(::isValidDealingRange)
+        val verifiedReport = etfReport ?: EtfDealingRangeAuthority.verifyEtfDealingRange(
+            symbol = etfSmc.symbol,
+            expectedEtfTimeframe = etfSmc.timeframe,
+            expectedBias = direction,
+            etfSmc = etfSmc
+        )
+        if (!verifiedReport.isVerified) {
+            return PdExtractionResult(emptyList(), emptyList())
+        }
+        val calcEq = verifiedReport.calculatedEq50 ?: return PdExtractionResult(emptyList(), emptyList())
+        val calcHigh = verifiedReport.calculatedRangeHigh ?: return PdExtractionResult(emptyList(), emptyList())
+        val calcLow = verifiedReport.calculatedRangeLow ?: return PdExtractionResult(emptyList(), emptyList())
 
         val qualifying = mutableListOf<HtfPdArrayRef>()
         val disqualified = mutableListOf<Pair<HtfPdArrayRef, String>>()
 
         fun addCandidate(
             role: TimeframeRole,
-            smc: SmcAnalysisResult,
+            tf: String,
             rawId: String,
             type: PdArrayType,
             lowerRaw: Double,
@@ -182,66 +195,108 @@ object SmcDecisionEngine {
             if (mitigation == MitigationStatus.MITIGATED) return
             val lo = minOf(lowerRaw, upperRaw)
             val hi = maxOf(lowerRaw, upperRaw)
-            val etfZone = classifyPdArrayZone(lo, hi, etfRange)
-            val dtfZone = if (role == TimeframeRole.DTF) classifyPdArrayZone(lo, hi, dtfRange) else null
+            val etfZone = EtfDealingRangeAuthority.classifyPdArray(lo, hi, verifiedReport)
             val ref = HtfPdArrayRef(
                 id = "${role.code}_$rawId",
                 type = type,
                 sourceRole = role,
-                timeframe = smc.timeframe,
+                timeframe = tf,
                 direction = direction,
                 lower = lo,
                 upper = hi,
                 timestampMs = timestampMs,
                 mitigation = mitigation,
                 zoneClassification = etfZone,
-                etfEquilibrium = etfRange.equilibrium,
-                etfSwingHigh = etfRange.swingHigh,
-                etfSwingLow = etfRange.swingLow
+                etfEquilibrium = calcEq,
+                etfSwingHigh = calcHigh,
+                etfSwingLow = calcLow
             )
 
-            if (role == TimeframeRole.DTF && dtfZone != requiredZone) {
-                val dtfReason = when (dtfZone) {
-                    null -> "${role.code} (${smc.timeframe}) ${type.label} rejected: DTF dealing range missing/invalid."
-                    PdArrayZoneClass.CROSSING_EQUILIBRIUM -> "${role.code} (${smc.timeframe}) ${type.label} crosses DTF 50% equilibrium — rejected."
-                    PdArrayZoneClass.EQUILIBRIUM -> "${role.code} (${smc.timeframe}) ${type.label} lies on DTF 50% equilibrium — rejected."
-                    else -> "${role.code} (${smc.timeframe}) ${type.label} is in DTF ${dtfZone.label}, must be in ${requiredZone.label}."
-                }
-                disqualified += ref to dtfReason
+            // DTF never supplies or qualifies ETF PD arrays
+            if (role != TimeframeRole.ETF) {
+                val locText = etfZone?.label ?: "Unclassified"
+                disqualified += ref to "${role.code} ($tf) ${type.label} in ETF $locText cannot substitute for a qualifying ETF (${etfSmc.timeframe}) ${requiredZone.label} PD array."
+                return
+            }
+
+            val insideActiveRange = EtfDealingRangeAuthority.isInsideDealingRange(lo, hi, verifiedReport)
+            if (!insideActiveRange) {
+                disqualified += ref to "ETF (${etfSmc.timeframe}) ${type.label} [${FormatUtils.formatPrice(lo, etfSmc.symbol)}–${FormatUtils.formatPrice(hi, etfSmc.symbol)}] lies outside the active ETF dealing range [${FormatUtils.formatPrice(calcLow, etfSmc.symbol)}–${FormatUtils.formatPrice(calcHigh, etfSmc.symbol)}] — rejected."
                 return
             }
 
             when (etfZone) {
                 requiredZone -> qualifying += ref
-                null -> disqualified += ref to "${role.code} (${smc.timeframe}) ${type.label} rejected: ETF dealing range missing/invalid."
-                PdArrayZoneClass.CROSSING_EQUILIBRIUM -> disqualified += ref to "${role.code} (${smc.timeframe}) ${type.label} [${FormatUtils.formatPrice(lo, etfSmc.symbol)}–${FormatUtils.formatPrice(hi, etfSmc.symbol)}] crosses ETF 50% equilibrium — rejected."
-                PdArrayZoneClass.EQUILIBRIUM -> disqualified += ref to "${role.code} (${smc.timeframe}) ${type.label} lies on/touches ETF 50% equilibrium — rejected."
-                else -> disqualified += ref to "${role.code} (${smc.timeframe}) ${type.label} is in ETF ${etfZone.label} (50% EQ ${FormatUtils.formatPrice(etfRange.equilibrium, etfSmc.symbol)}), must be strictly in ETF ${requiredZone.label} for ${direction.label} setups."
+                null -> disqualified += ref to "ETF (${etfSmc.timeframe}) ${type.label} rejected: ETF dealing range verification failed."
+                PdArrayZoneClass.CROSSING_EQUILIBRIUM -> disqualified += ref to "ETF (${etfSmc.timeframe}) ${type.label} [${FormatUtils.formatPrice(lo, etfSmc.symbol)}–${FormatUtils.formatPrice(hi, etfSmc.symbol)}] crosses ETF 50% equilibrium (${FormatUtils.formatPrice(calcEq, etfSmc.symbol)}) — rejected."
+                PdArrayZoneClass.EQUILIBRIUM -> disqualified += ref to "ETF (${etfSmc.timeframe}) ${type.label} lies on/touches ETF 50% equilibrium (${FormatUtils.formatPrice(calcEq, etfSmc.symbol)}) — rejected."
+                else -> disqualified += ref to "ETF (${etfSmc.timeframe}) ${type.label} is in ETF ${etfZone.label} (50% EQ ${FormatUtils.formatPrice(calcEq, etfSmc.symbol)}), must be strictly in ETF ${requiredZone.label} for ${direction.label} setups."
             }
         }
 
-        fun collectRole(role: TimeframeRole, smc: SmcAnalysisResult) {
-            smc.activeOrderBlocks.filter { it.direction == direction }.forEach { ob ->
-                addCandidate(role, smc, ob.id, PdArrayType.ORDER_BLOCK, ob.lower, ob.upper, ob.timestampMs, ob.mitigation)
-            }
-            smc.unmitigatedFvgs.filter { it.direction == direction }.forEach { fvg ->
-                val fvgType = if (fvg.isInversion) PdArrayType.INVERSION_FVG else PdArrayType.FVG
-                addCandidate(role, smc, fvg.id, fvgType, fvg.lower, fvg.upper, fvg.timestampMs, fvg.mitigation)
-            }
-            smc.activeBreakerBlocks.filter { it.direction == direction }.forEach { bb ->
-                addCandidate(role, smc, bb.id, PdArrayType.BREAKER_BLOCK, bb.lower, bb.upper, bb.timestampMs, bb.mitigation)
-            }
-            smc.activeRejectionBlocks.filter { it.direction == direction }.forEach { rb ->
-                addCandidate(role, smc, rb.id, PdArrayType.REJECTION_BLOCK, rb.lower, rb.upper, rb.timestampMs, rb.mitigation)
-            }
+        // Only collect ETF-originating PD arrays as candidates (DTF recorded strictly in disqualified diagnostics)
+        etfSmc.activeOrderBlocks.filter { it.direction == direction }.forEach { ob ->
+            addCandidate(TimeframeRole.ETF, etfSmc.timeframe, ob.id, PdArrayType.ORDER_BLOCK, ob.lower, ob.upper, ob.timestampMs, ob.mitigation)
+        }
+        etfSmc.unmitigatedFvgs.filter { it.direction == direction }.forEach { fvg ->
+            val fvgType = if (fvg.isInversion) PdArrayType.INVERSION_FVG else PdArrayType.FVG
+            addCandidate(TimeframeRole.ETF, etfSmc.timeframe, fvg.id, fvgType, fvg.lower, fvg.upper, fvg.timestampMs, fvg.mitigation)
+        }
+        etfSmc.activeBreakerBlocks.filter { it.direction == direction }.forEach { bb ->
+            addCandidate(TimeframeRole.ETF, etfSmc.timeframe, bb.id, PdArrayType.BREAKER_BLOCK, bb.lower, bb.upper, bb.timestampMs, bb.mitigation)
+        }
+        etfSmc.activeRejectionBlocks.filter { it.direction == direction }.forEach { rb ->
+            addCandidate(TimeframeRole.ETF, etfSmc.timeframe, rb.id, PdArrayType.REJECTION_BLOCK, rb.lower, rb.upper, rb.timestampMs, rb.mitigation)
         }
 
-        // ETF arrays use ETF dealing range; DTF arrays must satisfy BOTH DTF and ETF Premium/Discount rules
-        collectRole(TimeframeRole.ETF, etfSmc)
-        collectRole(TimeframeRole.DTF, dtfSmc)
+        dtfSmc.activeOrderBlocks.filter { it.direction == direction }.forEach { ob ->
+            addCandidate(TimeframeRole.DTF, dtfSmc.timeframe, ob.id, PdArrayType.ORDER_BLOCK, ob.lower, ob.upper, ob.timestampMs, ob.mitigation)
+        }
+        dtfSmc.unmitigatedFvgs.filter { it.direction == direction }.forEach { fvg ->
+            val fvgType = if (fvg.isInversion) PdArrayType.INVERSION_FVG else PdArrayType.FVG
+            addCandidate(TimeframeRole.DTF, dtfSmc.timeframe, fvg.id, fvgType, fvg.lower, fvg.upper, fvg.timestampMs, fvg.mitigation)
+        }
+        dtfSmc.activeBreakerBlocks.filter { it.direction == direction }.forEach { bb ->
+            addCandidate(TimeframeRole.DTF, dtfSmc.timeframe, bb.id, PdArrayType.BREAKER_BLOCK, bb.lower, bb.upper, bb.timestampMs, bb.mitigation)
+        }
+        dtfSmc.activeRejectionBlocks.filter { it.direction == direction }.forEach { rb ->
+            addCandidate(TimeframeRole.DTF, dtfSmc.timeframe, rb.id, PdArrayType.REJECTION_BLOCK, rb.lower, rb.upper, rb.timestampMs, rb.mitigation)
+        }
 
         return PdExtractionResult(qualifying = qualifying, disqualified = disqualified)
     }
+
+    /**
+     * Explicit deterministic ranking priority when multiple qualifying ETF PD arrays overlap the
+     * CETF confirmation candle:
+     * 1. Strictly ETF-originating arrays before any diagnostic DTF ref.
+     * 2. Unmitigated (fresh) arrays before partially mitigated arrays.
+     * 3. Institutional array hierarchy: OB -> BB -> FVG -> IFVG -> RB.
+     * 4. Closest midpoint to the CETF confirmation candle close.
+     * 5. Most recently formed array (highest timestampMs).
+     * 6. Lexicographical ID tie-breaker for 100% deterministic repeatability.
+     */
+    fun pdArrayTypePriority(type: PdArrayType): Int = when (type) {
+        PdArrayType.ORDER_BLOCK -> 0
+        PdArrayType.BREAKER_BLOCK -> 1
+        PdArrayType.FVG -> 2
+        PdArrayType.INVERSION_FVG -> 3
+        PdArrayType.REJECTION_BLOCK -> 4
+    }
+
+    fun selectDeterministicPdArray(
+        candidates: List<HtfPdArrayRef>,
+        referenceClose: Double
+    ): HtfPdArrayRef = candidates.sortedWith(
+        compareBy<HtfPdArrayRef>(
+            { it.sourceRole != TimeframeRole.ETF },
+            { if (it.mitigation == MitigationStatus.UNMITIGATED) 0 else 1 },
+            { pdArrayTypePriority(it.type) },
+            { abs(referenceClose - it.midpoint) },
+            { -it.timestampMs },
+            { it.id }
+        )
+    ).first()
 
     /**
      * Checks whether the specified closed CETF confirmation/break candle at [confirmationCandleIndex]
@@ -263,12 +318,7 @@ object SmcDecisionEngine {
                 c.high >= pd.lower
         }
         if (matches.isEmpty()) return null
-        val chosen = matches.sortedWith(
-            compareBy<HtfPdArrayRef>(
-                { it.sourceRole != TimeframeRole.ETF }, // prefer ETF-originating PD array
-                { abs(c.close - it.midpoint) }
-            )
-        ).first()
+        val chosen = selectDeterministicPdArray(matches, c.close)
         return PdArrayInteraction(
             pdArray = chosen,
             candleIndex = confirmationCandleIndex,
@@ -296,12 +346,7 @@ object SmcDecisionEngine {
                     c.high >= pd.lower
             }
             if (matches.isNotEmpty()) {
-                val chosen = matches.sortedWith(
-                    compareBy<HtfPdArrayRef>(
-                        { it.sourceRole != TimeframeRole.ETF },
-                        { abs(c.close - it.midpoint) }
-                    )
-                ).first()
+                val chosen = selectDeterministicPdArray(matches, c.close)
                 return PdArrayInteraction(
                     pdArray = chosen,
                     candleIndex = i,
@@ -382,7 +427,9 @@ object SmcDecisionEngine {
         quote: MarketQuote? = null,
         recentApprovedEventKeys: Set<String> = emptySet(),
         nowMs: Long = System.currentTimeMillis(),
-        spreadGuard: SpreadGuardConfig = SpreadGuardConfig()
+        spreadGuard: SpreadGuardConfig = SpreadGuardConfig(),
+        displayedEtfDealingRange: PremiumDiscountRange? = null,
+        displayedEtfEq: Double? = null
     ): SmcSignalSnapshot {
         val cleanSym = symbol.uppercase()
         val fp = buildCandleCloseFingerprint(cleanSym, config, dtfCandles, etfCandles, cetfCandles)
@@ -394,7 +441,17 @@ object SmcDecisionEngine {
         val dtfSummary = toTfSummary(TimeframeRole.DTF, config.directionTf.code, dtfSmc)
         val etfSummary = toTfSummary(TimeframeRole.ETF, config.middleTf.code, etfSmc)
         val cetfSummary = toTfSummary(TimeframeRole.CETF, config.entryTf.code, cetfSmc)
-        val validEtfPd = etfSmc.premiumDiscount?.takeIf(::isValidDealingRange)
+
+        val etfVerification = EtfDealingRangeAuthority.verifyEtfDealingRange(
+            symbol = cleanSym,
+            expectedEtfTimeframe = config.middleTf.code,
+            expectedBias = etfBias,
+            etfSmc = etfSmc,
+            etfCandles = etfCandles,
+            displayedRangeOverride = displayedEtfDealingRange,
+            displayedEqOverride = displayedEtfEq
+        )
+        val validEtfPd = if (etfVerification.isVerified) etfSmc.premiumDiscount else null
 
         val supporting = mutableListOf<String>()
         val conflicting = mutableListOf<String>()
@@ -413,6 +470,7 @@ object SmcDecisionEngine {
                 etf = etfSummary,
                 cetf = cetfSummary,
                 etfDealingRange = validEtfPd,
+                etfVerification = etfVerification,
                 decision = SignalDecision.NO_TRADE,
                 summary = "DTF (${config.directionTf.code}) is ${dtfBias.label}. Waiting for directional structure before scanning entries.",
                 supporting = supporting,
@@ -436,6 +494,7 @@ object SmcDecisionEngine {
                 etf = etfSummary,
                 cetf = cetfSummary,
                 etfDealingRange = validEtfPd,
+                etfVerification = etfVerification,
                 decision = SignalDecision.WAIT,
                 summary = "DTF (${dtfBias.label}) and ETF (${etfBias.label}) disagree. Wait for ETF alignment before CETF confirmation.",
                 supporting = supporting,
@@ -446,10 +505,12 @@ object SmcDecisionEngine {
         }
         supporting += "ETF (${config.middleTf.code}) agrees ${etfBias.label} (${etfSmc.swingSequenceSummary})."
 
-        // Rule 2b: ETF must have its own valid dealing range & 50% equilibrium (never substitute DTF range)
-        if (validEtfPd == null) {
-            val reason = "ETF (${config.middleTf.code}) dealing range is missing or invalid — cannot calculate 50% equilibrium for Premium/Discount validation."
-            missing += reason
+        // Rule 2b: ETF must pass authoritative ETF dealing range & EQ 50% verification (never substitute DTF/CETF)
+        if (!etfVerification.isVerified || validEtfPd == null) {
+            val primaryFail = etfVerification.failureReasons.firstOrNull()
+                ?: "ETF (${config.middleTf.code}) dealing range is missing or invalid — cannot calculate 50% equilibrium for Premium/Discount validation."
+            conflicting += etfVerification.failureReasons
+            if (etfVerification.status == VerificationStatus.MISSING) missing += primaryFail
             return buildRejectedOrWaitSnapshot(
                 symbol = cleanSym,
                 config = config,
@@ -459,24 +520,25 @@ object SmcDecisionEngine {
                 etf = etfSummary,
                 cetf = cetfSummary,
                 etfDealingRange = null,
+                etfVerification = etfVerification,
                 decision = SignalDecision.WAIT,
-                summary = "DTF & ETF aligned ${dtfBias.label}, but ETF dealing range is missing/invalid for Premium/Discount check.",
+                summary = "DTF & ETF aligned ${dtfBias.label}, but ETF dealing range failed verification: $primaryFail",
                 supporting = supporting,
                 conflicting = conflicting,
-                missing = missing,
-                rejectionReasons = listOf(reason)
+                missing = if (missing.isEmpty()) listOf("Verified confirmed ETF (${config.middleTf.code}) dealing range & EQ 50%") else missing,
+                rejectionReasons = etfVerification.failureReasons.ifEmpty { listOf(primaryFail) }
             )
         }
         val requiredZone = if (dtfBias == MarketBias.BULLISH) PdArrayZoneClass.DISCOUNT else PdArrayZoneClass.PREMIUM
         val zoneDirDesc = if (dtfBias == MarketBias.BULLISH) "below" else "above"
-        supporting += "ETF (${config.middleTf.code}) 50% EQ=${FormatUtils.formatPrice(validEtfPd.equilibrium, cleanSym)} (${FormatUtils.formatPrice(validEtfPd.swingLow, cleanSym)}–${FormatUtils.formatPrice(validEtfPd.swingHigh, cleanSym)}); requires ${requiredZone.label} ($zoneDirDesc 50%)."
+        supporting += "ETF (${config.middleTf.code}) verified 50% EQ=${FormatUtils.formatPrice(etfVerification.calculatedEq50 ?: validEtfPd.equilibrium, cleanSym)} (${FormatUtils.formatPrice(validEtfPd.swingLow, cleanSym)}–${FormatUtils.formatPrice(validEtfPd.swingHigh, cleanSym)}); requires ${requiredZone.label} ($zoneDirDesc 50%)."
 
-        // Rule 3: Identify qualifying PD arrays strictly in Discount (BUY) or Premium (SELL)
-        val extraction = extractHtfPdArraysWithDiagnostics(dtfBias, dtfSmc, etfSmc)
+        // Rule 3: Identify qualifying ETF PD arrays strictly in Discount (BUY) or Premium (SELL)
+        val extraction = extractHtfPdArraysWithDiagnostics(dtfBias, dtfSmc, etfSmc, etfVerification)
         val htfPdArrays = extraction.qualifying
         if (htfPdArrays.isEmpty()) {
             val diag = extraction.disqualified.firstOrNull()?.second
-            val reason = diag ?: "No unmitigated ${dtfBias.label} ${requiredZone.label} PD array (OB/FVG/IFVG/BB/RB) available on ETF (${config.middleTf.code}) or DTF (${config.directionTf.code})."
+            val reason = diag ?: "No unmitigated ${dtfBias.label} ${requiredZone.label} PD array (OB/FVG/IFVG/BB/RB) available on ETF (${config.middleTf.code})."
             if (diag != null) conflicting += diag else missing += reason
             return buildRejectedOrWaitSnapshot(
                 symbol = cleanSym,
@@ -487,15 +549,17 @@ object SmcDecisionEngine {
                 etf = etfSummary,
                 cetf = cetfSummary,
                 etfDealingRange = validEtfPd,
+                etfVerification = etfVerification,
+                candidatePdArray = extraction.disqualified.firstOrNull()?.first,
                 decision = SignalDecision.WAIT,
                 summary = if (diag != null) {
-                    "WAIT: HTF PD array(s) disqualified under ETF ${requiredZone.label} rule ($diag)"
+                    "WAIT: ETF PD array(s) disqualified under ETF ${requiredZone.label} rule ($diag)"
                 } else {
-                    "DTF & ETF aligned ${dtfBias.label}, but no qualifying ${requiredZone.label} HTF PD array found."
+                    "DTF & ETF aligned ${dtfBias.label}, but no qualifying ${requiredZone.label} ETF PD array found."
                 },
                 supporting = supporting,
                 conflicting = conflicting,
-                missing = if (missing.isEmpty()) listOf("Qualifying ${requiredZone.label} HTF PD array") else missing,
+                missing = if (missing.isEmpty()) listOf("Qualifying ${requiredZone.label} ETF PD array") else missing,
                 rejectionReasons = listOf(reason)
             )
         }
@@ -538,6 +602,8 @@ object SmcDecisionEngine {
                 etf = etfSummary,
                 cetf = cetfSummary,
                 etfDealingRange = validEtfPd,
+                etfVerification = etfVerification,
+                candidatePdArray = recentTap?.pdArray ?: htfPdArrays.firstOrNull(),
                 decision = SignalDecision.WAIT,
                 summary = if (bosRejection != null) {
                     "DTF/ETF aligned ${dtfBias.label}. Rejected CETF BOS-only event — waiting for confirmed CHoCH or MSS inside ${requiredZone.label} array."
@@ -570,6 +636,8 @@ object SmcDecisionEngine {
                 etf = etfSummary,
                 cetf = cetfSummary,
                 etfDealingRange = validEtfPd,
+                etfVerification = etfVerification,
+                candidatePdArray = htfPdArrays.firstOrNull(),
                 decision = SignalDecision.WAIT,
                 summary = "Rejected: Unfinished CETF ${confirmChochOrMss.type.label} candle. Waiting for closed-candle confirmation.",
                 htfPdArrayInteraction = null,
@@ -582,7 +650,7 @@ object SmcDecisionEngine {
             )
         }
 
-        // Rule 5: The ACTUAL CETF CHoCH/MSS confirmation candle MUST occur inside the qualifying HTF PD array
+        // Rule 5: The ACTUAL CETF CHoCH/MSS confirmation candle MUST occur inside the qualifying ETF PD array
         val htfInteraction = findHtfPdArrayInteraction(
             htfPdArrays = htfPdArrays,
             cetfClosed = cetfCandles,
@@ -609,7 +677,7 @@ object SmcDecisionEngine {
                     "CETF ${confirmChochOrMss.type.label} confirmation candle occurred outside qualifying ${earlierTap.pdArray.sourceRole.code} ${earlierTap.pdArray.type.label} (${earlierTap.pdArray.zoneClassification?.label ?: requiredZone.label}); earlier CETF interaction does not substitute."
                 }
                 else -> {
-                    "CETF printed ${confirmChochOrMss.type.label}, but confirmation candle occurred outside any qualifying DTF/ETF ${requiredZone.label} PD array. CETF-local PD arrays alone do not qualify."
+                    "CETF printed ${confirmChochOrMss.type.label}, but confirmation candle occurred outside any qualifying ETF ${requiredZone.label} PD array. CETF-local PD arrays alone do not qualify."
                 }
             }
             conflicting += reason
@@ -622,14 +690,16 @@ object SmcDecisionEngine {
                 etf = etfSummary,
                 cetf = cetfSummary,
                 etfDealingRange = validEtfPd,
+                etfVerification = etfVerification,
+                candidatePdArray = disqualifiedAtConfirm?.pdArray ?: earlierTap?.pdArray ?: htfPdArrays.firstOrNull(),
                 decision = SignalDecision.WAIT,
-                summary = "Rejected: CETF ${confirmChochOrMss.type.label} confirmation candle did not occur inside a qualifying ${requiredZone.label} HTF PD array.",
+                summary = "Rejected: CETF ${confirmChochOrMss.type.label} confirmation candle did not occur inside a qualifying ${requiredZone.label} ETF PD array.",
                 htfPdArrayInteraction = null,
                 confirmationEventType = confirmChochOrMss.type,
                 confirmationEventTimestampMs = confirmChochOrMss.timestampMs,
                 supporting = supporting,
                 conflicting = conflicting,
-                missing = listOf("CETF ${confirmChochOrMss.type.label} candle inside qualifying ${requiredZone.label} DTF/ETF PD array"),
+                missing = listOf("CETF ${confirmChochOrMss.type.label} candle inside qualifying ${requiredZone.label} ETF PD array"),
                 rejectionReasons = listOf(reason)
             )
         }
@@ -686,7 +756,10 @@ object SmcDecisionEngine {
             expiresAtMs = nowMs + SignalSafetyValidator.DEFAULT_SIGNAL_EXPIRY_MS,
             spreadGuard = spreadGuard,
             etfDealingRange = validEtfPd,
-            confirmationBreakCandleIndex = confirmChochOrMss.breakCandleIndex
+            confirmationBreakCandleIndex = confirmChochOrMss.breakCandleIndex,
+            etfVerification = etfVerification,
+            displayedEtfDealingRange = displayedEtfDealingRange,
+            displayedEtfEq = displayedEtfEq
         )
 
         val validatedPlan = plan?.copy(
@@ -700,6 +773,23 @@ object SmcDecisionEngine {
         } else {
             "Setup rejected: ${safety.rejectionReasons.firstOrNull() ?: "Failed safety check."}"
         }
+
+        val finalDiagnostic = EtfDealingRangeAuthority.buildDiagnosticReport(
+            symbol = cleanSym,
+            dtfTf = config.directionTf.code,
+            dtfBias = dtfBias,
+            etfTf = config.middleTf.code,
+            etfBias = etfBias,
+            cetfTf = config.entryTf.code,
+            cetfBias = effectiveCetfBias,
+            rangeVerification = etfVerification,
+            candidatePdArray = tappedPd,
+            interaction = htfInteraction,
+            confirmationEventType = confirmChochOrMss.type,
+            confirmationEventTimestampMs = confirmChochOrMss.timestampMs,
+            finalDecision = decision,
+            failureReasons = safety.rejectionReasons
+        )
 
         return SmcSignalSnapshot(
             id = "smc_${cleanSym}_${confirmChochOrMss.type.name}_${confirmChochOrMss.timestampMs}",
@@ -728,7 +818,9 @@ object SmcDecisionEngine {
                 SignalLifecycleStatus.WAITING_FOR_ENTRY
             } else {
                 SignalLifecycleStatus.REJECTED
-            }
+            },
+            etfVerification = etfVerification,
+            diagnosticReport = finalDiagnostic
         )
     }
 
@@ -906,6 +998,8 @@ object SmcDecisionEngine {
         etf: SignalTimeframeSummary,
         cetf: SignalTimeframeSummary,
         etfDealingRange: PremiumDiscountRange? = null,
+        etfVerification: EtfRangeVerificationReport,
+        candidatePdArray: HtfPdArrayRef? = null,
         decision: SignalDecision,
         summary: String,
         htfPdArrayInteraction: PdArrayInteraction? = null,
@@ -922,7 +1016,7 @@ object SmcDecisionEngine {
             MarketBias.BEARISH -> PdArrayZoneClass.PREMIUM
             else -> null
         }
-        val etfPdValid = isValidDealingRange(etfDealingRange)
+        val etfPdValid = etfVerification.isVerified && isValidDealingRange(etfDealingRange)
         val zoneMatched = requiredZone != null && htfPdArrayInteraction?.pdArray?.zoneClassification == requiredZone
 
         val safety = SafetyValidationResult(
@@ -939,12 +1033,21 @@ object SmcDecisionEngine {
                     detail = "${etf.bias.label} (${etf.swingSequence})"
                 ),
                 SafetyCheckItem(
+                    name = "ETF Dealing Range & EQ 50% Verification",
+                    passed = etfVerification.isVerified,
+                    detail = if (etfVerification.isVerified) {
+                        "Verified EQ 50%=${FormatUtils.formatPrice(etfVerification.calculatedEq50 ?: 0.0, symbol)}"
+                    } else {
+                        etfVerification.failureReasons.firstOrNull() ?: "ETF dealing range verification failed"
+                    }
+                ),
+                SafetyCheckItem(
                     name = "ETF Premium/Discount Range & Array",
                     passed = etfPdValid && zoneMatched,
                     detail = when {
-                        !etfPdValid -> "ETF dealing range missing/invalid"
+                        !etfPdValid -> etfVerification.failureReasons.firstOrNull() ?: "ETF dealing range missing/invalid"
                         htfPdArrayInteraction == null -> rejectionReasons.firstOrNull { it.contains("equilibrium", true) || it.contains("Discount", true) || it.contains("Premium", true) }
-                            ?: "No qualifying ${requiredZone?.label ?: ""} PD array hit on confirmation candle"
+                            ?: "No qualifying ${requiredZone?.label ?: ""} ETF PD array hit on confirmation candle"
                         else -> "${htfPdArrayInteraction.pdArray.sourceRole.code} ${htfPdArrayInteraction.pdArray.type.label} (${htfPdArrayInteraction.pdArray.zoneClassification?.label ?: "Unclassified"})"
                     }
                 ),
@@ -960,6 +1063,24 @@ object SmcDecisionEngine {
             ),
             rejectionReasons = rejectionReasons
         )
+
+        val diagReport = EtfDealingRangeAuthority.buildDiagnosticReport(
+            symbol = symbol,
+            dtfTf = config.directionTf.code,
+            dtfBias = dtf.bias,
+            etfTf = config.middleTf.code,
+            etfBias = etf.bias,
+            cetfTf = config.entryTf.code,
+            cetfBias = cetf.bias,
+            rangeVerification = etfVerification,
+            candidatePdArray = candidatePdArray ?: htfPdArrayInteraction?.pdArray,
+            interaction = htfPdArrayInteraction,
+            confirmationEventType = confirmationEventType,
+            confirmationEventTimestampMs = confirmationEventTimestampMs,
+            finalDecision = decision,
+            failureReasons = rejectionReasons
+        )
+
         return SmcSignalSnapshot(
             id = "smc_${symbol}_${decision.name}_${nowMs}",
             eventKey = "",
@@ -983,7 +1104,9 @@ object SmcDecisionEngine {
             invalidatingConditions = emptyList(),
             signalPlan = null,
             safetyValidation = safety,
-            lifecycleStatus = SignalLifecycleStatus.REJECTED
+            lifecycleStatus = SignalLifecycleStatus.REJECTED,
+            etfVerification = etfVerification,
+            diagnosticReport = diagReport
         )
     }
 }

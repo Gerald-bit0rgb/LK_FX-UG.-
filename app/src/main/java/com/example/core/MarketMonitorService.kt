@@ -377,6 +377,8 @@ class MarketMonitorService : Service() {
                                                             snapshot = snapshot,
                                                             tzId = latestPrefs.timezoneId
                                                         )
+                                                        val failReason = if (posted) null else "Notification blocked or channel muted"
+                                                        signalStore.recordNotificationOutcome(snapshot.eventKey, posted, failReason)
                                                         if (posted && signalStore.markSignalNotificationSent(snapshot.eventKey)) {
                                                             approvedCounter.incrementAndGet()
                                                         }

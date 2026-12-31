@@ -878,7 +878,9 @@ class TradingViewModel(
                 quote = quote,
                 recentApprovedEventKeys = signalStore?.getRecentApprovedEventKeys().orEmpty(),
                 nowMs = now,
-                spreadGuard = sg
+                spreadGuard = sg,
+                displayedEtfDealingRange = etfSmc.premiumDiscount,
+                displayedEtfEq = etfSmc.premiumDiscount?.equilibrium
             )
 
             persistAndEmitIfNewApproved(snap)
@@ -889,10 +891,26 @@ class TradingViewModel(
                 val updatedWatch = if (inst.symbol in preferences.value.watchlistSymbols) {
                     st.watchlistSignals + (inst.symbol to mtfResult)
                 } else st.watchlistSignals
+                val syncEntryChart = st.selectedTimeframe == cfg.middleTf
+                val syncDirChart = st.directionTimeframe == cfg.directionTf
+                val syncedChartPlan = if (syncEntryChart) {
+                    MtfEngine.buildChartTradePlan(
+                        symbol = inst.symbol,
+                        smc = etfSmc,
+                        quote = quote,
+                        minRiskReward = cfg.minRiskReward,
+                        spreadGuard = sg
+                    )
+                } else st.chartSignalPlan
                 st.copy(
                     mtfLoading = false,
                     mtfResult = mtfResult,
                     mtfError = null,
+                    candles = if (syncEntryChart) etfCandles else st.candles,
+                    smcResult = if (syncEntryChart) etfSmc else st.smcResult,
+                    chartSignalPlan = syncedChartPlan,
+                    directionCandles = if (syncDirChart) dtfCandles else st.directionCandles,
+                    directionSmcResult = if (syncDirChart) dtfSmc else st.directionSmcResult,
                     cetfCandles = cetfCandles,
                     cetfCandlesLoading = false,
                     cetfCandlesError = null,
@@ -901,6 +919,8 @@ class TradingViewModel(
                     smcSnapshotsBySymbol = latestBySym,
                     smcHistory = history,
                     watchlistSignals = updatedWatch,
+                    sessionLevels = if (syncEntryChart) sessionLevels else st.sessionLevels,
+                    directionSessionLevels = if (syncDirChart) sessionLevels else st.directionSessionLevels,
                     sessionLevelsBySymbol = st.sessionLevelsBySymbol + (inst.symbol to sessionLevels),
                     autoMonitorStatus = st.autoMonitorStatus.copy(
                         detectedSetupsCount = history.count { it.decision.isActionable },
@@ -1033,7 +1053,9 @@ class TradingViewModel(
                                     quote = quotesSnapshot[inst.symbol],
                                     recentApprovedEventKeys = signalStore?.getRecentApprovedEventKeys().orEmpty(),
                                     nowMs = now,
-                                    spreadGuard = scannerSpreadGuard
+                                    spreadGuard = scannerSpreadGuard,
+                                    displayedEtfDealingRange = etfSmc.premiumDiscount,
+                                    displayedEtfEq = etfSmc.premiumDiscount?.equilibrium
                                 )
                                 Triple(ScannerRow(inst, quotesSnapshot[inst.symbol], mtfRes), sessionLevels, snap)
                             }
@@ -1262,7 +1284,9 @@ class TradingViewModel(
                                     quote = quote,
                                     recentApprovedEventKeys = signalStore?.getRecentApprovedEventKeys().orEmpty(),
                                     nowMs = now,
-                                    spreadGuard = sg
+                                    spreadGuard = sg,
+                                    displayedEtfDealingRange = etfSmc.premiumDiscount,
+                                    displayedEtfEq = etfSmc.premiumDiscount?.equilibrium
                                 )
 
                                 smcCandleFingerprints[inst.symbol] = scanKey
@@ -1347,14 +1371,40 @@ class TradingViewModel(
         if (snap.isApprovedSignal && snap.eventKey.isNotBlank()) {
             signalStore?.addApprovedEventKey(snap.eventKey)
             val alreadySent = signalStore?.hasSentSignalNotification(snap.eventKey) == true
-            val canPost = appCtx?.let { com.example.core.SignalNotificationHelper.hasNotificationPermission(it) } ?: true
             if (!alreadySent && preferences.value.notificationsEnabled) {
-                if (canPost) {
-                    signalStore?.markSignalNotificationSent(snap.eventKey)
-                }
+                // Do NOT mark notification sent here — only after SignalNotificationHelper returns true.
                 _smcSignalEvents.tryEmit(snap)
             }
         }
+    }
+
+    /**
+     * Called by MainActivity ONLY after SignalNotificationHelper.notifySmcTradeSignal(...) returns
+     * its real Boolean delivery outcome. Failed dispatches are NOT marked sent.
+     */
+    fun recordSignalNotificationOutcome(eventKey: String, delivered: Boolean, reason: String? = null) {
+        if (eventKey.isBlank()) return
+        if (delivered) {
+            signalStore?.markSignalNotificationSent(eventKey)
+        }
+        signalStore?.recordNotificationOutcome(eventKey, delivered, reason)
+    }
+
+    /**
+     * Called by MainActivity ONLY after SignalNotificationHelper.notifySmcLifecycleUpdate(...)
+     * returns its real Boolean delivery outcome.
+     */
+    fun recordLifecycleNotificationOutcome(
+        signalId: String,
+        newStatus: SignalLifecycleStatus,
+        delivered: Boolean,
+        reason: String? = null
+    ) {
+        if (signalId.isBlank()) return
+        if (delivered) {
+            signalStore?.markLifecycleNotificationSent(signalId, newStatus)
+        }
+        signalStore?.recordNotificationOutcome("life:$signalId:${newStatus.name}", delivered, reason)
     }
 
     private fun evaluateLifecycles(quotes: Map<String, MarketQuote>) {
@@ -1373,11 +1423,8 @@ class TradingViewModel(
             store?.updateLifecycle(snap.id, next, live, now)
             if (notifyEnabled) {
                 val alreadySent = store?.hasSentLifecycleNotification(snap.id, next) == true
-                val canPost = appCtx?.let { com.example.core.SignalNotificationHelper.hasNotificationPermission(it) } ?: true
                 if (!alreadySent) {
-                    if (canPost) {
-                        store?.markLifecycleNotificationSent(snap.id, next)
-                    }
+                    // Do NOT mark sent prematurely — wait for actual Android notification result.
                     _smcLifecycleEvents.tryEmit(SmcLifecycleAlertEvent(snap, next, live))
                 }
             }

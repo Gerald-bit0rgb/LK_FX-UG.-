@@ -458,6 +458,13 @@ private fun AuthenticatedTerminal(
             if (!snap.isApprovedSignal) return@collect
             val plan = snap.signalPlan ?: return@collect
             val posted = SignalNotificationHelper.notifySmcTradeSignal(context = context, snapshot = snap, tzId = prefs.timezoneId)
+            val failReason = when {
+                posted -> null
+                !SignalNotificationHelper.hasNotificationPermission(context) -> "POST_NOTIFICATIONS denied"
+                !SignalNotificationHelper.isChannelEnabled(context, SignalNotificationHelper.CHANNEL_CONFIRMED) -> "Channel muted"
+                else -> "Notification blocked or failed"
+            }
+            tradingVm.recordSignalNotificationOutcome(snap.eventKey, posted, failReason)
             if (!posted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 !SignalNotificationHelper.hasNotificationPermission(context)
             ) {
@@ -481,13 +488,15 @@ private fun AuthenticatedTerminal(
     LaunchedEffect(tradingVm, userVm, prefs.timezoneId) {
         SignalNotificationHelper.ensureChannel(context)
         tradingVm.smcLifecycleEvents.collect { evt ->
-            SignalNotificationHelper.notifySmcLifecycleUpdate(
+            val posted = SignalNotificationHelper.notifySmcLifecycleUpdate(
                 context = context,
                 snapshot = evt.snapshot,
                 newStatus = evt.newStatus,
                 livePrice = evt.livePrice,
                 tzId = prefs.timezoneId
             )
+            val failReason = if (posted) null else "Notification blocked or channel muted"
+            tradingVm.recordLifecycleNotificationOutcome(evt.snapshot.id, evt.newStatus, posted, failReason)
             val liveStr = FormatUtils.formatPrice(evt.livePrice, evt.snapshot.symbol)
             val msg = "${evt.newStatus.label} @ $liveStr"
             userVm?.logSignalNotification(

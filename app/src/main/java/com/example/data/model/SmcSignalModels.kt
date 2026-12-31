@@ -142,6 +142,83 @@ enum class SignalLifecycleStatus(val label: String) {
     REJECTED("Rejected")
 }
 
+enum class VerificationStatus(val label: String) {
+    VERIFIED("Verified"),
+    INVALID_OR_MISMATCH("Invalid / Mismatch"),
+    MISSING("Missing")
+}
+
+data class PdDrawGeometryVerification(
+    val valid: Boolean,
+    val highY: Float,
+    val eqY: Float,
+    val lowY: Float,
+    val eqMidpointErrorPx: Float,
+    val detail: String
+)
+
+data class EtfRangeVerificationReport(
+    val symbol: String,
+    val expectedEtfTimeframe: String,
+    val actualRangeTimeframe: String,
+    val expectedBias: MarketBias,
+    val status: VerificationStatus,
+    val swingHighPrice: Double? = null,
+    val swingHighTimeMs: Long? = null,
+    val swingHighIndex: Int? = null,
+    val swingHighConfirmed: Boolean = false,
+    val swingLowPrice: Double? = null,
+    val swingLowTimeMs: Long? = null,
+    val swingLowIndex: Int? = null,
+    val swingLowConfirmed: Boolean = false,
+    val chronologicalOrderValid: Boolean = false,
+    val activeLegValid: Boolean = false,
+    val invalidated: Boolean = false,
+    val timeframeMatchValid: Boolean = false,
+    val calculatedRangeHigh: Double? = null,
+    val calculatedRangeLow: Double? = null,
+    val displayedRangeHigh: Double? = null,
+    val displayedRangeLow: Double? = null,
+    val calculatedEq50: Double? = null,
+    val displayedEq50: Double? = null,
+    val eqDifference: Double? = null,
+    val eqTolerance: Double = 0.0,
+    val eqMathValid: Boolean = false,
+    val eqDisplayedMatchValid: Boolean = false,
+    val premiumZoneLow: Double? = null,
+    val premiumZoneHigh: Double? = null,
+    val discountZoneLow: Double? = null,
+    val discountZoneHigh: Double? = null,
+    val rangeMatchesChart: Boolean = false,
+    val drawGeometry: PdDrawGeometryVerification? = null,
+    val failureReasons: List<String> = emptyList()
+) {
+    val isVerified: Boolean get() = status == VerificationStatus.VERIFIED && failureReasons.isEmpty()
+}
+
+data class SignalDiagnosticReport(
+    val symbol: String,
+    val dtfTimeframe: String,
+    val dtfBias: MarketBias,
+    val etfTimeframe: String,
+    val etfBias: MarketBias,
+    val cetfTimeframe: String,
+    val cetfBias: MarketBias,
+    val rangeStatus: VerificationStatus,
+    val eqStatus: VerificationStatus,
+    val rangeVerification: EtfRangeVerificationReport,
+    val candidatePdArrayType: String? = null,
+    val candidatePdArrayLower: Double? = null,
+    val candidatePdArrayUpper: Double? = null,
+    val candidatePdArrayZoneClass: PdArrayZoneClass? = null,
+    val cetfConfirmationType: StructureEventType? = null,
+    val cetfConfirmationTimestampMs: Long? = null,
+    val cetfInteractedInsideArray: Boolean = false,
+    val finalDecision: SignalDecision,
+    val auditSummary: String,
+    val failureReasons: List<String> = emptyList()
+)
+
 /**
  * Complete output of the single unified deterministic 3-TF SMC decision engine
  * (DTF -> ETF -> CETF). Used identically across open chart, scanner, foreground service,
@@ -176,7 +253,9 @@ data class SmcSignalSnapshot(
         SignalLifecycleStatus.REJECTED
     },
     val lastOutcomePrice: Double? = null,
-    val lastOutcomeAtMs: Long? = null
+    val lastOutcomeAtMs: Long? = null,
+    val etfVerification: EtfRangeVerificationReport? = null,
+    val diagnosticReport: SignalDiagnosticReport? = null
 ) {
     val isApprovedSignal: Boolean
         get() = decision.isActionable && signalPlan != null && safetyValidation.approved

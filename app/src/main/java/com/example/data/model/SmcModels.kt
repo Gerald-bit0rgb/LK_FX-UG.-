@@ -159,30 +159,52 @@ data class PremiumDiscountRange(
     val highTimeMs: Long,
     val lowTimeMs: Long,
     val currentPrice: Double,
-    val tier: StructureTier
+    val tier: StructureTier,
+    val swingHighIndex: Int = -1,
+    val swingLowIndex: Int = -1,
+    val highConfirmed: Boolean = true,
+    val lowConfirmed: Boolean = true,
+    val timeframe: String = "",
+    val biasContext: MarketBias = MarketBias.UNCLEAR,
+    val invalidated: Boolean = false
 ) {
+    val isValidBounds: Boolean
+        get() = swingHigh.isFinite() &&
+            swingLow.isFinite() &&
+            swingLow > 0.0 &&
+            swingHigh > swingLow &&
+            (swingHigh - swingLow) > 1e-9
+
     val equilibrium: Double get() = (swingHigh + swingLow) / 2.0
-    val rangePercent: Double
+    val verifiedEquilibrium: Double get() = equilibrium
+
+    val rawRangePercent: Double
         get() {
-            val span = (swingHigh - swingLow).coerceAtLeast(1e-9)
-            return ((currentPrice - swingLow) / span * 100.0).coerceIn(0.0, 100.0)
+            val span = swingHigh - swingLow
+            if (!span.isFinite() || span <= 1e-9 || !currentPrice.isFinite()) return 50.0
+            return (currentPrice - swingLow) / span * 100.0
         }
+
+    val rangePercent: Double
+        get() = rawRangePercent.coerceIn(0.0, 100.0)
+
     val zoneLabel: String
         get() = when {
-            rangePercent > 50.0 -> "Premium"
-            rangePercent < 50.0 -> "Discount"
+            rawRangePercent > 50.0 -> "Premium"
+            rawRangePercent < 50.0 -> "Discount"
             else -> "Equilibrium"
         }
+
     /** True when price sits in the institutional Optimal Trade Entry pocket (61.8%–79% retracement) for the given directional bias. */
     fun isInOteFor(bias: MarketBias): Boolean = when (bias) {
-        MarketBias.BULLISH -> rangePercent in 21.0..38.2
-        MarketBias.BEARISH -> rangePercent in 61.8..79.0
+        MarketBias.BULLISH -> rawRangePercent in 21.0..38.2
+        MarketBias.BEARISH -> rawRangePercent in 61.8..79.0
         else -> false
     }
     val oteLabel: String?
         get() = when {
-            rangePercent in 21.0..38.2 -> "Bullish OTE (61.8%–79% retrace)"
-            rangePercent in 61.8..79.0 -> "Bearish OTE (61.8%–79% retrace)"
+            rawRangePercent in 21.0..38.2 -> "Bullish OTE (61.8%–79% retrace)"
+            rawRangePercent in 61.8..79.0 -> "Bearish OTE (61.8%–79% retrace)"
             else -> null
         }
 }
@@ -207,6 +229,22 @@ data class SmcConfig(
     val displacementAtrMultiple: Double = 1.4
 )
 
+data class StrongWeakLevel(
+    val price: Double,
+    val timestampMs: Long,
+    val isHigh: Boolean,
+    val isStrong: Boolean,
+    val timeframe: String
+) {
+    val label: String
+        get() = when {
+            isHigh && isStrong -> "Strong High"
+            isHigh && !isStrong -> "Weak High"
+            !isHigh && isStrong -> "Strong Low"
+            else -> "Weak Low"
+        }
+}
+
 data class SmcAnalysisResult(
     val symbol: String,
     val timeframe: String,
@@ -228,7 +266,8 @@ data class SmcAnalysisResult(
     val consolidation: Boolean,
     val summaryExplanation: String,
     val atrValue: Double = 0.0,
-    val lastClosedCandleIndex: Int = 0
+    val lastClosedCandleIndex: Int = 0,
+    val strongWeakLevels: List<StrongWeakLevel> = emptyList()
 ) {
     val latestBos: StructureEvent? get() = structureEvents.lastOrNull { it.type == StructureEventType.BOS }
     val latestChoch: StructureEvent? get() = structureEvents.lastOrNull { it.type == StructureEventType.CHOCH }

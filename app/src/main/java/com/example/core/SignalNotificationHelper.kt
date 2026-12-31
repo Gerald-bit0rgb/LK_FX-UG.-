@@ -91,14 +91,41 @@ object SignalNotificationHelper {
         runCatching { context.startActivity(intent) }
     }
 
-    private fun safeNotify(context: Context, id: Int, notification: android.app.Notification) {
-        if (!hasNotificationPermission(context)) return
-        try {
-            NotificationManagerCompat.from(context).notify(id, notification)
+    /**
+     * Checks whether the given notification channel is permitted to display alerts on Android 8+
+     * (including Android 9 / API 28). Returns true on pre-Oreo devices where channels do not exist.
+     */
+    fun isChannelEnabled(context: Context, channelId: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        return runCatching {
+            val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return@runCatching false
+            val channel = mgr.getNotificationChannel(channelId) ?: return@runCatching true
+            channel.importance != NotificationManager.IMPORTANCE_NONE
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Dispatches a notification to the Android system and returns TRUE only when the dispatch
+     * succeeds without disabled permissions, muted channels, or system exceptions.
+     */
+    private fun safeNotify(
+        context: Context,
+        id: Int,
+        channelId: String,
+        notification: android.app.Notification
+    ): Boolean {
+        if (!hasNotificationPermission(context)) return false
+        val mgrCompat = NotificationManagerCompat.from(context)
+        if (!mgrCompat.areNotificationsEnabled()) return false
+        if (!isChannelEnabled(context, channelId)) return false
+        return try {
+            mgrCompat.notify(id, notification)
+            true
         } catch (_: SecurityException) {
-            // Permission revoked concurrently
+            false
         } catch (_: Throwable) {
-            // OEM notification service quirk
+            false
         }
     }
 
@@ -206,8 +233,8 @@ object SignalNotificationHelper {
         symbol: String,
         statusLabel: String,
         plan: TradePlan
-    ) {
-        if (!hasNotificationPermission(context)) return
+    ): Boolean {
+        if (!hasNotificationPermission(context)) return false
         ensureChannel(context)
 
         val isBuy = plan.direction == MarketBias.BULLISH
@@ -243,7 +270,7 @@ object SignalNotificationHelper {
             .setContentIntent(pending)
             .build()
 
-        safeNotify(context, ("sig_$symbol").hashCode(), notification)
+        return safeNotify(context, ("sig_$symbol").hashCode(), targetChannel, notification)
     }
 
     fun notifyPriceAlert(
@@ -266,8 +293,7 @@ object SignalNotificationHelper {
             .setContentIntent(pending)
             .build()
 
-        safeNotify(context, ("alert_${symbol}_${title.hashCode()}").hashCode(), notification)
-        return true
+        return safeNotify(context, ("alert_${symbol}_${title.hashCode()}").hashCode(), CHANNEL_ALERTS, notification)
     }
 
     fun notifyLifecycleEvent(
@@ -276,8 +302,8 @@ object SignalNotificationHelper {
         milestoneLabel: String,
         livePrice: Double,
         plan: TradePlan
-    ) {
-        if (!hasNotificationPermission(context)) return
+    ): Boolean {
+        if (!hasNotificationPermission(context)) return false
         ensureChannel(context)
         val isBuy = plan.direction == MarketBias.BULLISH
         val side = if (isBuy) "BUY" else "SELL"
@@ -306,7 +332,7 @@ object SignalNotificationHelper {
             .setContentIntent(pending)
             .build()
 
-        safeNotify(context, ("life_${symbol}_${milestoneLabel.hashCode()}").hashCode(), notification)
+        return safeNotify(context, ("life_${symbol}_${milestoneLabel.hashCode()}").hashCode(), targetChannel, notification)
     }
 
     fun notifyOpenTradeMilestone(
@@ -347,8 +373,7 @@ object SignalNotificationHelper {
             .setContentIntent(pending)
             .build()
 
-        safeNotify(context, ("trade_${tradeId}_${milestoneLabel.hashCode()}").hashCode(), notification)
-        return true
+        return safeNotify(context, ("trade_${tradeId}_${milestoneLabel.hashCode()}").hashCode(), targetChannel, notification)
     }
 
     fun buildSmcSignalNotificationText(
@@ -420,8 +445,7 @@ object SignalNotificationHelper {
             .setContentIntent(pending)
             .build()
 
-        safeNotify(context, ("smc_sig_${snapshot.eventKey}").hashCode(), notification)
-        return true
+        return safeNotify(context, ("smc_sig_${snapshot.eventKey}").hashCode(), CHANNEL_CONFIRMED, notification)
     }
 
     /**
@@ -457,8 +481,7 @@ object SignalNotificationHelper {
             .setContentIntent(pending)
             .build()
 
-        safeNotify(context, 99401, notification)
-        return true
+        return safeNotify(context, 99401, CHANNEL_CONFIRMED, notification)
     }
 
     fun notifySmcLifecycleUpdate(
@@ -505,12 +528,11 @@ object SignalNotificationHelper {
             .setContentIntent(pending)
             .build()
 
-        safeNotify(context, ("smc_life_${snapshot.id}_${newStatus.name}").hashCode(), notification)
-        return true
+        return safeNotify(context, ("smc_life_${snapshot.id}_${newStatus.name}").hashCode(), targetChannel, notification)
     }
 
-    fun notifyMonitorPaused(context: Context, reason: String) {
-        if (!hasNotificationPermission(context)) return
+    fun notifyMonitorPaused(context: Context, reason: String): Boolean {
+        if (!hasNotificationPermission(context)) return false
         ensureChannel(context)
         val pending = buildTapIntent(context, "", 99402)
         val notification = NotificationCompat.Builder(context, CHANNEL_LIFECYCLE)
@@ -524,6 +546,6 @@ object SignalNotificationHelper {
             .setContentIntent(pending)
             .build()
 
-        safeNotify(context, 99402, notification)
+        return safeNotify(context, 99402, CHANNEL_LIFECYCLE, notification)
     }
 }
