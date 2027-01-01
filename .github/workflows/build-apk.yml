@@ -2,9 +2,9 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ main, master, 'fix/**' ]
+    branches: [ main ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -14,12 +14,15 @@ jobs:
   build-debug-apk:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21
+      - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -27,14 +30,14 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '9.3.1'
 
-      - name: Accept Android SDK licenses
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android 37 SDK platform and Android build tools
         run: |
-          if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
-          fi
+          set -euo pipefail
+          sdkmanager --install "platforms;android-37" "build-tools;36.0.0"
 
       - name: Restore debug keystore
         env:
@@ -103,26 +106,31 @@ jobs:
 
       - name: Run unit tests
         run: |
-          if [ -f "gradlew" ]; then
-            chmod +x gradlew
-            ./gradlew :app:testDebugUnitTest --no-daemon
-          else
-            gradle :app:testDebugUnitTest --no-daemon
-          fi
+          set -euo pipefail
+          test -f gradlew || { echo "::error::Gradle wrapper not found at repository root."; exit 1; }
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
 
       - name: Build Debug APK
         run: |
-          if [ -f "gradlew" ]; then
-            chmod +x gradlew
-            ./gradlew :app:assembleDebug --no-daemon
-          else
-            gradle :app:assembleDebug --no-daemon
+          set -euo pipefail
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify debug APK
+        run: |
+          set -euo pipefail
+          apk_path="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "$apk_path" ]; then
+            echo "::error::APK was not generated or is empty: $apk_path"
+            find app/build/outputs -maxdepth 5 -type f -print 2>/dev/null || true
+            exit 1
           fi
+          ls -lh "$apk_path"
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LK_FX-debug-apk
+          name: LK_FX-UG-Android-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
           if-no-files-found: error
