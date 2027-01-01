@@ -25,6 +25,7 @@ import com.example.data.model.SmcSignalSnapshot
 import com.example.data.model.SpreadGuardConfig
 import com.example.data.model.StructureEvent
 import com.example.data.model.StructureEventType
+import com.example.data.model.StructureTier
 import com.example.data.model.SwingType
 import com.example.data.model.TimeframeRole
 import com.example.data.model.VerificationStatus
@@ -44,10 +45,9 @@ import kotlin.math.abs
  *    - SELL requires bearish ETF PD array strictly in ETF Premium (lower > ETF 50% eq).
  *    - Arrays at 50% equilibrium or crossing equilibrium are rejected.
  * 3. Qualifying PD arrays originate strictly from ETF (OB, FVG, IFVG, BB, RB).
- * 4. CETF must print a closed-candle CHoCH or MSS in the same direction (BOS alone never qualifies;
- *    unfinished candles never qualify).
- * 5. The actual CETF confirmation/break candle must occur inside the qualifying ETF PD array.
- *    Earlier CETF interactions or CETF-local PD arrays never qualify.
+ * 4. Price must interact with a qualifying ETF array before CETF prints a closed-candle external
+ *    CHoCH or MSS in the same direction (BOS alone never qualifies; unfinished candles never qualify).
+ * 5. Confirmation may occur outside the ETF array; CETF-local arrays never qualify.
  * 6. Each distinct qualifying CETF confirmation event generates exactly ONE event key / alert.
  */
 object SmcDecisionEngine {
