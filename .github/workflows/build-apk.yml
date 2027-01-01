@@ -121,7 +121,28 @@ jobs:
           set -euo pipefail
           test -f gradlew || { echo "::error::Gradle wrapper not found at repository root."; exit 1; }
           chmod +x gradlew
+          set +e
           ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+          test_status=$?
+          set -e
+          if [ "$test_status" -ne 0 ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          report_dir = Path("app/build/test-results/testDebugUnitTest")
+          reports = sorted(report_dir.glob("TEST-*.xml"))
+          if not reports:
+              print(f"::error::No JUnit XML reports found under {report_dir}.")
+          for report in reports:
+              root = ET.parse(report).getroot()
+              for case in root.iter("testcase"):
+                  for failure in list(case.findall("failure")) + list(case.findall("error")):
+                      message = " ".join((failure.get("message") or failure.text or "No assertion details").split())
+                      print(f"FAILED {case.get('classname')} :: {case.get('name')}: {message}")
+          PY
+            exit "$test_status"
+          fi
 
       - name: Build Debug APK
         id: build_apk
