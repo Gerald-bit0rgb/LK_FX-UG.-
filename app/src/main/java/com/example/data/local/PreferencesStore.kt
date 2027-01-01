@@ -302,10 +302,9 @@ class PreferencesStore(private val context: Context) {
         }
     }
 
-    suspend fun updateSmcConfig(extBars: Int, intBars: Int, method: BreakMethod) {
+    suspend fun updateSmcConfig(extBars: Int, method: BreakMethod) {
         context.lkfxDataStore.edit {
             it[Keys.EXT_BARS] = extBars.coerceIn(2, 10)
-            it[Keys.INT_BARS] = intBars.coerceIn(1, 5)
             it[Keys.BREAK_METHOD] = method.name
         }
     }

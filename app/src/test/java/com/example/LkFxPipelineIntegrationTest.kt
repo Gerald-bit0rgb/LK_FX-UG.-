@@ -27,6 +27,8 @@ import com.example.data.model.SpreadGuardConfig
 import com.example.data.model.StructureEvent
 import com.example.data.model.StructureEventType
 import com.example.data.model.StructureTier
+import com.example.data.model.SwingPoint
+import com.example.data.model.SwingType
 import com.example.data.model.Timeframe
 import com.example.data.model.TimeframeRole
 import com.example.domain.engine.EtfDealingRangeAuthority
@@ -118,7 +120,36 @@ class LkFxPipelineIntegrationTest {
         lastCandleTimeMs = baseNowMs - 60_000L,
         currentPrice = currentPrice,
         bias = bias,
-        externalSwings = emptyList(),
+        externalSwings = range?.let { pd ->
+            buildList {
+                if (pd.swingHighIndex >= 0) {
+                    add(
+                        SwingPoint(
+                            index = pd.swingHighIndex,
+                            timestampMs = pd.highTimeMs,
+                            price = pd.swingHigh,
+                            type = SwingType.HIGH,
+                            tier = StructureTier.EXTERNAL,
+                            confirmed = pd.highConfirmed,
+                            timeframe = pd.timeframe.ifBlank { tf }
+                        )
+                    )
+                }
+                if (pd.swingLowIndex >= 0) {
+                    add(
+                        SwingPoint(
+                            index = pd.swingLowIndex,
+                            timestampMs = pd.lowTimeMs,
+                            price = pd.swingLow,
+                            type = SwingType.LOW,
+                            tier = StructureTier.EXTERNAL,
+                            confirmed = pd.lowConfirmed,
+                            timeframe = pd.timeframe.ifBlank { tf }
+                        )
+                    )
+                }
+            }
+        } ?: emptyList(),
         internalSwings = emptyList(),
         structureEvents = events,
         fvgs = fvgs,
@@ -199,7 +230,7 @@ class LkFxPipelineIntegrationTest {
             id = "CETF_EV_BUY",
             type = cetfEventType,
             direction = cetfEventDir,
-            tier = StructureTier.INTERNAL,
+            tier = StructureTier.EXTERNAL,
             levelPrice = 1.08590,
             breakPrice = cetfConfirmClose,
             breakCandleIndex = 34,
@@ -293,7 +324,7 @@ class LkFxPipelineIntegrationTest {
             id = "CETF_EV_SELL",
             type = cetfEventType,
             direction = MarketBias.BEARISH,
-            tier = StructureTier.INTERNAL,
+            tier = StructureTier.EXTERNAL,
             levelPrice = 1.11450,
             breakPrice = cetfConfirmClose,
             breakCandleIndex = 34,

@@ -215,30 +215,23 @@ object SignalSafetyValidator {
             EtfDealingRangeAuthority.classifyPdArray(entryLow, entryHigh, effectiveVerification) == expectedZone
         } else true
 
-        val latestCetfClose = cetfCandles.filter { it.closed }.lastOrNull()?.close
-        val latestCetfZone = if (etfRangeValid && latestCetfClose != null) {
-            EtfDealingRangeAuthority.classifyPrice(latestCetfClose, effectiveVerification)
-        } else null
-        val liveQuotePx = quote?.price?.takeIf { it.isFinite() && it > 0.0 }
-        val liveQuoteZone = if (etfRangeValid && liveQuotePx != null) {
-            EtfDealingRangeAuthority.classifyPrice(liveQuotePx, effectiveVerification)
-        } else null
-        val latestPriceOk = (latestCetfZone == null || latestCetfZone == expectedZone) &&
-            (liveQuoteZone == null || liveQuoteZone == expectedZone)
-
         val confirmCandleIdx = confirmationBreakCandleIndex ?: htfPdInteraction?.candleIndex
         val confirmCandle = confirmCandleIdx?.let { cetfCandles.getOrNull(it) }
-        val confirmInsidePd = pdRef != null &&
+        val priorInteractionValid = pdRef != null &&
             htfPdInteraction != null &&
             confirmCandle != null &&
+            htfPdInteraction.candleIndex in cetfCandles.indices &&
+            htfPdInteraction.candleIndex < confirmCandleIdx!! &&
+            cetfCandles[htfPdInteraction.candleIndex].closed &&
+            cetfCandles[htfPdInteraction.candleIndex].openTimeMs == htfPdInteraction.candleTimestampMs &&
+            cetfCandles[htfPdInteraction.candleIndex].low <= pdRef.upper &&
+            cetfCandles[htfPdInteraction.candleIndex].high >= pdRef.lower &&
             confirmCandle.closed &&
-            htfPdInteraction.candleIndex == confirmCandleIdx &&
-            confirmCandle.low <= pdRef.upper &&
-            confirmCandle.high >= pdRef.lower
+            confirmCandle.openTimeMs > htfPdInteraction.candleTimestampMs
 
         checks += SafetyCheckItem(
             name = "ETF P/D Rule & ETF PD-Array",
-            passed = pdZoneOk && entryZoneOk && latestPriceOk && confirmInsidePd,
+            passed = pdZoneOk && entryZoneOk && priorInteractionValid,
             detail = when {
                 !etfRangeValid ->
                     effectiveVerification.failureReasons.firstOrNull()
@@ -251,15 +244,10 @@ object SignalSafetyValidator {
                     "Rejected: ${pdRef.sourceRole.code} ${pdRef.type.label} (${pdZoneAgainstEtf?.label ?: pdRef.zoneClassification?.label ?: "Unclassified"}) violates ETF ${expectedZone.label} rule (EQ ${FormatUtils.formatPrice(calcEq ?: 0.0, symbol)})."
                 !entryZoneOk ->
                     "Rejected: Trade entry zone violates ETF ${expectedZone.label} rule (EQ ${FormatUtils.formatPrice(calcEq ?: 0.0, symbol)})."
-                !latestPriceOk -> {
-                    val offendingPx = if (liveQuoteZone != null && liveQuoteZone != expectedZone) liveQuotePx!! else latestCetfClose!!
-                    val offendingZone = if (liveQuoteZone != null && liveQuoteZone != expectedZone) liveQuoteZone else latestCetfZone
-                    "Rejected: Current price (${FormatUtils.formatPrice(offendingPx, symbol)}) is in ETF ${offendingZone?.label ?: "invalid"} (50% EQ ${FormatUtils.formatPrice(calcEq ?: 0.0, symbol)}); ${decision.label} requires price in ETF ${expectedZone.label}."
-                }
-                !confirmInsidePd ->
-                    "Rejected: CETF confirmation candle did not occur inside qualifying ${pdRef.sourceRole.code} ${pdRef.type.label}."
+                !priorInteractionValid ->
+                    "Rejected: no verified closed CETF candle interacted with qualifying ${pdRef.sourceRole.code} ${pdRef.type.label} before the confirmation candle."
                 else ->
-                    "CETF confirmation candle inside ${pdRef.sourceRole.code} (${pdRef.timeframe}) ${pdRef.type.label} [${expectedZone.label} · ${FormatUtils.formatPrice(pdRef.lower, symbol)}–${FormatUtils.formatPrice(pdRef.upper, symbol)}]."
+                    "CETF closed-candle interaction with ${pdRef.sourceRole.code} (${pdRef.timeframe}) ${pdRef.type.label} [${expectedZone.label} · ${FormatUtils.formatPrice(pdRef.lower, symbol)}–${FormatUtils.formatPrice(pdRef.upper, symbol)}] preceded confirmation; confirmation may occur outside the array."
             },
             blocking = true
         )

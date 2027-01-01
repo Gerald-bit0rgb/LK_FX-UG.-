@@ -28,6 +28,8 @@ import com.example.data.model.SpreadGuardConfig
 import com.example.data.model.StructureEvent
 import com.example.data.model.StructureEventType
 import com.example.data.model.StructureTier
+import com.example.data.model.SwingPoint
+import com.example.data.model.SwingType
 import com.example.data.model.Timeframe
 import com.example.domain.engine.MtfEngine
 import com.example.domain.engine.SignalSafetyValidator
@@ -114,7 +116,36 @@ class SmcDecisionEngineTest {
         lastCandleTimeMs = baseNowMs - 60_000L,
         currentPrice = currentPrice,
         bias = bias,
-        externalSwings = emptyList(),
+        externalSwings = premiumDiscount?.let { range ->
+            buildList {
+                if (range.swingHighIndex >= 0) {
+                    add(
+                        SwingPoint(
+                            index = range.swingHighIndex,
+                            timestampMs = range.highTimeMs,
+                            price = range.swingHigh,
+                            type = SwingType.HIGH,
+                            tier = StructureTier.EXTERNAL,
+                            confirmed = range.highConfirmed,
+                            timeframe = range.timeframe.ifBlank { tf }
+                        )
+                    )
+                }
+                if (range.swingLowIndex >= 0) {
+                    add(
+                        SwingPoint(
+                            index = range.swingLowIndex,
+                            timestampMs = range.lowTimeMs,
+                            price = range.swingLow,
+                            type = SwingType.LOW,
+                            tier = StructureTier.EXTERNAL,
+                            confirmed = range.lowConfirmed,
+                            timeframe = range.timeframe.ifBlank { tf }
+                        )
+                    )
+                }
+            }
+        } ?: emptyList(),
         internalSwings = emptyList(),
         structureEvents = events,
         fvgs = fvgZones,
@@ -123,7 +154,12 @@ class SmcDecisionEngineTest {
         rejectionBlocks = rbs,
         liquidityLevels = emptyList(),
         sweeps = emptyList(),
-        premiumDiscount = premiumDiscount,
+        premiumDiscount = premiumDiscount?.let { range ->
+            range.copy(
+                timeframe = range.timeframe.ifBlank { tf },
+                biasContext = range.biasContext.takeIf { it == MarketBias.BULLISH || it == MarketBias.BEARISH } ?: bias
+            )
+        },
         displacements = emptyList(),
         consolidation = bias == MarketBias.RANGING,
         atrValue = atr,
@@ -136,7 +172,7 @@ class SmcDecisionEngineTest {
         id = "ob_bull_1",
         direction = MarketBias.BULLISH,
         originIndex = 5,
-        timestampMs = baseNowMs - 12 * 3_600_000L,
+        timestampMs = baseNowMs - 30 * 3_600_000L - 60_000L,
         timeframe = tf,
         upper = 1.08050,
         lower = 1.07850,
@@ -150,7 +186,7 @@ class SmcDecisionEngineTest {
         id = "ob_bear_1",
         direction = MarketBias.BEARISH,
         originIndex = 5,
-        timestampMs = baseNowMs - 12 * 3_600_000L,
+        timestampMs = baseNowMs - 30 * 3_600_000L - 60_000L,
         timeframe = tf,
         upper = 1.08350,
         lower = 1.08150,
@@ -172,7 +208,7 @@ class SmcDecisionEngineTest {
         id = id,
         type = type,
         direction = dir,
-        tier = StructureTier.INTERNAL,
+        tier = StructureTier.EXTERNAL,
         levelPrice = level,
         breakPrice = breakPx,
         breakCandleIndex = idx,
@@ -450,7 +486,7 @@ class SmcDecisionEngineTest {
     }
 
     @Test
-    fun `rejects when CETF confirmation candle is outside qualifying PD array even if an earlier CETF bar interacted`() {
+    fun `accepts a prior qualifying ETF array interaction followed by external CETF confirmation outside the array`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
 
@@ -479,11 +515,10 @@ class SmcDecisionEngineTest {
             quote = liveQuote(price = 1.08220),
             nowMs = baseNowMs
         )
-        assertFalse("Earlier tap must NOT substitute for confirmation candle inside PD array", snapWithEarlyTap.isApprovedSignal)
-        assertEquals(SignalDecision.WAIT, snapWithEarlyTap.decision)
-        assertNull(snapWithEarlyTap.htfPdArrayInteraction)
-        assertNull(snapWithEarlyTap.signalPlan)
-        assertTrue(snapWithEarlyTap.rejectionReasons.any { it.contains("earlier", ignoreCase = true) || it.contains("outside", ignoreCase = true) })
+        assertTrue("A prior array interaction is sufficient when a later external confirmation closes outside the array", snapWithEarlyTap.isApprovedSignal)
+        assertEquals(SignalDecision.BUY, snapWithEarlyTap.decision)
+        assertEquals(30, snapWithEarlyTap.htfPdArrayInteraction?.candleIndex)
+        assertNotNull(snapWithEarlyTap.signalPlan)
 
         // Completely outside (neither earlier bar nor confirmation candle ever touched [1.07850..1.08050])
         val allOutsideCandles = buildClosedCandles(
@@ -510,6 +545,27 @@ class SmcDecisionEngineTest {
         assertFalse("Confirmation candle completely outside PD array must be rejected", snapAllOutside.isApprovedSignal)
         assertEquals(SignalDecision.WAIT, snapAllOutside.decision)
         assertNull(snapAllOutside.signalPlan)
+
+        val internalOnly = SmcDecisionEngine.evaluateAnalyzed(
+            symbol = "EURUSD",
+            config = defaultCfg,
+            dtfCandles = dtfCandles,
+            etfCandles = etfCandles,
+            cetfCandles = cetfCandles,
+            dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH),
+            etfSmc = makeSmcResult("EURUSD", "H1", MarketBias.BULLISH, obs = listOf(makeHtfBullOb("H1"))),
+            cetfSmc = makeSmcResult(
+                "EURUSD", "M15", MarketBias.BULLISH,
+                events = listOf(
+                    makeEvent("internal_choch", StructureEventType.CHOCH, MarketBias.BULLISH, idx = 33, ts = cetfCandles[33].closeTimeMs)
+                        .copy(tier = StructureTier.INTERNAL)
+                )
+            ),
+            quote = liveQuote(price = 1.08220),
+            nowMs = baseNowMs
+        )
+        assertFalse("Internal CETF structure must not confirm a signal", internalOnly.isApprovedSignal)
+        assertNull(internalOnly.confirmationEventType)
     }
 
     @Test
@@ -842,13 +898,13 @@ class SmcDecisionEngineTest {
     }
 
     @Test
-    fun `signal notification text contains DTF ETF CETF plan, Discount classification, PD array type, with zero AI branding`() {
+    fun `signal notification text contains the ETF range and prior interaction followed by external CETF confirmation`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
         val cetfCandles = buildClosedCandles(
             35,
             basePrice = 1.08080,
-            lowOverride = { if (it == 33) 1.07960 else null },
+            lowOverride = { if (it == 30 || it == 33) 1.07960 else null },
             closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
         val snap = SmcDecisionEngine.evaluateAnalyzed(
@@ -871,7 +927,10 @@ class SmcDecisionEngineTest {
         assertTrue(shortBody.contains("SL ") && shortBody.contains("TP1 ") && shortBody.contains("TP2 "))
         assertTrue(shortBody.contains("Discount") && shortBody.contains("OB"))
         assertTrue(expanded.contains("Entry:") && expanded.contains("SL:") && expanded.contains("TP1:") && expanded.contains("TP2:"))
-        assertTrue(expanded.contains("Discount") && expanded.contains("CHoCH", ignoreCase = true))
+        assertTrue(expanded.contains("DTF: H4 Bullish") && expanded.contains("ETF: H1 Bullish") && expanded.contains("CETF: M15"))
+        assertTrue(expanded.contains("ETF external dealing range: H") && expanded.contains("EQ 50%"))
+        assertTrue(expanded.contains("ETF PD array: OB") && expanded.contains("1.0785") && expanded.contains("1.0805"))
+        assertTrue(expanded.contains("ETF-array interaction:") && expanded.contains("CETF confirmation: Closed-candle external CHOCH"))
         assertFalse("Notification must not reference AI/Gemini", (title + shortBody + expanded).contains("Gemini", ignoreCase = true))
         assertFalse("Notification must not reference AI provider", (title + shortBody + expanded).contains("OpenAI", ignoreCase = true))
     }

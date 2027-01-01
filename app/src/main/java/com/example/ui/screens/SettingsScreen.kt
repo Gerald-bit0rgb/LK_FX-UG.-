@@ -98,7 +98,7 @@ fun SettingsProfileScreen(
     activeQuote: MarketQuote? = null,
     activeSnapshot: SmcSignalSnapshot? = null,
     onUpdateSpreadGuard: (SpreadGuardConfig) -> Unit = {},
-    onSmcConfigChange: (Int, Int, BreakMethod) -> Unit,
+    onSmcConfigChange: (Int, BreakMethod) -> Unit,
     onNotificationsToggle: (Boolean) -> Unit,
     onBackgroundMonitorToggle: (Boolean) -> Unit = {},
     onSignOut: () -> Unit,
@@ -107,7 +107,6 @@ fun SettingsProfileScreen(
 ) {
     val context = LocalContext.current
     var extBars by remember(prefs.smcConfig.externalLeftBars) { mutableFloatStateOf(prefs.smcConfig.externalLeftBars.toFloat()) }
-    var intBars by remember(prefs.smcConfig.internalLeftBars) { mutableFloatStateOf(prefs.smcConfig.internalLeftBars.toFloat()) }
     var breakMethod by remember(prefs.smcConfig.breakMethod) { mutableStateOf(prefs.smcConfig.breakMethod) }
     var balanceText by remember(prefs.accountBalance) { mutableStateOf(prefs.accountBalance.toInt().toString()) }
     var riskPctText by remember(prefs.riskPercent) { mutableStateOf(prefs.riskPercent.toString()) }
@@ -377,15 +376,13 @@ fun SettingsProfileScreen(
                 Text("Deterministic SMC Engine Rules", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Sole signal authority: DTF bias → ETF agreement → HTF PD-array reaction → closed-candle CETF CHoCH or MSS.",
+                    "Sole signal authority: external DTF bias → ETF agreement and PD-array interaction → subsequent closed-candle external CETF CHoCH or MSS.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
                 Spacer(Modifier.height(10.dp))
                 Text("External Swing Strength: ${extBars.toInt()} bars", style = MaterialTheme.typography.bodySmall)
                 Slider(value = extBars, onValueChange = { extBars = it }, valueRange = 2f..10f, steps = 7)
-                Text("Internal Swing Strength: ${intBars.toInt()} bars", style = MaterialTheme.typography.bodySmall)
-                Slider(value = intBars, onValueChange = { intBars = it }, valueRange = 1f..5f, steps = 3)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     BreakMethod.entries.forEach { method ->
                         FilterChip(
@@ -398,7 +395,7 @@ fun SettingsProfileScreen(
                 }
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(
-                    onClick = { onSmcConfigChange(extBars.toInt(), intBars.toInt(), breakMethod) },
+                    onClick = { onSmcConfigChange(extBars.toInt(), breakMethod) },
                     modifier = Modifier.fillMaxWidth().height(48.dp)
                 ) {
                     Text("Apply SMC Rules")

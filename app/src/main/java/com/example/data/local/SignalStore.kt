@@ -47,6 +47,14 @@ class SignalStore(context: Context, userScopeId: String = "guest") {
     fun loadLatestBySymbol(): Map<String, SmcSignalSnapshot> =
         loadHistory().groupBy { it.symbol.uppercase() }.mapValues { it.value.maxBy { s -> s.generatedAtMs } }
 
+    fun loadPendingSignalNotifications(nowMs: Long = System.currentTimeMillis()): List<SmcSignalSnapshot> =
+        loadHistory().filter {
+            it.isApprovedSignal &&
+                it.eventKey.isNotBlank() &&
+                it.expiresAtMs >= nowMs &&
+                !hasSentSignalNotification(it.eventKey)
+        }
+
     fun saveSnapshot(snapshot: SmcSignalSnapshot) {
         val trimmed = synchronized(cacheLock) {
             val current = loadHistory().filterNot { it.id == snapshot.id }.toMutableList()

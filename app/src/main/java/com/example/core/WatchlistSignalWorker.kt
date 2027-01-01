@@ -41,7 +41,7 @@ class WatchlistSignalWorker(
         prefsStore.migrateWatchlistSplitIfNeeded()
         val prefs = prefsStore.preferencesFlow.first()
         val activeGuestAlerts = prefsStore.guestAlertsFlow.first().filter { it.status == "ACTIVE" && it.id.isNotBlank() }
-        if (!prefs.notificationsEnabled || (prefs.watchlistSymbols.isEmpty() && activeGuestAlerts.isEmpty())) {
+        if (!prefs.notificationsEnabled) {
             return Result.success()
         }
         if (!SignalNotificationHelper.hasNotificationPermission(applicationContext)) {
@@ -55,6 +55,20 @@ class WatchlistSignalWorker(
         val fxClosed = SessionEngine.isFxWeekendClosed(now)
         val userScopeId = runCatching { Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() } }.getOrNull() ?: "guest"
         val signalStore = SignalStore(applicationContext, userScopeId)
+        for (pendingSignal in signalStore.loadPendingSignalNotifications(now)) {
+            val posted = SignalNotificationHelper.notifySmcTradeSignal(
+                context = applicationContext,
+                snapshot = pendingSignal,
+                tzId = prefs.timezoneId
+            )
+            signalStore.recordNotificationOutcome(
+                pendingSignal.eventKey,
+                posted,
+                if (posted) null else "Notification blocked or channel muted"
+            )
+            if (posted) signalStore.markSignalNotificationSent(pendingSignal.eventKey)
+        }
+        if (prefs.watchlistSymbols.isEmpty() && activeGuestAlerts.isEmpty()) return Result.success()
         val quoteSymbols = (prefs.watchlistSymbols + activeGuestAlerts.map { it.symbol } +
             signalStore.loadHistory().filter { it.isApprovedSignal }.map { it.symbol }).distinct()
         val quotes = runCatching { service.fetchQuotesForSymbols(quoteSymbols) }.getOrDefault(emptyMap())
