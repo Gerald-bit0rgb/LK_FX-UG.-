@@ -22,6 +22,8 @@ import com.example.data.model.SpreadGuardConfig
 import com.example.data.model.StructureEvent
 import com.example.data.model.StructureEventType
 import com.example.data.model.StructureTier
+import com.example.data.model.SwingPoint
+import com.example.data.model.SwingType
 import com.example.data.model.Timeframe
 import com.example.data.model.VerificationStatus
 import com.example.domain.engine.ChartCoordinateMath
@@ -32,6 +34,7 @@ import com.example.domain.engine.SmcEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -207,7 +210,28 @@ class EtfDealingRangeAuthorityTest {
         lastCandleTimeMs = baseNowMs - 60_000L,
         currentPrice = currentPrice,
         bias = bias,
-        externalSwings = emptyList(),
+        externalSwings = pdRange?.let { range ->
+            listOf(
+                SwingPoint(
+                    index = range.swingHighIndex,
+                    timestampMs = range.highTimeMs,
+                    price = range.swingHigh,
+                    type = SwingType.HIGH,
+                    tier = StructureTier.EXTERNAL,
+                    confirmed = range.highConfirmed,
+                    timeframe = range.timeframe.ifBlank { tf }
+                ),
+                SwingPoint(
+                    index = range.swingLowIndex,
+                    timestampMs = range.lowTimeMs,
+                    price = range.swingLow,
+                    type = SwingType.LOW,
+                    tier = StructureTier.EXTERNAL,
+                    confirmed = range.lowConfirmed,
+                    timeframe = range.timeframe.ifBlank { tf }
+                )
+            ).filter { it.index >= 0 }
+        } ?: emptyList(),
         internalSwings = emptyList(),
         structureEvents = events,
         fvgs = fvgs,
@@ -237,7 +261,7 @@ class EtfDealingRangeAuthorityTest {
         id = id,
         type = type,
         direction = dir,
-        tier = StructureTier.INTERNAL,
+        tier = StructureTier.EXTERNAL,
         levelPrice = level,
         breakPrice = breakPx,
         breakCandleIndex = idx,
@@ -503,7 +527,12 @@ class EtfDealingRangeAuthorityTest {
             bias = cetfBias,
             fvgs = cetfFvgs,
             obs = cetfObs,
-            events = cetfEvents,
+            events = cetfEvents.map { event ->
+                event.copy(
+                    timestampMs = cetfCandles.getOrNull(event.breakCandleIndex)?.openTimeMs ?: event.timestampMs,
+                    timeframe = "M15"
+                )
+            },
             currentPrice = cetfCandleClose(confirmIdx),
             lastClosedIdx = if (cetfClosedAtBreak) confirmIdx else confirmIdx - 1
         )
@@ -531,7 +560,7 @@ class EtfDealingRangeAuthorityTest {
         val discountBearFvg = FvgZone(
             id = "bear_fvg_disc",
             direction = MarketBias.BEARISH,
-            formationIndex = 24,
+            formationIndex = 27,
             timestampMs = baseNowMs - 10 * 3_600_000L,
             timeframe = "H1",
             upper = 29.40,
@@ -565,7 +594,7 @@ class EtfDealingRangeAuthorityTest {
         val premiumBullFvg = FvgZone(
             id = "bull_fvg_prem",
             direction = MarketBias.BULLISH,
-            formationIndex = 24,
+            formationIndex = 27,
             timestampMs = baseNowMs - 10 * 3_600_000L,
             timeframe = "H1",
             upper = 31.40,
@@ -598,7 +627,7 @@ class EtfDealingRangeAuthorityTest {
         val premiumBearFvg = FvgZone(
             id = "bear_fvg_prem",
             direction = MarketBias.BEARISH,
-            formationIndex = 25,
+            formationIndex = 27,
             timestampMs = baseNowMs - 10 * 3_600_000L,
             timeframe = "H1",
             upper = 31.40,
@@ -632,7 +661,7 @@ class EtfDealingRangeAuthorityTest {
         val discountBullFvg = FvgZone(
             id = "bull_fvg_disc",
             direction = MarketBias.BULLISH,
-            formationIndex = 25,
+            formationIndex = 27,
             timestampMs = baseNowMs - 10 * 3_600_000L,
             timeframe = "H1",
             upper = 29.30,
@@ -714,7 +743,7 @@ class EtfDealingRangeAuthorityTest {
 
         // Breaker Block in Discount
         val bullBb = BreakerBlock(
-            id = "bb_disc", direction = MarketBias.BULLISH, originIndex = 23,
+            id = "bb_disc", direction = MarketBias.BULLISH, originIndex = 28,
             timestampMs = baseNowMs - 9 * 3_600_000L, timeframe = "H1",
             upper = 29.25, lower = 28.85, mitigation = MitigationStatus.UNMITIGATED
         )
@@ -727,7 +756,7 @@ class EtfDealingRangeAuthorityTest {
 
         // Rejection Block in Discount
         val bullRb = RejectionBlock(
-            id = "rb_disc", direction = MarketBias.BULLISH, originIndex = 23,
+            id = "rb_disc", direction = MarketBias.BULLISH, originIndex = 28,
             timestampMs = baseNowMs - 9 * 3_600_000L, timeframe = "H1",
             upper = 29.25, lower = 28.85, wickRatio = 0.65, mitigation = MitigationStatus.UNMITIGATED
         )
@@ -740,7 +769,7 @@ class EtfDealingRangeAuthorityTest {
 
         // Order Block in Discount
         val bullOb = OrderBlock(
-            id = "ob_disc", direction = MarketBias.BULLISH, originIndex = 23,
+            id = "ob_disc", direction = MarketBias.BULLISH, originIndex = 28,
             timestampMs = baseNowMs - 9 * 3_600_000L, timeframe = "H1",
             upper = 29.25, lower = 28.85, relatedBreakId = "b1", relatedBreakLabel = "BOS",
             mitigation = MitigationStatus.UNMITIGATED
@@ -758,7 +787,7 @@ class EtfDealingRangeAuthorityTest {
     fun `20 missing ETF dealing range returns WAIT and never manufactures signal`() {
         val etfCandles = buildRealBullishEtfSeries()
         val choch = makeEvent("choch_no_pd", StructureEventType.CHOCH, MarketBias.BULLISH, 29.05, 29.15, 34, baseNowMs - 15 * 60_000L)
-        val bullFvg = FvgZone("fvg1", MarketBias.BULLISH, 25, baseNowMs - 10 * 3_600_000L, "H1", 29.30, 28.80, MitigationStatus.UNMITIGATED, 0.0)
+        val bullFvg = FvgZone("fvg1", MarketBias.BULLISH, 27, baseNowMs - 10 * 3_600_000L, "H1", 29.30, 28.80, MitigationStatus.UNMITIGATED, 0.0)
         val snap = evaluateXagScenario(
             candles = etfCandles,
             dtfBias = MarketBias.BULLISH,
@@ -780,7 +809,7 @@ class EtfDealingRangeAuthorityTest {
     fun `21 DTF and ETF directional disagreement returns WAIT`() {
         val etfCandles = buildRealBullishEtfSeries()
         val range = makeBullishRange(etfCandles, currentPrice = 29.10)
-        val fvg = FvgZone("fvg1", MarketBias.BULLISH, 25, baseNowMs - 10 * 3_600_000L, "H1", 29.30, 28.80, MitigationStatus.UNMITIGATED, 0.0)
+        val fvg = FvgZone("fvg1", MarketBias.BULLISH, 27, baseNowMs - 10 * 3_600_000L, "H1", 29.30, 28.80, MitigationStatus.UNMITIGATED, 0.0)
         val choch = makeEvent("c1", StructureEventType.CHOCH, MarketBias.BULLISH, 29.05, 29.15, 34, baseNowMs - 15 * 60_000L)
         val snap = evaluateXagScenario(
             candles = etfCandles,
@@ -798,12 +827,12 @@ class EtfDealingRangeAuthorityTest {
         assertEquals(SignalDecision.WAIT, snap.decision)
     }
 
-    // 22. CETF confirmation outside qualifying PD array rejected
+    // 22. Prior ETF-array interaction qualifies later external confirmation outside the array
     @Test
-    fun `22 CETF confirmation candle outside qualifying ETF PD array is rejected`() {
+    fun `22 subsequent CETF confirmation outside qualifying ETF PD array is accepted after prior interaction`() {
         val etfCandles = buildRealBullishEtfSeries()
         val range = makeBullishRange(etfCandles, currentPrice = 29.75)
-        val fvg = FvgZone("fvg1", MarketBias.BULLISH, 25, baseNowMs - 10 * 3_600_000L, "H1", 29.20, 28.70, MitigationStatus.UNMITIGATED, 0.0)
+        val fvg = FvgZone("fvg1", MarketBias.BULLISH, 27, baseNowMs - 10 * 3_600_000L, "H1", 29.20, 28.70, MitigationStatus.UNMITIGATED, 0.0)
         val choch = makeEvent("c22", StructureEventType.CHOCH, MarketBias.BULLISH, 29.70, 29.85, 34, baseNowMs - 15 * 60_000L)
         val snap = evaluateXagScenario(
             candles = etfCandles,
@@ -817,7 +846,9 @@ class EtfDealingRangeAuthorityTest {
             cetfCandleHigh = { if (it == 34) 29.90 else 29.15 },
             cetfCandleClose = { if (it == 34) 29.85 else 29.00 }
         )
-        assertFalse(snap.isApprovedSignal)
+        assertTrue("A prior CETF interaction qualifies even though the later external confirmation is outside the ETF array: ${snap.rejectionReasons}", snap.isApprovedSignal)
+        assertEquals(SignalDecision.BUY, snap.decision)
+        assertTrue(snap.htfPdArrayInteraction?.candleIndex != 34)
     }
 
     // 23. Earlier interaction without confirmation inside array rejected
@@ -825,7 +856,7 @@ class EtfDealingRangeAuthorityTest {
     fun `23 earlier CETF interaction inside array followed by later outside break is rejected`() {
         val etfCandles = buildRealBullishEtfSeries()
         val range = makeBullishRange(etfCandles, currentPrice = 29.75)
-        val fvg = FvgZone("fvg23", MarketBias.BULLISH, 25, baseNowMs - 10 * 3_600_000L, "H1", 29.20, 28.70, MitigationStatus.UNMITIGATED, 0.0)
+        val fvg = FvgZone("fvg23", MarketBias.BULLISH, 27, baseNowMs - 10 * 3_600_000L, "H1", 29.20, 28.70, MitigationStatus.UNMITIGATED, 0.0)
         val laterChochOutside = makeEvent("c23", StructureEventType.CHOCH, MarketBias.BULLISH, 29.70, 29.85, 34, baseNowMs - 15 * 60_000L)
         val snap = evaluateXagScenario(
             candles = etfCandles,
@@ -870,7 +901,7 @@ class EtfDealingRangeAuthorityTest {
     fun `25 BOS alone without CHoCH or MSS does not qualify`() {
         val etfCandles = buildRealBullishEtfSeries()
         val range = makeBullishRange(etfCandles, currentPrice = 29.10)
-        val fvg = FvgZone("fvg25", MarketBias.BULLISH, 25, baseNowMs - 10 * 3_600_000L, "H1", 29.30, 28.80, MitigationStatus.UNMITIGATED, 0.0)
+        val fvg = FvgZone("fvg25", MarketBias.BULLISH, 27, baseNowMs - 10 * 3_600_000L, "H1", 29.30, 28.80, MitigationStatus.UNMITIGATED, 0.0)
         val bosOnly = makeEvent("bos25", StructureEventType.BOS, MarketBias.BULLISH, 29.05, 29.15, 34, baseNowMs - 15 * 60_000L)
         val snap = evaluateXagScenario(
             candles = etfCandles,
@@ -892,7 +923,7 @@ class EtfDealingRangeAuthorityTest {
     fun `26 unclosed confirmation candle is rejected`() {
         val etfCandles = buildRealBullishEtfSeries()
         val range = makeBullishRange(etfCandles, currentPrice = 29.10)
-        val fvg = FvgZone("fvg26", MarketBias.BULLISH, 25, baseNowMs - 10 * 3_600_000L, "H1", 29.30, 28.80, MitigationStatus.UNMITIGATED, 0.0)
+        val fvg = FvgZone("fvg26", MarketBias.BULLISH, 27, baseNowMs - 10 * 3_600_000L, "H1", 29.30, 28.80, MitigationStatus.UNMITIGATED, 0.0)
         val choch = makeEvent("c26", StructureEventType.CHOCH, MarketBias.BULLISH, 29.05, 29.15, 34, baseNowMs - 15 * 60_000L)
         val snap = evaluateXagScenario(
             candles = etfCandles,
@@ -921,7 +952,7 @@ class EtfDealingRangeAuthorityTest {
 
         val etfCandles = buildRealBullishEtfSeries()
         val range = makeBullishRange(etfCandles, currentPrice = 29.10)
-        val fvg = FvgZone("fvg27", MarketBias.BULLISH, 25, baseNowMs - 10 * 3_600_000L, "H1", 29.30, 28.80, MitigationStatus.UNMITIGATED, 0.0)
+        val fvg = FvgZone("fvg27", MarketBias.BULLISH, 27, baseNowMs - 10 * 3_600_000L, "H1", 29.30, 28.80, MitigationStatus.UNMITIGATED, 0.0)
         val choch = makeEvent("c27", StructureEventType.CHOCH, MarketBias.BULLISH, 29.05, 29.15, 34, baseNowMs - 15 * 60_000L)
         val first = evaluateXagScenario(
             candles = etfCandles, dtfBias = MarketBias.BULLISH, etfBias = MarketBias.BULLISH, cetfBias = MarketBias.BULLISH,
@@ -981,7 +1012,7 @@ class EtfDealingRangeAuthorityTest {
         val etfCandles = buildRealBullishEtfSeries()
         val freshRange = makeBullishRange(etfCandles, currentPrice = 29.10)
         val staleCachedRange = freshRange.copy(swingHigh = 31.10, swingLow = 27.50)
-        val fvg = FvgZone("fvg29", MarketBias.BULLISH, 25, baseNowMs - 10 * 3_600_000L, "H1", 29.30, 28.80, MitigationStatus.UNMITIGATED, 0.0)
+        val fvg = FvgZone("fvg29", MarketBias.BULLISH, 27, baseNowMs - 10 * 3_600_000L, "H1", 29.30, 28.80, MitigationStatus.UNMITIGATED, 0.0)
         val choch = makeEvent("c29", StructureEventType.CHOCH, MarketBias.BULLISH, 29.05, 29.15, 34, baseNowMs - 15 * 60_000L)
         val snap = evaluateXagScenario(
             candles = etfCandles,
@@ -1029,5 +1060,177 @@ class EtfDealingRangeAuthorityTest {
             displayedEqOverride = tinyFloatDriftEq
         )
         assertEquals(VerificationStatus.VERIFIED, reportWithinTol.status)
+    }
+
+    @Test
+    fun `active bullish range uses lowest confirmed origin pivot within the latest break leg`() {
+        val candles = buildRealBullishEtfSeries()
+        val oldLow = SwingPoint(
+            index = 10,
+            timestampMs = candles[10].openTimeMs,
+            price = candles[10].low,
+            type = SwingType.LOW,
+            tier = StructureTier.EXTERNAL,
+            confirmed = true,
+            timeframe = "H1"
+        )
+        val activeLow = oldLow.copy(index = 14, timestampMs = candles[14].openTimeMs, price = candles[14].low)
+        val brokenHigh = SwingPoint(
+            index = 4,
+            timestampMs = candles[4].openTimeMs,
+            price = candles[4].high,
+            type = SwingType.HIGH,
+            tier = StructureTier.EXTERNAL,
+            confirmed = true,
+            timeframe = "H1"
+        )
+        val activeHigh = SwingPoint(
+            index = 22,
+            timestampMs = candles[22].openTimeMs,
+            price = candles[22].high,
+            type = SwingType.HIGH,
+            tier = StructureTier.EXTERNAL,
+            confirmed = true,
+            timeframe = "H1"
+        )
+        val breakEvent = makeEvent(
+            id = "bullish_external_bos",
+            type = StructureEventType.BOS,
+            dir = MarketBias.BULLISH,
+            level = brokenHigh.price,
+            breakPx = brokenHigh.price + 0.1,
+            idx = 16,
+            ts = candles[16].openTimeMs,
+            tf = "H1"
+        ).copy(tier = StructureTier.EXTERNAL, brokenSwingIndex = brokenHigh.index)
+
+        val range = EtfDealingRangeAuthority.calculateActiveStructuralRange(
+            closedEtfCandles = candles,
+            externalSwings = listOf(brokenHigh, oldLow, activeLow, activeHigh),
+            externalEvents = listOf(breakEvent),
+            currentPrice = candles.last().close,
+            bias = MarketBias.BULLISH,
+            timeframe = "H1"
+        )
+
+        assertNotNull(range)
+        assertEquals(10, range!!.swingLowIndex)
+        assertEquals(22, range.swingHighIndex)
+    }
+
+    @Test
+    fun `active bearish range uses latest confirmed structural high before post-break low`() {
+        val candles = buildRealBearishEtfSeries()
+        val brokenLow = SwingPoint(
+            index = 4,
+            timestampMs = candles[4].openTimeMs,
+            price = candles[4].low,
+            type = SwingType.LOW,
+            tier = StructureTier.EXTERNAL,
+            confirmed = true,
+            timeframe = "H1"
+        )
+        val activeHigh = SwingPoint(
+            index = 10,
+            timestampMs = candles[10].openTimeMs,
+            price = candles[10].high,
+            type = SwingType.HIGH,
+            tier = StructureTier.EXTERNAL,
+            confirmed = true,
+            timeframe = "H1"
+        )
+        val activeLow = SwingPoint(
+            index = 22,
+            timestampMs = candles[22].openTimeMs,
+            price = candles[22].low,
+            type = SwingType.LOW,
+            tier = StructureTier.EXTERNAL,
+            confirmed = true,
+            timeframe = "H1"
+        )
+        val breakEvent = makeEvent(
+            id = "bearish_external_bos",
+            type = StructureEventType.BOS,
+            dir = MarketBias.BEARISH,
+            level = brokenLow.price,
+            breakPx = brokenLow.price - 0.1,
+            idx = 16,
+            ts = candles[16].openTimeMs,
+            tf = "H1"
+        ).copy(tier = StructureTier.EXTERNAL, brokenSwingIndex = brokenLow.index)
+
+        val range = EtfDealingRangeAuthority.calculateActiveStructuralRange(
+            closedEtfCandles = candles,
+            externalSwings = listOf(brokenLow, activeHigh, activeLow),
+            externalEvents = listOf(breakEvent),
+            currentPrice = candles.last().close,
+            bias = MarketBias.BEARISH,
+            timeframe = "H1"
+        )
+
+        assertNotNull(range)
+        assertEquals(10, range!!.swingHighIndex)
+        assertEquals(22, range.swingLowIndex)
+    }
+
+    @Test
+    fun `indexed range that does not match latest confirmed ETF structural leg is rejected`() {
+        val candles = buildRealBullishEtfSeries()
+        val correctRange = makeBullishRange(candles, currentPrice = 29.10)
+        val laterLow = SwingPoint(
+            index = 18,
+            timestampMs = candles[18].openTimeMs,
+            price = candles[18].low,
+            type = SwingType.LOW,
+            tier = StructureTier.EXTERNAL,
+            confirmed = true,
+            timeframe = "H1"
+        )
+        val wrongSelection = correctRange.copy(
+            swingLow = candles[18].low,
+            lowTimeMs = candles[18].openTimeMs,
+            swingLowIndex = 18
+        )
+        val baseSmc = makeSmc("XAGUSD", "H1", MarketBias.BULLISH, pdRange = wrongSelection)
+        val smc = baseSmc.copy(
+            externalSwings = baseSmc.externalSwings + SwingPoint(
+                index = correctRange.swingLowIndex,
+                timestampMs = correctRange.lowTimeMs,
+                price = correctRange.swingLow,
+                type = SwingType.LOW,
+                tier = StructureTier.EXTERNAL,
+                confirmed = true,
+                timeframe = "H1"
+            ) + laterLow
+        )
+        val report = EtfDealingRangeAuthority.verifyEtfDealingRange(
+            symbol = "XAGUSD",
+            expectedEtfTimeframe = "H1",
+            expectedBias = MarketBias.BULLISH,
+            etfSmc = smc,
+            etfCandles = candles
+        )
+
+        assertEquals(VerificationStatus.INVALID_OR_MISMATCH, report.status)
+        assertTrue(report.failureReasons.any { it.contains("latest confirmed external structural leg") })
+    }
+
+    @Test
+    fun `inverted or missing PD array boundaries are not normalized into eligible arrays`() {
+        val candles = buildRealBullishEtfSeries()
+        val range = makeBullishRange(candles, currentPrice = 29.10)
+        val report = EtfDealingRangeAuthority.verifyEtfDealingRange(
+            symbol = "XAGUSD",
+            expectedEtfTimeframe = "H1",
+            expectedBias = MarketBias.BULLISH,
+            etfSmc = makeSmc("XAGUSD", "H1", MarketBias.BULLISH, pdRange = range),
+            etfCandles = candles
+        )
+
+        assertTrue(report.isVerified)
+        assertNull(EtfDealingRangeAuthority.classifyPdArray(range.swingLow + 0.1, range.swingLow, report))
+        assertFalse(
+            EtfDealingRangeAuthority.isInsideDealingRange(range.swingLow + 0.1, range.swingLow, report)
+        )
     }
 }

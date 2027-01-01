@@ -139,6 +139,33 @@ class LkFxEngineTest {
     }
 
     @Test
+    fun `smc strategy output is external only and independent of internal swing settings`() {
+        val candles = buildBullishSeries()
+        val externalOnly = SmcEngine.analyze(
+            "BTCUSDT",
+            "H1",
+            candles,
+            SmcConfig(externalLeftBars = 3, externalRightBars = 3, internalLeftBars = 1, internalRightBars = 1)
+        )
+        val differentInternalSettings = SmcEngine.analyze(
+            "BTCUSDT",
+            "H1",
+            candles,
+            SmcConfig(externalLeftBars = 3, externalRightBars = 3, internalLeftBars = 8, internalRightBars = 6)
+        )
+
+        assertTrue(externalOnly.internalSwings.isEmpty())
+        assertTrue(differentInternalSettings.internalSwings.isEmpty())
+        assertTrue(externalOnly.externalSwings.all { it.confirmed })
+        assertTrue(differentInternalSettings.externalSwings.all { it.confirmed })
+        assertTrue(externalOnly.structureEvents.all { it.tier == StructureTier.EXTERNAL })
+        assertEquals(externalOnly.bias, differentInternalSettings.bias)
+        assertEquals(externalOnly.externalSwings, differentInternalSettings.externalSwings)
+        assertEquals(externalOnly.structureEvents, differentInternalSettings.structureEvents)
+        assertEquals(externalOnly.premiumDiscount, differentInternalSettings.premiumDiscount)
+    }
+
+    @Test
     fun `smc engine distinguishes wick break vs candle close break`() {
         val candles = listOf(
             makeCandle(0, 98.0, 99.0, 97.0, 98.5),

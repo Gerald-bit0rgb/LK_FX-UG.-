@@ -334,8 +334,8 @@ fun ChartScreen(
                     DropdownMenu(expanded = layersOpen, onDismissRequest = { layersOpen = false }) {
                         OverlayToggleItem("Volume", overlays.showVolume) { onUpdateOverlays(overlays.copy(showVolume = it)) }
                         HorizontalDivider(color = ObsidianBorder)
-                        OverlayToggleItem("Structure (BOS / CHoCH / MSS)", overlays.showStructure) { onUpdateOverlays(overlays.copy(showStructure = it)) }
-                        OverlayToggleItem("Swing Labels (HH / HL / LH / LL)", overlays.showSwings) { onUpdateOverlays(overlays.copy(showSwings = it)) }
+                        OverlayToggleItem("External Structure (BOS / CHoCH / MSS)", overlays.showStructure) { onUpdateOverlays(overlays.copy(showStructure = it)) }
+                        OverlayToggleItem("External Swing Labels (HH / HL / LH / LL)", overlays.showSwings) { onUpdateOverlays(overlays.copy(showSwings = it)) }
                         OverlayToggleItem("FVG & IFVG", overlays.showFvg) { onUpdateOverlays(overlays.copy(showFvg = it)) }
                         OverlayToggleItem("Order Blocks (OB)", overlays.showOrderBlocks) { onUpdateOverlays(overlays.copy(showOrderBlocks = it)) }
                         OverlayToggleItem("Rejection Blocks (RB)", overlays.showRejectionBlocks) { onUpdateOverlays(overlays.copy(showRejectionBlocks = it)) }
@@ -585,11 +585,9 @@ fun ChartScreen(
                             ChartViewRole.DIRECTION -> null
                             ChartViewRole.ENTRY -> if (state.selectedTimeframe == state.mtfConfig.middleTf) {
                                 activeSnapshot?.etfDealingRange?.takeIf {
-                                    it.timeframe.isBlank() || it.timeframe.equals(state.selectedTimeframe.code, ignoreCase = true)
-                                } ?: state.smcResult?.premiumDiscount
-                            } else {
-                                state.smcResult?.premiumDiscount
-                            }
+                                    it.timeframe.equals(state.selectedTimeframe.code, ignoreCase = true)
+                                }
+                            } else null
                             ChartViewRole.CONFIRMATION -> activeSnapshot?.etfDealingRange
                                 ?: if (state.selectedTimeframe == state.mtfConfig.middleTf) state.smcResult?.premiumDiscount else null
                         }

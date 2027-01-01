@@ -238,10 +238,10 @@ data class StrongWeakLevel(
 ) {
     val label: String
         get() = when {
-            isHigh && isStrong -> "Strong High"
-            isHigh && !isStrong -> "Weak High"
-            !isHigh && isStrong -> "Strong Low"
-            else -> "Weak Low"
+            isHigh && isStrong -> "External Strong High"
+            isHigh && !isStrong -> "External Weak High"
+            !isHigh && isStrong -> "External Strong Low"
+            else -> "External Weak Low"
         }
 }
 
@@ -269,9 +269,15 @@ data class SmcAnalysisResult(
     val lastClosedCandleIndex: Int = 0,
     val strongWeakLevels: List<StrongWeakLevel> = emptyList()
 ) {
-    val latestBos: StructureEvent? get() = structureEvents.lastOrNull { it.type == StructureEventType.BOS }
-    val latestChoch: StructureEvent? get() = structureEvents.lastOrNull { it.type == StructureEventType.CHOCH }
-    val latestMss: StructureEvent? get() = structureEvents.lastOrNull { it.type == StructureEventType.MSS }
+    val latestBos: StructureEvent? get() = structureEvents.lastOrNull {
+        it.tier == StructureTier.EXTERNAL && it.type == StructureEventType.BOS
+    }
+    val latestChoch: StructureEvent? get() = structureEvents.lastOrNull {
+        it.tier == StructureTier.EXTERNAL && it.type == StructureEventType.CHOCH
+    }
+    val latestMss: StructureEvent? get() = structureEvents.lastOrNull {
+        it.tier == StructureTier.EXTERNAL && it.type == StructureEventType.MSS
+    }
     val lastConfirmedSwingHigh: SwingPoint? get() = externalSwings.lastOrNull { it.type == SwingType.HIGH && it.confirmed }
     val lastConfirmedSwingLow: SwingPoint? get() = externalSwings.lastOrNull { it.type == SwingType.LOW && it.confirmed }
     val unmitigatedFvgs: List<FvgZone> get() = fvgs.filter { it.mitigation != MitigationStatus.MITIGATED }

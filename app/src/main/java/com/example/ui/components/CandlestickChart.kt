@@ -79,7 +79,7 @@ import kotlin.math.abs
  * - Volume histogram
  * - Deterministic SMC/ICT overlays:
  *   HH/HL/LH/LL (pure structural labels with NO numerical price beside them),
- *   External & Internal BOS/CHoCH/MSS, FVG/IFVG, OB, BB, RB,
+ *   Confirmed external BOS/CHoCH/MSS, FVG/IFVG, OB, BB, RB,
  *   EQH/EQL liquidity pools & liquidity sweeps, Premium/Discount/Equilibrium, Session H/L
  * - Collision-avoiding label placement for crisp readability
  * - Persistent user drawings (Horizontal Line, Trendline, Rectangle, Fibonacci retracement)
@@ -347,8 +347,10 @@ fun InteractiveCandlestickChart(
                 }
                 val pdScopePrefix = when {
                     isDirectionView -> "DTF"
-                    etfTimeframeCode.isNotBlank() -> "ETF $etfTimeframeCode"
-                    else -> "ETF"
+                    isCetfView && etfTimeframeCode.isNotBlank() -> "ETF $etfTimeframeCode"
+                    timeframeCode.isNotBlank() && timeframeCode.equals(etfTimeframeCode, ignoreCase = true) -> "ETF $etfTimeframeCode"
+                    timeframeCode.isNotBlank() -> timeframeCode
+                    else -> "Chart"
                 }
                 if (overlays.showPremiumDiscount && activePdRange != null && activePdRange.isValidBounds) {
                     val pd = activePdRange
@@ -364,18 +366,32 @@ fun InteractiveCandlestickChart(
                         topPad = topPad,
                         chartH = chartH
                     )
+                    val isEtfView = !isDirectionView && !isCetfView &&
+                        timeframeCode.equals(etfTimeframeCode, ignoreCase = true)
+                    val etfVerification = when {
+                        isDirectionView -> null
+                        isCetfView -> signalSnapshot?.etfVerification
+                        isEtfView -> signalSnapshot?.etfVerification ?: EtfDealingRangeAuthority.verifyEtfDealingRange(
+                            symbol = symbol,
+                            expectedEtfTimeframe = etfTimeframeCode,
+                            expectedBias = pd.biasContext,
+                            etfSmc = smc,
+                            etfCandles = candles,
+                            displayedRangeOverride = pd,
+                            displayedEqOverride = calcEq
+                        )
+                        else -> null
+                    }
                     val isEngineVerified = if (isDirectionView) {
                         pd.highConfirmed && pd.lowConfirmed && !pd.invalidated && eqMatches && geomCheck.valid
                     } else {
-                        val snapVerif = signalSnapshot?.etfVerification
-                        val matchesSnapshot = snapVerif == null || (
-                            snapVerif.isVerified &&
-                                snapVerif.calculatedRangeHigh != null &&
-                                snapVerif.calculatedRangeLow != null &&
-                                abs(snapVerif.calculatedRangeHigh - pd.swingHigh) <= eqTol &&
-                                abs(snapVerif.calculatedRangeLow - pd.swingLow) <= eqTol
-                            )
-                        pd.highConfirmed && pd.lowConfirmed && !pd.invalidated && eqMatches && geomCheck.valid && matchesSnapshot
+                        etfVerification?.let { verification ->
+                            verification.isVerified &&
+                                verification.calculatedRangeHigh?.let { abs(it - pd.swingHigh) <= eqTol } == true &&
+                                verification.calculatedRangeLow?.let { abs(it - pd.swingLow) <= eqTol } == true &&
+                                verification.calculatedEq50?.let { abs(it - calcEq) <= eqTol } == true &&
+                                pd.highConfirmed && pd.lowConfirmed && !pd.invalidated && eqMatches && geomCheck.valid
+                        } == true
                     }
 
                     val originTs = listOf(pd.lowTimeMs, pd.highTimeMs).filter { it > 0L }.minOrNull() ?: 0L
@@ -465,7 +481,7 @@ fun InteractiveCandlestickChart(
                     smallPaint.color = TextSecondary.toArgb()
                 }
 
-                // LuxAlgo-style trailing Strong / Weak High & Low markers (visual context)
+                // Confirmed external Strong / Weak High & Low pivots
                 if ((overlays.showPremiumDiscount || overlays.showSwings) && smc != null && smc.strongWeakLevels.isNotEmpty()) {
                     smc.strongWeakLevels.forEach { lvl ->
                         val y = priceToY(lvl.price)
@@ -549,8 +565,8 @@ fun InteractiveCandlestickChart(
                         .forEach { fvg ->
                             val c = if (fvg.direction == MarketBias.BULLISH) ChartFvgBull else ChartFvgBear
                             val alpha = if (fvg.isInversion) 0.16f else if (fvg.mitigation == MitigationStatus.PARTIAL) 0.12f else 0.22f
+                            val direction = if (fvg.direction == MarketBias.BULLISH) "Bullish" else "Bearish"
                             val tagPrefix = if (fvg.isInversion) "IFVG" else "FVG"
-                            val sideShort = if (fvg.direction == MarketBias.BULLISH) "+" else "-"
                             drawZoneBox(
                                 ts = fvg.timestampMs,
                                 upper = fvg.upper,
@@ -559,7 +575,7 @@ fun InteractiveCandlestickChart(
                                 fillAlpha = alpha,
                                 strokeWidth = if (fvg.isInversion) 1.4f else 1f,
                                 dashed = fvg.isInversion,
-                                labelText = "$tagPrefix $sideShort",
+                                labelText = "$direction $tagPrefix",
                                 midlinePrice = fvg.consequentEncroachment
                             )
                         }
@@ -572,7 +588,7 @@ fun InteractiveCandlestickChart(
                         .takeLast(4)
                         .forEach { ob ->
                             val c = if (ob.direction == MarketBias.BULLISH) CyanInfo else VioletAccent
-                            val sideShort = if (ob.direction == MarketBias.BULLISH) "Bull" else "Bear"
+                            val side = if (ob.direction == MarketBias.BULLISH) "Bullish" else "Bearish"
                             drawZoneBox(
                                 ts = ob.timestampMs,
                                 upper = ob.upper,
@@ -581,7 +597,7 @@ fun InteractiveCandlestickChart(
                                 fillAlpha = 0.18f,
                                 strokeWidth = 1.2f,
                                 dashed = false,
-                                labelText = "OB $sideShort"
+                                labelText = "$side OB"
                             )
                         }
                 }
@@ -593,7 +609,7 @@ fun InteractiveCandlestickChart(
                         .takeLast(3)
                         .forEach { rb ->
                             val c = if (rb.direction == MarketBias.BULLISH) BullishGreen else BearishRed
-                            val sideShort = if (rb.direction == MarketBias.BULLISH) "Bull" else "Bear"
+                            val side = if (rb.direction == MarketBias.BULLISH) "Bullish" else "Bearish"
                             drawZoneBox(
                                 ts = rb.timestampMs,
                                 upper = rb.upper,
@@ -602,7 +618,7 @@ fun InteractiveCandlestickChart(
                                 fillAlpha = 0.15f,
                                 strokeWidth = 1.1f,
                                 dashed = false,
-                                labelText = "RB $sideShort"
+                                labelText = "$side RB"
                             )
                         }
                 }
@@ -613,7 +629,7 @@ fun InteractiveCandlestickChart(
                         .filter { it.mitigation != MitigationStatus.MITIGATED }
                         .takeLast(3)
                         .forEach { bb ->
-                            val sideShort = if (bb.direction == MarketBias.BULLISH) "Bull" else "Bear"
+                            val side = if (bb.direction == MarketBias.BULLISH) "Bullish" else "Bearish"
                             drawZoneBox(
                                 ts = bb.timestampMs,
                                 upper = bb.upper,
@@ -622,7 +638,7 @@ fun InteractiveCandlestickChart(
                                 fillAlpha = 0.18f,
                                 strokeWidth = 1.2f,
                                 dashed = true,
-                                labelText = "BB $sideShort"
+                                labelText = "$side BB"
                             )
                         }
                 }
@@ -715,9 +731,10 @@ fun InteractiveCandlestickChart(
                         val y = priceToY(sw.price)
                         if (x in 0f..chartW && y in topPad..(topPad + chartH)) {
                             val lbl = if (overlays.showStructure) {
-                                sw.label?.short ?: if (sw.type == SwingType.HIGH) "H" else "L"
+                                sw.label?.let { "External ${it.short}" }
+                                    ?: if (sw.type == SwingType.HIGH) "External High" else "External Low"
                             } else {
-                                if (sw.type == SwingType.HIGH) "H" else "L"
+                                if (sw.type == SwingType.HIGH) "External High" else "External Low"
                             }
                             val col = if (sw.type == SwingType.HIGH) BullishGreen else BearishRed
                             drawCircle(col, radius = if (overlays.showSwings) 4.5f else 3.5f, center = Offset(x, y))
@@ -775,12 +792,12 @@ fun InteractiveCandlestickChart(
                     }
                 }
 
-                // Structure Events (External bold + Internal subtle dashed)
+                // Confirmed external structure only
                 if (overlays.showStructure && smc != null) {
-                    val drawStructureList = { events: List<StructureEvent>, isInternal: Boolean ->
+                    val drawStructureList = { events: List<StructureEvent> ->
                         events.forEach { ev ->
-                            val brokenSwing = (smc.externalSwings + smc.internalSwings)
-                                .firstOrNull { it.index == ev.brokenSwingIndex }
+                            val brokenSwing = smc.externalSwings
+                                .firstOrNull { it.confirmed && it.index == ev.brokenSwingIndex }
                             val swingTs = brokenSwing?.timestampMs ?: ev.timestampMs
                             val x1 = timeToX(swingTs).coerceIn(0f, chartW)
                             val x2 = timeToX(ev.timestampMs).coerceIn(0f, chartW)
@@ -788,27 +805,23 @@ fun InteractiveCandlestickChart(
                             val y = priceToY(ev.levelPrice)
                             if (y !in topPad..(topPad + chartH)) return@forEach
                             val col = if (ev.direction == MarketBias.BULLISH) ChartStructBull else ChartStructBear
-                            val alpha = if (isInternal) 0.58f else 0.95f
-                            val strokeW = if (isInternal) 1.3f else 2.2f
-                            val tag = when {
-                                isInternal && ev.type == StructureEventType.BOS -> "iBOS"
-                                isInternal && ev.type == StructureEventType.CHOCH -> "iCHoCH"
-                                isInternal && ev.type == StructureEventType.MSS -> "iMSS"
-                                ev.type == StructureEventType.CHOCH -> "CHoCH"
-                                else -> ev.type.label
+                            val direction = if (ev.direction == MarketBias.BULLISH) "Bullish" else "Bearish"
+                            val eventName = when (ev.type) {
+                                StructureEventType.BOS -> "BOS"
+                                StructureEventType.CHOCH -> "CHoCH"
+                                StructureEventType.MSS -> "MSS"
                             }
+                            val tag = "External $direction $eventName"
 
                             drawLine(
-                                color = col.copy(alpha = alpha),
+                                color = col.copy(alpha = 0.95f),
                                 start = Offset(minOf(x1, x2), y),
                                 end = Offset(maxOf(x1, x2).coerceAtLeast(minOf(x1, x2) + 18f), y),
-                                strokeWidth = strokeW,
-                                pathEffect = if (isInternal) fineDashEffect else null
+                                strokeWidth = 2.2f
                             )
 
-                            val p = if (isInternal) smallPaint else labelPaint
-                            p.color = col.copy(alpha = if (isInternal) 0.8f else 1f).toArgb()
-                            p.getTextBounds(tag, 0, tag.length, textBounds)
+                            labelPaint.color = col.toArgb()
+                            labelPaint.getTextBounds(tag, 0, tag.length, textBounds)
                             val tw = textBounds.width().toFloat()
                             val th = textBounds.height().toFloat()
                             val tx = ((x1 + x2) / 2f - tw / 2f).coerceIn(6f, (chartW - tw - 12f).coerceAtLeast(6f))
@@ -816,26 +829,29 @@ fun InteractiveCandlestickChart(
 
                             if (tryReserveLabel(tx - 5f, ty - th - 2f, tw + 10f, th + 6f, padPx = 2f)) {
                                 drawRoundRect(
-                                    color = ObsidianBg.copy(alpha = if (isInternal) 0.78f else 0.92f),
+                                    color = ObsidianBg.copy(alpha = 0.92f),
                                     topLeft = Offset(tx - 5f, ty - th - 2f),
                                     size = Size(tw + 10f, th + 6f),
                                     cornerRadius = CornerRadius(4f, 4f)
                                 )
                                 drawRoundRect(
-                                    color = col.copy(alpha = if (isInternal) 0.45f else 0.75f),
+                                    color = col.copy(alpha = 0.75f),
                                     topLeft = Offset(tx - 5f, ty - th - 2f),
                                     size = Size(tw + 10f, th + 6f),
                                     cornerRadius = CornerRadius(4f, 4f),
                                     style = Stroke(width = 1f)
                                 )
-                                drawContext.canvas.nativeCanvas.drawText(tag, tx, ty, p)
+                                drawContext.canvas.nativeCanvas.drawText(tag, tx, ty, labelPaint)
                             }
-                            p.color = TextSecondary.toArgb()
+                            labelPaint.color = TextSecondary.toArgb()
                         }
                     }
 
                     val extDistinct = mutableListOf<StructureEvent>()
-                    for (ev in smc.structureEvents.filter { it.tier == StructureTier.EXTERNAL }.reversed()) {
+                    for (ev in smc.structureEvents.filter {
+                        it.tier == StructureTier.EXTERNAL &&
+                            smc.externalSwings.any { sw -> sw.confirmed && sw.index == it.brokenSwingIndex }
+                    }.reversed()) {
                         val y = priceToY(ev.levelPrice)
                         val clash = extDistinct.any { existing ->
                             existing.brokenSwingIndex == ev.brokenSwingIndex ||
@@ -845,12 +861,7 @@ fun InteractiveCandlestickChart(
                         if (!clash) extDistinct.add(ev)
                         if (extDistinct.size >= 6) break
                     }
-                    drawStructureList(extDistinct, false)
-
-                    val intDistinct = smc.structureEvents
-                        .filter { it.tier == StructureTier.INTERNAL }
-                        .takeLast(4)
-                    drawStructureList(intDistinct, true)
+                    drawStructureList(extDistinct)
                 }
 
                 // User Saved Drawings

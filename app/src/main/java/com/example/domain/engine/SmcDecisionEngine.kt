@@ -81,22 +81,13 @@ object SmcDecisionEngine {
     ): PdArrayZoneClass? {
         if (!isValidDealingRange(dealingRange)) return null
         val range = dealingRange!!
-        if (!lower.isFinite() || !upper.isFinite() || lower <= 0.0 || upper <= 0.0) return null
-        val lo = minOf(lower, upper)
-        val hi = maxOf(lower, upper)
         val eq = EtfDealingRangeAuthority.calculateEquilibriumUnrounded(range.swingHigh, range.swingLow)
-        val eps = if (symbol.isNotBlank()) {
+        val tolerance = if (symbol.isNotBlank()) {
             EtfDealingRangeAuthority.eqToleranceFor(symbol, eq)
         } else {
             maxOf((range.swingHigh - range.swingLow) * 1e-6, 1e-9)
         }
-
-        return when {
-            hi < eq - eps -> PdArrayZoneClass.DISCOUNT
-            lo > eq + eps -> PdArrayZoneClass.PREMIUM
-            lo < eq - eps && hi > eq + eps -> PdArrayZoneClass.CROSSING_EQUILIBRIUM
-            else -> PdArrayZoneClass.EQUILIBRIUM
-        }
+        return EtfDealingRangeAuthority.classifyPdArrayBounds(lower, upper, eq, tolerance)
     }
 
     /**
@@ -149,14 +140,17 @@ object SmcDecisionEngine {
         direction: MarketBias,
         dtfSmc: SmcAnalysisResult,
         etfSmc: SmcAnalysisResult,
-        etfReport: EtfRangeVerificationReport? = null
-    ): List<HtfPdArrayRef> = extractHtfPdArraysWithDiagnostics(direction, dtfSmc, etfSmc, etfReport).qualifying
+        etfReport: EtfRangeVerificationReport? = null,
+        etfCandles: List<Candle> = emptyList()
+    ): List<HtfPdArrayRef> =
+        extractHtfPdArraysWithDiagnostics(direction, dtfSmc, etfSmc, etfReport, etfCandles).qualifying
 
     private fun extractHtfPdArraysWithDiagnostics(
         direction: MarketBias,
         dtfSmc: SmcAnalysisResult,
         etfSmc: SmcAnalysisResult,
-        etfReport: EtfRangeVerificationReport? = null
+        etfReport: EtfRangeVerificationReport? = null,
+        etfCandles: List<Candle> = emptyList()
     ): PdExtractionResult {
         if (direction != MarketBias.BULLISH && direction != MarketBias.BEARISH) {
             return PdExtractionResult(emptyList(), emptyList())
@@ -189,13 +183,18 @@ object SmcDecisionEngine {
             type: PdArrayType,
             lowerRaw: Double,
             upperRaw: Double,
+            originIndex: Int,
             timestampMs: Long,
             mitigation: MitigationStatus
         ) {
             if (mitigation == MitigationStatus.MITIGATED) return
-            val lo = minOf(lowerRaw, upperRaw)
-            val hi = maxOf(lowerRaw, upperRaw)
-            val etfZone = EtfDealingRangeAuthority.classifyPdArray(lo, hi, verifiedReport)
+            val boundariesValid = lowerRaw.isFinite() && upperRaw.isFinite() &&
+                lowerRaw > 0.0 && upperRaw > lowerRaw
+            val lo = lowerRaw
+            val hi = upperRaw
+            val etfZone = if (boundariesValid) {
+                EtfDealingRangeAuthority.classifyPdArray(lo, hi, verifiedReport)
+            } else null
             val ref = HtfPdArrayRef(
                 id = "${role.code}_$rawId",
                 type = type,
@@ -219,6 +218,23 @@ object SmcDecisionEngine {
                 return
             }
 
+            if (!boundariesValid) {
+                disqualified += ref to "ETF (${etfSmc.timeframe}) ${type.label} has missing, non-finite, or inverted price boundaries [$lo–$hi] — rejected."
+                return
+            }
+
+            if (!tf.equals(etfSmc.timeframe, ignoreCase = true)) {
+                disqualified += ref to "ETF ${type.label} origin timeframe $tf does not match ETF analysis timeframe ${etfSmc.timeframe} — rejected."
+                return
+            }
+            if (etfCandles.isNotEmpty()) {
+                val originCandle = etfCandles.getOrNull(originIndex)
+                if (originCandle == null || !originCandle.closed || originCandle.openTimeMs != timestampMs) {
+                    disqualified += ref to "ETF ${type.label} origin index/time is not grounded in a closed candle on ETF ${etfSmc.timeframe} — rejected."
+                    return
+                }
+            }
+
             val insideActiveRange = EtfDealingRangeAuthority.isInsideDealingRange(lo, hi, verifiedReport)
             if (!insideActiveRange) {
                 disqualified += ref to "ETF (${etfSmc.timeframe}) ${type.label} [${FormatUtils.formatPrice(lo, etfSmc.symbol)}–${FormatUtils.formatPrice(hi, etfSmc.symbol)}] lies outside the active ETF dealing range [${FormatUtils.formatPrice(calcLow, etfSmc.symbol)}–${FormatUtils.formatPrice(calcHigh, etfSmc.symbol)}] — rejected."
@@ -236,31 +252,31 @@ object SmcDecisionEngine {
 
         // Only collect ETF-originating PD arrays as candidates (DTF recorded strictly in disqualified diagnostics)
         etfSmc.activeOrderBlocks.filter { it.direction == direction }.forEach { ob ->
-            addCandidate(TimeframeRole.ETF, etfSmc.timeframe, ob.id, PdArrayType.ORDER_BLOCK, ob.lower, ob.upper, ob.timestampMs, ob.mitigation)
+            addCandidate(TimeframeRole.ETF, etfSmc.timeframe, ob.id, PdArrayType.ORDER_BLOCK, ob.lower, ob.upper, ob.originIndex, ob.timestampMs, ob.mitigation)
         }
         etfSmc.unmitigatedFvgs.filter { it.direction == direction }.forEach { fvg ->
             val fvgType = if (fvg.isInversion) PdArrayType.INVERSION_FVG else PdArrayType.FVG
-            addCandidate(TimeframeRole.ETF, etfSmc.timeframe, fvg.id, fvgType, fvg.lower, fvg.upper, fvg.timestampMs, fvg.mitigation)
+            addCandidate(TimeframeRole.ETF, etfSmc.timeframe, fvg.id, fvgType, fvg.lower, fvg.upper, fvg.formationIndex, fvg.timestampMs, fvg.mitigation)
         }
         etfSmc.activeBreakerBlocks.filter { it.direction == direction }.forEach { bb ->
-            addCandidate(TimeframeRole.ETF, etfSmc.timeframe, bb.id, PdArrayType.BREAKER_BLOCK, bb.lower, bb.upper, bb.timestampMs, bb.mitigation)
+            addCandidate(TimeframeRole.ETF, etfSmc.timeframe, bb.id, PdArrayType.BREAKER_BLOCK, bb.lower, bb.upper, bb.originIndex, bb.timestampMs, bb.mitigation)
         }
         etfSmc.activeRejectionBlocks.filter { it.direction == direction }.forEach { rb ->
-            addCandidate(TimeframeRole.ETF, etfSmc.timeframe, rb.id, PdArrayType.REJECTION_BLOCK, rb.lower, rb.upper, rb.timestampMs, rb.mitigation)
+            addCandidate(TimeframeRole.ETF, etfSmc.timeframe, rb.id, PdArrayType.REJECTION_BLOCK, rb.lower, rb.upper, rb.originIndex, rb.timestampMs, rb.mitigation)
         }
 
         dtfSmc.activeOrderBlocks.filter { it.direction == direction }.forEach { ob ->
-            addCandidate(TimeframeRole.DTF, dtfSmc.timeframe, ob.id, PdArrayType.ORDER_BLOCK, ob.lower, ob.upper, ob.timestampMs, ob.mitigation)
+            addCandidate(TimeframeRole.DTF, dtfSmc.timeframe, ob.id, PdArrayType.ORDER_BLOCK, ob.lower, ob.upper, ob.originIndex, ob.timestampMs, ob.mitigation)
         }
         dtfSmc.unmitigatedFvgs.filter { it.direction == direction }.forEach { fvg ->
             val fvgType = if (fvg.isInversion) PdArrayType.INVERSION_FVG else PdArrayType.FVG
-            addCandidate(TimeframeRole.DTF, dtfSmc.timeframe, fvg.id, fvgType, fvg.lower, fvg.upper, fvg.timestampMs, fvg.mitigation)
+            addCandidate(TimeframeRole.DTF, dtfSmc.timeframe, fvg.id, fvgType, fvg.lower, fvg.upper, fvg.formationIndex, fvg.timestampMs, fvg.mitigation)
         }
         dtfSmc.activeBreakerBlocks.filter { it.direction == direction }.forEach { bb ->
-            addCandidate(TimeframeRole.DTF, dtfSmc.timeframe, bb.id, PdArrayType.BREAKER_BLOCK, bb.lower, bb.upper, bb.timestampMs, bb.mitigation)
+            addCandidate(TimeframeRole.DTF, dtfSmc.timeframe, bb.id, PdArrayType.BREAKER_BLOCK, bb.lower, bb.upper, bb.originIndex, bb.timestampMs, bb.mitigation)
         }
         dtfSmc.activeRejectionBlocks.filter { it.direction == direction }.forEach { rb ->
-            addCandidate(TimeframeRole.DTF, dtfSmc.timeframe, rb.id, PdArrayType.REJECTION_BLOCK, rb.lower, rb.upper, rb.timestampMs, rb.mitigation)
+            addCandidate(TimeframeRole.DTF, dtfSmc.timeframe, rb.id, PdArrayType.REJECTION_BLOCK, rb.lower, rb.upper, rb.originIndex, rb.timestampMs, rb.mitigation)
         }
 
         return PdExtractionResult(qualifying = qualifying, disqualified = disqualified)
@@ -339,6 +355,7 @@ object SmcDecisionEngine {
         val startIdx = (endIdx - MAX_INTERACTION_LOOKBACK_BARS).coerceAtLeast(0)
         for (i in endIdx downTo startIdx) {
             val c = cetfClosed[i]
+            if (!c.closed) continue
             val matches = htfPdArrays.filter { pd ->
                 pd.isHigherTimeframe &&
                     pd.timestampMs <= c.closeTimeMs &&
@@ -376,9 +393,9 @@ object SmcDecisionEngine {
         nowMs: Long = System.currentTimeMillis(),
         spreadGuard: SpreadGuardConfig = SpreadGuardConfig()
     ): SmcSignalSnapshot {
-        val dtfClosed = dtfCandles.filter { it.closed }
-        val etfClosed = etfCandles.filter { it.closed }
-        val cetfClosed = cetfCandles.filter { it.closed }
+        val dtfClosed = EtfDealingRangeAuthority.normalizeCandles(dtfCandles).filter { it.closed }
+        val etfClosed = EtfDealingRangeAuthority.normalizeCandles(etfCandles).filter { it.closed }
+        val cetfClosed = EtfDealingRangeAuthority.normalizeCandles(cetfCandles).filter { it.closed }
 
         val mergedSessions = sessionLevels ?: run {
             val dS = SessionEngine.computeSessionLevels(dtfClosed, nowMs = nowMs)
@@ -432,7 +449,16 @@ object SmcDecisionEngine {
         displayedEtfEq: Double? = null
     ): SmcSignalSnapshot {
         val cleanSym = symbol.uppercase()
-        val fp = buildCandleCloseFingerprint(cleanSym, config, dtfCandles, etfCandles, cetfCandles)
+        val normalizedDtfCandles = EtfDealingRangeAuthority.normalizeCandles(dtfCandles)
+        val normalizedEtfCandles = EtfDealingRangeAuthority.normalizeCandles(etfCandles)
+        val normalizedCetfCandles = EtfDealingRangeAuthority.normalizeCandles(cetfCandles)
+        val fp = buildCandleCloseFingerprint(
+            cleanSym,
+            config,
+            normalizedDtfCandles,
+            normalizedEtfCandles,
+            normalizedCetfCandles
+        )
 
         val dtfBias = dtfSmc.bias
         val etfBias = etfSmc.bias
@@ -447,11 +473,51 @@ object SmcDecisionEngine {
             expectedEtfTimeframe = config.middleTf.code,
             expectedBias = etfBias,
             etfSmc = etfSmc,
-            etfCandles = etfCandles,
+            etfCandles = normalizedEtfCandles,
             displayedRangeOverride = displayedEtfDealingRange,
             displayedEqOverride = displayedEtfEq
         )
         val validEtfPd = if (etfVerification.isVerified) etfSmc.premiumDiscount else null
+
+        val identityFailures = buildList {
+            if (!dtfSmc.symbol.equals(cleanSym, ignoreCase = true)) {
+                add("DTF analysis symbol ${dtfSmc.symbol} does not match $cleanSym.")
+            }
+            if (!dtfSmc.timeframe.equals(config.directionTf.code, ignoreCase = true)) {
+                add("DTF analysis timeframe ${dtfSmc.timeframe} does not match ${config.directionTf.code}.")
+            }
+            if (!etfSmc.symbol.equals(cleanSym, ignoreCase = true)) {
+                add("ETF analysis symbol ${etfSmc.symbol} does not match $cleanSym.")
+            }
+            if (!etfSmc.timeframe.equals(config.middleTf.code, ignoreCase = true)) {
+                add("ETF analysis timeframe ${etfSmc.timeframe} does not match ${config.middleTf.code}.")
+            }
+            if (!cetfSmc.symbol.equals(cleanSym, ignoreCase = true)) {
+                add("CETF analysis symbol ${cetfSmc.symbol} does not match $cleanSym.")
+            }
+            if (!cetfSmc.timeframe.equals(config.entryTf.code, ignoreCase = true)) {
+                add("CETF analysis timeframe ${cetfSmc.timeframe} does not match ${config.entryTf.code}.")
+            }
+        }
+        if (identityFailures.isNotEmpty()) {
+            return buildRejectedOrWaitSnapshot(
+                symbol = cleanSym,
+                config = config,
+                nowMs = nowMs,
+                fp = fp,
+                dtf = dtfSummary,
+                etf = etfSummary,
+                cetf = cetfSummary,
+                etfDealingRange = validEtfPd,
+                etfVerification = etfVerification,
+                decision = SignalDecision.NO_TRADE,
+                summary = "Timeframe or symbol mismatch in analysis inputs.",
+                supporting = emptyList(),
+                conflicting = identityFailures,
+                missing = emptyList(),
+                rejectionReasons = identityFailures
+            )
+        }
 
         val supporting = mutableListOf<String>()
         val conflicting = mutableListOf<String>()
@@ -534,7 +600,13 @@ object SmcDecisionEngine {
         supporting += "ETF (${config.middleTf.code}) verified 50% EQ=${FormatUtils.formatPrice(etfVerification.calculatedEq50 ?: validEtfPd.equilibrium, cleanSym)} (${FormatUtils.formatPrice(validEtfPd.swingLow, cleanSym)}–${FormatUtils.formatPrice(validEtfPd.swingHigh, cleanSym)}); requires ${requiredZone.label} ($zoneDirDesc 50%)."
 
         // Rule 3: Identify qualifying ETF PD arrays strictly in Discount (BUY) or Premium (SELL)
-        val extraction = extractHtfPdArraysWithDiagnostics(dtfBias, dtfSmc, etfSmc, etfVerification)
+        val extraction = extractHtfPdArraysWithDiagnostics(
+            dtfBias,
+            dtfSmc,
+            etfSmc,
+            etfVerification,
+            normalizedEtfCandles
+        )
         val htfPdArrays = extraction.qualifying
         if (htfPdArrays.isEmpty()) {
             val diag = extraction.disqualified.firstOrNull()?.second
@@ -566,10 +638,17 @@ object SmcDecisionEngine {
 
         // Rule 4: Locate latest fresh same-direction CETF CHoCH or MSS
         val oppositeBias = if (dtfBias == MarketBias.BULLISH) MarketBias.BEARISH else MarketBias.BULLISH
-        val latestIdx = cetfCandles.lastIndex
-        val lastOppEvent = cetfSmc.structureEvents.lastOrNull { it.direction == oppositeBias }
-        val freshSameDirEvents = cetfSmc.structureEvents.filter { ev ->
+        val latestIdx = normalizedCetfCandles.lastIndex
+        val cetfEvents = cetfSmc.structureEvents
+            .filter {
+                it.tier == StructureTier.EXTERNAL &&
+                    it.timeframe.equals(config.entryTf.code, ignoreCase = true)
+            }
+            .sortedBy { it.timestampMs }
+        val lastOppEvent = cetfEvents.lastOrNull { it.direction == oppositeBias }
+        val freshSameDirEvents = cetfEvents.filter { ev ->
             ev.direction == dtfBias &&
+                ev.breakCandleIndex in 0..latestIdx &&
                 (latestIdx - ev.breakCandleIndex) <= MAX_CONFIRMATION_AGE_BARS &&
                 (lastOppEvent == null || ev.timestampMs >= lastOppEvent.timestampMs)
         }
@@ -582,16 +661,16 @@ object SmcDecisionEngine {
 
         if (confirmChochOrMss == null) {
             val bosRejection = if (bosOnlyEvent != null) {
-                "BOS alone on CETF (${config.entryTf.code}) never qualifies as final confirmation — requires closed-candle ${dtfBias.label} CHoCH or MSS inside qualifying ${requiredZone.label} PD array."
+                "BOS alone on CETF (${config.entryTf.code}) never qualifies as final confirmation — requires closed-candle external ${dtfBias.label} CHoCH or MSS after interaction with a qualifying ${requiredZone.label} ETF PD array."
             } else null
             val missingMsg = bosRejection
-                ?: "Awaiting fresh closed-candle ${dtfBias.label} CHoCH or MSS on CETF (${config.entryTf.code}) inside qualifying ${requiredZone.label} PD array."
+                ?: "Awaiting fresh closed-candle external ${dtfBias.label} CHoCH or MSS on CETF (${config.entryTf.code}) after interaction with a qualifying ${requiredZone.label} ETF PD array."
             if (bosRejection != null) conflicting += bosRejection
             missing += missingMsg
-            val recentTap = findEarlierPdArrayInteraction(htfPdArrays, cetfCandles, latestIdx + 1)
+            val recentTap = findEarlierPdArrayInteraction(htfPdArrays, normalizedCetfCandles, latestIdx + 1)
             if (recentTap != null) {
                 val p = recentTap.pdArray
-                supporting += "CETF touched ${p.sourceRole.code} (${p.timeframe}) ${p.type.label} (${p.zoneClassification?.label ?: requiredZone.label}); awaiting CHoCH/MSS candle inside array."
+                supporting += "CETF interacted with ${p.sourceRole.code} (${p.timeframe}) ${p.type.label} (${p.zoneClassification?.label ?: requiredZone.label}); awaiting a subsequent external CHoCH/MSS."
             }
             return buildRejectedOrWaitSnapshot(
                 symbol = cleanSym,
@@ -606,9 +685,9 @@ object SmcDecisionEngine {
                 candidatePdArray = recentTap?.pdArray ?: htfPdArrays.firstOrNull(),
                 decision = SignalDecision.WAIT,
                 summary = if (bosRejection != null) {
-                    "DTF/ETF aligned ${dtfBias.label}. Rejected CETF BOS-only event — waiting for confirmed CHoCH or MSS inside ${requiredZone.label} array."
+                    "DTF/ETF aligned ${dtfBias.label}. Rejected CETF BOS-only event — waiting for confirmed external CHoCH or MSS after interaction with a ${requiredZone.label} ETF array."
                 } else {
-                    "DTF/ETF aligned ${dtfBias.label}. Monitoring CETF (${config.entryTf.code}) for closed-candle CHoCH/MSS inside qualifying ${requiredZone.label} PD array."
+                    "DTF/ETF aligned ${dtfBias.label}. Monitoring CETF (${config.entryTf.code}) for closed-candle external CHoCH/MSS after interaction with a qualifying ${requiredZone.label} ETF PD array."
                 },
                 htfPdArrayInteraction = recentTap,
                 confirmationEventType = bosOnlyEvent?.type,
@@ -621,10 +700,18 @@ object SmcDecisionEngine {
         }
 
         // Rule 4b: Confirmation candle MUST be fully closed
-        val confirmCandle = cetfCandles.getOrNull(confirmChochOrMss.breakCandleIndex)
-        val confirmCandleClosed = confirmCandle?.closed == true
+        val confirmCandle = normalizedCetfCandles.getOrNull(confirmChochOrMss.breakCandleIndex)
+        val confirmEventMatchesCandle = confirmCandle != null &&
+            (confirmChochOrMss.timestampMs == confirmCandle.openTimeMs ||
+                confirmChochOrMss.timestampMs == confirmCandle.closeTimeMs) &&
+            confirmChochOrMss.direction == dtfBias
+        val confirmCandleClosed = confirmEventMatchesCandle && confirmCandle?.closed == true
         if (!confirmCandleClosed) {
-            val reason = "CETF (${config.entryTf.code}) ${confirmChochOrMss.type.label} is on an unclosed candle — unfinished candles never qualify as confirmation."
+            val reason = if (!confirmEventMatchesCandle) {
+                "CETF (${config.entryTf.code}) confirmation event index/timeframe does not match its candle."
+            } else {
+                "CETF (${config.entryTf.code}) ${confirmChochOrMss.type.label} is on an unclosed candle — unfinished candles never qualify as confirmation."
+            }
             conflicting += reason
             missing += "Wait for ${config.entryTf.code} candle close confirming ${dtfBias.label} ${confirmChochOrMss.type.label}."
             return buildRejectedOrWaitSnapshot(
@@ -650,34 +737,28 @@ object SmcDecisionEngine {
             )
         }
 
-        // Rule 5: The ACTUAL CETF CHoCH/MSS confirmation candle MUST occur inside the qualifying ETF PD array
-        val htfInteraction = findHtfPdArrayInteraction(
+        // The ETF array is the reaction area; confirmation may happen later and outside it.
+        val htfInteraction = findEarlierPdArrayInteraction(
             htfPdArrays = htfPdArrays,
-            cetfClosed = cetfCandles,
-            confirmationCandleIndex = confirmChochOrMss.breakCandleIndex
+            cetfClosed = normalizedCetfCandles,
+            beforeCandleIndex = confirmChochOrMss.breakCandleIndex
         )
 
         if (htfInteraction == null) {
-            val disqualifiedAtConfirm = findHtfPdArrayInteraction(
+            val disqualifiedBeforeConfirm = findEarlierPdArrayInteraction(
                 htfPdArrays = extraction.disqualified.map { it.first },
-                cetfClosed = cetfCandles,
-                confirmationCandleIndex = confirmChochOrMss.breakCandleIndex
-            )
-            val earlierTap = findEarlierPdArrayInteraction(
-                htfPdArrays = htfPdArrays,
-                cetfClosed = cetfCandles,
+                cetfClosed = normalizedCetfCandles,
                 beforeCandleIndex = confirmChochOrMss.breakCandleIndex
             )
             val reason = when {
-                disqualifiedAtConfirm != null -> {
-                    val badReason = extraction.disqualified.firstOrNull { it.first.id == disqualifiedAtConfirm.pdArray.id }?.second
-                    "CETF ${confirmChochOrMss.type.label} confirmation candle occurred inside disqualified ${disqualifiedAtConfirm.pdArray.sourceRole.code} ${disqualifiedAtConfirm.pdArray.type.label}: ${badReason ?: "violates ${requiredZone.label} rule"}."
-                }
-                earlierTap != null -> {
-                    "CETF ${confirmChochOrMss.type.label} confirmation candle occurred outside qualifying ${earlierTap.pdArray.sourceRole.code} ${earlierTap.pdArray.type.label} (${earlierTap.pdArray.zoneClassification?.label ?: requiredZone.label}); earlier CETF interaction does not substitute."
+                disqualifiedBeforeConfirm != null -> {
+                    val badReason = extraction.disqualified.firstOrNull {
+                        it.first.id == disqualifiedBeforeConfirm.pdArray.id
+                    }?.second
+                    "CETF interacted with disqualified ${disqualifiedBeforeConfirm.pdArray.sourceRole.code} ${disqualifiedBeforeConfirm.pdArray.type.label} before confirmation: ${badReason ?: "violates ${requiredZone.label} rule"}."
                 }
                 else -> {
-                    "CETF printed ${confirmChochOrMss.type.label}, but confirmation candle occurred outside any qualifying ETF ${requiredZone.label} PD array. CETF-local PD arrays alone do not qualify."
+                    "CETF external ${confirmChochOrMss.type.label} confirmation has no preceding interaction with a qualifying ETF ${requiredZone.label} PD array. CETF-local PD arrays alone do not qualify."
                 }
             }
             conflicting += reason
@@ -691,23 +772,23 @@ object SmcDecisionEngine {
                 cetf = cetfSummary,
                 etfDealingRange = validEtfPd,
                 etfVerification = etfVerification,
-                candidatePdArray = disqualifiedAtConfirm?.pdArray ?: earlierTap?.pdArray ?: htfPdArrays.firstOrNull(),
+                candidatePdArray = disqualifiedBeforeConfirm?.pdArray ?: htfPdArrays.firstOrNull(),
                 decision = SignalDecision.WAIT,
-                summary = "Rejected: CETF ${confirmChochOrMss.type.label} confirmation candle did not occur inside a qualifying ${requiredZone.label} ETF PD array.",
+                summary = "Rejected: CETF external confirmation lacks a prior interaction with a qualifying ${requiredZone.label} ETF PD array.",
                 htfPdArrayInteraction = null,
                 confirmationEventType = confirmChochOrMss.type,
                 confirmationEventTimestampMs = confirmChochOrMss.timestampMs,
                 supporting = supporting,
                 conflicting = conflicting,
-                missing = listOf("CETF ${confirmChochOrMss.type.label} candle inside qualifying ${requiredZone.label} ETF PD array"),
+                missing = listOf("Prior CETF interaction with qualifying ${requiredZone.label} ETF PD array"),
                 rejectionReasons = listOf(reason)
             )
         }
 
         val tappedPd = htfInteraction.pdArray
         val pdZoneLabel = tappedPd.zoneClassification?.label ?: requiredZone.label
-        supporting += "CETF ${confirmChochOrMss.type.label} candle occurred inside ${tappedPd.sourceRole.code} (${tappedPd.timeframe}) ${tappedPd.type.label} [$pdZoneLabel · ${FormatUtils.formatPrice(tappedPd.lower, cleanSym)}–${FormatUtils.formatPrice(tappedPd.upper, cleanSym)}]."
-        supporting += "CETF (${config.entryTf.code}) confirmed closed-candle ${dtfBias.label} ${confirmChochOrMss.type.label} @ ${FormatUtils.formatPrice(confirmChochOrMss.levelPrice, cleanSym)}."
+        supporting += "CETF interacted with ${tappedPd.sourceRole.code} (${tappedPd.timeframe}) ${tappedPd.type.label} [$pdZoneLabel · ${FormatUtils.formatPrice(tappedPd.lower, cleanSym)}–${FormatUtils.formatPrice(tappedPd.upper, cleanSym)}] before confirmation."
+        supporting += "CETF (${config.entryTf.code}) subsequently confirmed closed-candle external ${dtfBias.label} ${confirmChochOrMss.type.label} @ ${FormatUtils.formatPrice(confirmChochOrMss.levelPrice, cleanSym)}."
 
         val decision = if (dtfBias == MarketBias.BULLISH) SignalDecision.BUY else SignalDecision.SELL
         val eventKey = SignalSafetyValidator.buildEventKey(cleanSym, config, confirmChochOrMss.type, confirmChochOrMss.timestampMs)
@@ -732,9 +813,9 @@ object SmcDecisionEngine {
         val safety = SignalSafetyValidator.validate(
             symbol = cleanSym,
             config = config,
-            dtfCandles = dtfCandles,
-            etfCandles = etfCandles,
-            cetfCandles = cetfCandles,
+            dtfCandles = normalizedDtfCandles,
+            etfCandles = normalizedEtfCandles,
+            cetfCandles = normalizedCetfCandles,
             decision = decision,
             dtfBias = dtfBias,
             etfBias = etfBias,
@@ -769,7 +850,7 @@ object SmcDecisionEngine {
 
         val explanation = if (safety.approved && validatedPlan != null) {
             "DTF (${config.directionTf.code}) ${dtfBias.label} → ETF (${config.middleTf.code}) ${etfBias.label} · $pdZoneLabel ${tappedPd.sourceRole.code} ${tappedPd.type.label} → " +
-                "CETF (${config.entryTf.code}) closed-candle ${confirmChochOrMss.type.label} inside PD array."
+                "CETF (${config.entryTf.code}) subsequent closed-candle external ${confirmChochOrMss.type.label} after PD-array interaction."
         } else {
             "Setup rejected: ${safety.rejectionReasons.firstOrNull() ?: "Failed safety check."}"
         }

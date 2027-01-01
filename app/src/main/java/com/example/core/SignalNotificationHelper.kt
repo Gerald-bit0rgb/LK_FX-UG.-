@@ -393,7 +393,7 @@ object SignalNotificationHelper {
 
         val pdZoneText = snapshot.htfPdArrayInteraction?.pdArray?.let { pd ->
             val zone = pd.zoneClassification?.label ?: if (plan.direction == SignalDecision.BUY) "Discount" else "Premium"
-            "${pd.sourceRole.shortLabel} ${pd.timeframe} ${pd.type.label} ($zone)"
+            "${pd.sourceRole.shortLabel} ${pd.timeframe} ${pd.type.label} $zone"
         }
         val title = "LK_FX — $sym $dirText CONFIRMED"
         val shortBody = "Entry $entry · SL $sl · TP1 $tp1 · TP2 $tp2 · ${pdZoneText ?: "${snapshot.dtf.timeframe}→${snapshot.etf.timeframe}→${snapshot.cetf.timeframe}"}"
@@ -401,14 +401,27 @@ object SignalNotificationHelper {
             appendLine("Pair: $sym · Direction: $dirText")
             appendLine("Entry: $entry | SL: $sl | TP1: $tp1 | TP2: $tp2")
             appendLine("Risk-to-Reward: $rr2")
-            appendLine("DTF Bias: ${snapshot.dtf.timeframe} (${snapshot.dtf.bias.label}) → ETF: ${snapshot.etf.timeframe} (${snapshot.etf.bias.label}) → CETF: ${snapshot.cetf.timeframe} (${snapshot.cetf.bias.label})")
+            appendLine("DTF: ${snapshot.dtf.timeframe} ${snapshot.dtf.bias.label} → ETF: ${snapshot.etf.timeframe} ${snapshot.etf.bias.label} → CETF: ${snapshot.cetf.timeframe}")
+            snapshot.etfDealingRange?.let { range ->
+                appendLine(
+                    "ETF external dealing range: H ${FormatUtils.formatPrice(range.swingHigh, sym)} · " +
+                        "L ${FormatUtils.formatPrice(range.swingLow, sym)} · EQ 50% ${FormatUtils.formatPrice(range.equilibrium, sym)}"
+                )
+            }
             snapshot.htfPdArrayInteraction?.let { inter ->
                 val zone = inter.pdArray.zoneClassification?.label ?: if (plan.direction == SignalDecision.BUY) "Discount" else "Premium"
-                val eqNote = snapshot.etfDealingRange?.let { " (ETF 50% EQ ${FormatUtils.formatPrice(it.equilibrium, sym)})" }.orEmpty()
-                appendLine("ETF Zone & PD Array: $zone · ${inter.pdArray.sourceRole.shortLabel} ${inter.pdArray.timeframe} ${inter.pdArray.type.label}$eqNote")
+                appendLine(
+                    "ETF PD array: ${inter.pdArray.type.label} $zone · " +
+                        "${FormatUtils.formatPrice(inter.pdArray.lower, sym)}–${FormatUtils.formatPrice(inter.pdArray.upper, sym)}"
+                )
+                appendLine("ETF-array interaction: ${TimeUtils.formatDateTime(inter.candleTimestampMs, tzId)}")
             }
             snapshot.confirmationEventType?.let { evType ->
-                appendLine("Confirmation: Closed-candle CETF ${evType.label} (${snapshot.decision.label}) inside PD array")
+                appendLine(
+                    "CETF confirmation: Closed-candle external ${evType.label} " +
+                        "(${snapshot.decision.label}) after ETF-array interaction · " +
+                        TimeUtils.formatDateTime(snapshot.confirmationEventTimestampMs ?: snapshot.generatedAtMs, tzId)
+                )
             }
             appendLine("Reasoning: ${snapshot.summaryExplanation.ifBlank { "DTF/ETF aligned HTF PD-array reaction with closed-candle CETF confirmation." }.take(280)}")
             append("Detected: $createdStr")
@@ -440,7 +453,7 @@ object SignalNotificationHelper {
             .setCategory(NotificationCompat.CATEGORY_EVENT)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setDefaults(NotificationCompat.DEFAULT_ALL)
-            .setOnlyAlertOnce(false)
+            .setOnlyAlertOnce(true)
             .setAutoCancel(true)
             .setContentIntent(pending)
             .build()

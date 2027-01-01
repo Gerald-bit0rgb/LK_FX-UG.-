@@ -858,7 +858,7 @@ private fun AuthenticatedTerminal(
                         tradingVm.updateSpreadGuard(cfg, marketState.selectedSymbol)
                         scope.launch { snackbarHostState.showSnackbar("Live quote & spread guard saved. Re-evaluating...") }
                     },
-                    onSmcConfigChange = { ext, intB, bm -> tradingVm.updateSmcConfig(ext, intB, bm) },
+                    onSmcConfigChange = { ext, bm -> tradingVm.updateSmcConfig(ext, bm) },
                     onNotificationsToggle = { tradingVm.updateNotificationsEnabled(it) },
                     onBackgroundMonitorToggle = { enabled ->
                         tradingVm.updateBackgroundMonitorEnabled(enabled)

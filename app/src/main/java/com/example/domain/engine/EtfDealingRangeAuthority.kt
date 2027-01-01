@@ -13,7 +13,11 @@ import com.example.data.model.PremiumDiscountRange
 import com.example.data.model.SignalDecision
 import com.example.data.model.SignalDiagnosticReport
 import com.example.data.model.SmcAnalysisResult
+import com.example.data.model.StructureEvent
 import com.example.data.model.StructureEventType
+import com.example.data.model.StructureTier
+import com.example.data.model.SwingPoint
+import com.example.data.model.SwingType
 import com.example.data.model.VerificationStatus
 import kotlin.math.abs
 
@@ -90,6 +94,137 @@ object EtfDealingRangeAuthority {
     fun calculateEquilibriumUnrounded(rangeHigh: Double, rangeLow: Double): Double =
         (rangeHigh + rangeLow) / 2.0
 
+    fun normalizeCandles(candles: List<Candle>): List<Candle> =
+        candles
+            .filter {
+                it.open.isFinite() && it.high.isFinite() && it.low.isFinite() && it.close.isFinite() &&
+                    it.open > 0.0 && it.low > 0.0 && it.high >= maxOf(it.open, it.close) &&
+                    it.low <= minOf(it.open, it.close) && it.close > 0.0 && it.openTimeMs > 0L
+            }
+            .groupBy { it.openTimeMs }
+            .map { (_, sameTimestamp) -> sameTimestamp.lastOrNull { it.closed } ?: sameTimestamp.last() }
+            .sortedBy { it.openTimeMs }
+
+    /**
+     * Selects the confirmed external swing pair for the most recent structural leg.
+     * Event-backed legs select their origin from pivots bounded by the broken swing and break,
+     * then select a confirmed endpoint on the active leg. Missing structural evidence returns null.
+     */
+    fun calculateActiveStructuralRange(
+        closedEtfCandles: List<Candle>,
+        externalSwings: List<SwingPoint>,
+        externalEvents: List<StructureEvent>,
+        currentPrice: Double,
+        bias: MarketBias,
+        timeframe: String
+    ): PremiumDiscountRange? {
+        if (closedEtfCandles.isEmpty() || bias !in setOf(MarketBias.BULLISH, MarketBias.BEARISH)) return null
+        val swings = externalSwings.filter {
+            it.confirmed &&
+                it.tier == StructureTier.EXTERNAL &&
+                it.timeframe.equals(timeframe, ignoreCase = true) &&
+                it.index in closedEtfCandles.indices &&
+                it.timestampMs == closedEtfCandles[it.index].openTimeMs
+        }
+        val highs = swings.filter { it.type == SwingType.HIGH }
+        val lows = swings.filter { it.type == SwingType.LOW }
+        if (highs.isEmpty() || lows.isEmpty()) return null
+
+        val latestEvent = externalEvents
+            .filter {
+                it.tier == StructureTier.EXTERNAL &&
+                    it.timeframe.equals(timeframe, ignoreCase = true)
+            }
+            .sortedWith(compareBy({ it.breakCandleIndex }, { it.timestampMs }))
+            .lastOrNull()
+        if (latestEvent != null &&
+            (latestEvent.breakCandleIndex !in closedEtfCandles.indices ||
+                latestEvent.brokenSwingIndex !in closedEtfCandles.indices)
+        ) return null
+
+        val (origin, endpoint) = when (bias) {
+            MarketBias.BULLISH -> {
+                val originLow = if (latestEvent != null) {
+                    if (latestEvent.direction != bias || latestEvent.brokenSwingIndex < 0) return null
+                    lows.filter {
+                        it.index > latestEvent.brokenSwingIndex &&
+                            it.index <= latestEvent.breakCandleIndex
+                    }.minByOrNull { it.price } ?: return null
+                } else {
+                    val latestHigh = highs.lastOrNull() ?: return null
+                    val priorHigh = highs.lastOrNull { it.index < latestHigh.index }
+                    lows.filter {
+                        it.index < latestHigh.index && (priorHigh == null || it.index > priorHigh.index)
+                    }.minByOrNull { it.price } ?: return null
+                }
+                val endpointHigh = if (latestEvent != null) {
+                    highs.filter { it.index >= latestEvent.breakCandleIndex }
+                        .maxByOrNull { it.price } ?: return null
+                } else {
+                    latestHighAfter(originLow, highs) ?: return null
+                }
+                originLow to endpointHigh
+            }
+            MarketBias.BEARISH -> {
+                val originHigh = if (latestEvent != null) {
+                    if (latestEvent.direction != bias || latestEvent.brokenSwingIndex < 0) return null
+                    highs.filter {
+                        it.index > latestEvent.brokenSwingIndex &&
+                            it.index < latestEvent.breakCandleIndex
+                    }.maxByOrNull { it.price } ?: return null
+                } else {
+                    val latestLow = lows.lastOrNull() ?: return null
+                    val priorLow = lows.lastOrNull { it.index < latestLow.index }
+                    highs.filter {
+                        it.index < latestLow.index && (priorLow == null || it.index > priorLow.index)
+                    }.maxByOrNull { it.price } ?: return null
+                }
+                val endpointLow = if (latestEvent != null) {
+                    lows.filter { it.index > originHigh.index }
+                        .minByOrNull { it.price } ?: return null
+                } else {
+                    latestLowAfter(originHigh, lows) ?: return null
+                }
+                originHigh to endpointLow
+            }
+            else -> return null
+        }
+
+        val high = if (bias == MarketBias.BULLISH) endpoint else origin
+        val low = if (bias == MarketBias.BULLISH) origin else endpoint
+        if (high.index <= low.index || high.price <= low.price) return null
+        val invalidated = when (bias) {
+            MarketBias.BULLISH -> ((low.index + 1) until closedEtfCandles.size).any {
+                closedEtfCandles[it].close < low.price - 1e-9
+            }
+            MarketBias.BEARISH -> ((high.index + 1) until closedEtfCandles.size).any {
+                closedEtfCandles[it].close > high.price + 1e-9
+            }
+            else -> true
+        }
+        return PremiumDiscountRange(
+            swingHigh = high.price,
+            swingLow = low.price,
+            highTimeMs = high.timestampMs,
+            lowTimeMs = low.timestampMs,
+            currentPrice = currentPrice,
+            tier = StructureTier.EXTERNAL,
+            swingHighIndex = high.index,
+            swingLowIndex = low.index,
+            highConfirmed = high.confirmed,
+            lowConfirmed = low.confirmed,
+            timeframe = timeframe,
+            biasContext = bias,
+            invalidated = invalidated
+        )
+    }
+
+    private fun latestHighAfter(origin: SwingPoint, highs: List<SwingPoint>): SwingPoint? =
+        highs.lastOrNull { it.index > origin.index }
+
+    private fun latestLowAfter(origin: SwingPoint, lows: List<SwingPoint>): SwingPoint? =
+        lows.lastOrNull { it.index > origin.index }
+
     fun eqToleranceFor(symbol: String, referencePrice: Double): Double {
         val ref = abs(referencePrice).coerceAtLeast(1e-6)
         val minTick = SignalSafetyValidator.estimateMinTick(symbol, ref)
@@ -127,10 +262,14 @@ object EtfDealingRangeAuthority {
 
         val failures = mutableListOf<String>()
 
+        if (!etfSmc.symbol.trim().equals(cleanSym, ignoreCase = true)) {
+            failures += "Symbol mismatch: expected ETF $cleanSym, got ${etfSmc.symbol}."
+        }
+
         // 1. No mixing of DTF / ETF / CETF timeframes or candle series
-        val smcTfMatches = etfSmc.timeframe.isBlank() || expectedTf.isBlank() ||
+        val smcTfMatches = expectedTf.isNotBlank() &&
             etfSmc.timeframe.equals(expectedTf, ignoreCase = true)
-        val rangeTfMatches = range.timeframe.isBlank() || expectedTf.isBlank() ||
+        val rangeTfMatches = expectedTf.isNotBlank() &&
             range.timeframe.equals(expectedTf, ignoreCase = true)
         val timeframeMatchValid = smcTfMatches && rangeTfMatches
         if (!timeframeMatchValid) {
@@ -167,6 +306,7 @@ object EtfDealingRangeAuthority {
         var chronologyOk = true
         var activeLegOk = true
         var invalidatedNow = range.invalidated
+        val closedEtf = normalizeCandles(etfCandles).filter { it.closed }
 
         if (hasIndexedSwings) {
             if (range.swingHighIndex < 0 || range.swingLowIndex < 0 || range.swingHighIndex == range.swingLowIndex) {
@@ -197,8 +337,34 @@ object EtfDealingRangeAuthority {
                 }
             }
 
+            val sourceHighExists = etfSmc.externalSwings.any {
+                it.type == SwingType.HIGH &&
+                    it.tier == StructureTier.EXTERNAL &&
+                    it.confirmed &&
+                    it.index == range.swingHighIndex &&
+                    it.timestampMs == range.highTimeMs &&
+                    abs(it.price - range.swingHigh) <= tol &&
+                    it.timeframe.equals(expectedTf, ignoreCase = true)
+            }
+            val sourceLowExists = etfSmc.externalSwings.any {
+                it.type == SwingType.LOW &&
+                    it.tier == StructureTier.EXTERNAL &&
+                    it.confirmed &&
+                    it.index == range.swingLowIndex &&
+                    it.timestampMs == range.lowTimeMs &&
+                    abs(it.price - range.swingLow) <= tol &&
+                    it.timeframe.equals(expectedTf, ignoreCase = true)
+            }
+            if (!sourceHighExists || !sourceLowExists) {
+                activeLegOk = false
+                failures += "ETF dealing range swing index, price, time, or confirmation is not grounded in confirmed ETF external swings."
+            }
+
             // Ground against actual ETF closed candles when supplied
-            val closedEtf = etfCandles.filter { it.closed }
+            if (etfCandles.isNotEmpty() && closedEtf.isEmpty()) {
+                activeLegOk = false
+                failures += "ETF dealing range cannot be verified without closed ETF candles."
+            }
             if (closedEtf.isNotEmpty() && range.swingHighIndex >= 0 && range.swingLowIndex >= 0) {
                 if (range.swingHighIndex !in closedEtf.indices || range.swingLowIndex !in closedEtf.indices) {
                     activeLegOk = false
@@ -222,6 +388,28 @@ object EtfDealingRangeAuthority {
                     if (range.lowTimeMs > 0L && range.lowTimeMs != loCandle.openTimeMs) {
                         activeLegOk = false
                         failures += "ETF swing low timestamp (${range.lowTimeMs}) does not match ETF candle[${range.swingLowIndex}].openTimeMs (${loCandle.openTimeMs})."
+                    }
+                    if (closedEtf.isNotEmpty()) {
+                        val expectedRange = calculateActiveStructuralRange(
+                            closedEtfCandles = closedEtf,
+                            externalSwings = etfSmc.externalSwings,
+                            externalEvents = etfSmc.structureEvents,
+                            currentPrice = etfSmc.currentPrice,
+                            bias = expectedBias,
+                            timeframe = expectedTf
+                        )
+                        val swingSelectionMatches = expectedRange != null &&
+                            expectedRange.swingHighIndex == range.swingHighIndex &&
+                            expectedRange.swingLowIndex == range.swingLowIndex &&
+                            abs(expectedRange.swingHigh - range.swingHigh) <= candleTol &&
+                            abs(expectedRange.swingLow - range.swingLow) <= candleTol &&
+                            expectedRange.highTimeMs == range.highTimeMs &&
+                            expectedRange.lowTimeMs == range.lowTimeMs &&
+                            expectedRange.biasContext == range.biasContext
+                        if (!swingSelectionMatches) {
+                            activeLegOk = false
+                            failures += "ETF range swing selection does not match the latest confirmed external structural leg."
+                        }
                     }
                     // Check invalidation of the active structural leg after origin/peak
                     if (expectedBias == MarketBias.BULLISH) {
@@ -267,13 +455,19 @@ object EtfDealingRangeAuthority {
         val dispEq = displayedEqOverride ?: displayedRange.equilibrium
         val eqDiff = if (calcEq.isFinite() && dispEq.isFinite()) abs(dispEq - calcEq) else Double.NaN
 
-        val displayedTfOk = displayedRange.timeframe.isBlank() || expectedTf.isBlank() ||
+        val displayedTfOk = expectedTf.isNotBlank() &&
             displayedRange.timeframe.equals(expectedTf, ignoreCase = true)
         val rangeMatchesChart = boundsValid &&
             displayedTfOk &&
             displayedRange.isValidBounds &&
             abs(dispHigh - range.swingHigh) <= tol &&
             abs(dispLow - range.swingLow) <= tol &&
+            displayedRange.swingHighIndex == range.swingHighIndex &&
+            displayedRange.swingLowIndex == range.swingLowIndex &&
+            displayedRange.highTimeMs == range.highTimeMs &&
+            displayedRange.lowTimeMs == range.lowTimeMs &&
+            displayedRange.highConfirmed &&
+            displayedRange.lowConfirmed &&
             !displayedRange.invalidated
 
         if (!rangeMatchesChart) {
@@ -351,14 +545,23 @@ object EtfDealingRangeAuthority {
     ): PdArrayZoneClass? {
         if (!report.isVerified) return null
         val eq = report.calculatedEq50 ?: return null
-        if (!lower.isFinite() || !upper.isFinite() || lower <= 0.0 || upper <= 0.0) return null
-        val lo = minOf(lower, upper)
-        val hi = maxOf(lower, upper)
-        val tol = report.eqTolerance.coerceAtLeast(1e-10)
+        return classifyPdArrayBounds(lower, upper, eq, report.eqTolerance)
+    }
+
+    fun classifyPdArrayBounds(
+        lower: Double,
+        upper: Double,
+        equilibrium: Double,
+        tolerance: Double
+    ): PdArrayZoneClass? {
+        if (!lower.isFinite() || !upper.isFinite() || lower <= 0.0 ||
+            upper <= lower || !equilibrium.isFinite()
+        ) return null
+        val tol = tolerance.coerceAtLeast(1e-10)
         return when {
-            hi < eq - tol -> PdArrayZoneClass.DISCOUNT
-            lo > eq + tol -> PdArrayZoneClass.PREMIUM
-            lo < eq - tol && hi > eq + tol -> PdArrayZoneClass.CROSSING_EQUILIBRIUM
+            upper < equilibrium - tol -> PdArrayZoneClass.DISCOUNT
+            lower > equilibrium + tol -> PdArrayZoneClass.PREMIUM
+            lower < equilibrium - tol && upper > equilibrium + tol -> PdArrayZoneClass.CROSSING_EQUILIBRIUM
             else -> PdArrayZoneClass.EQUILIBRIUM
         }
     }
@@ -376,10 +579,10 @@ object EtfDealingRangeAuthority {
         if (!report.isVerified) return false
         val rangeLow = report.calculatedRangeLow ?: return false
         val rangeHigh = report.calculatedRangeHigh ?: return false
-        if (!lower.isFinite() || !upper.isFinite() || lower <= 0.0 || upper <= 0.0) return false
+        if (!lower.isFinite() || !upper.isFinite() || lower <= 0.0 || upper <= lower) return false
         if (!rangeLow.isFinite() || !rangeHigh.isFinite() || rangeHigh <= rangeLow) return false
-        val lo = minOf(lower, upper)
-        val hi = maxOf(lower, upper)
+        val lo = lower
+        val hi = upper
         val tol = report.eqTolerance.coerceAtLeast(1e-10)
         return lo >= rangeLow - tol && hi <= rangeHigh + tol
     }
@@ -461,6 +664,16 @@ object EtfDealingRangeAuthority {
             }
             val cetfTs = confirmationEventTimestampMs?.let { TimeUtils.formatDateTime(it) } ?: "N/A"
             appendLine("CETF Confirmation: ${confirmationEventType?.label ?: "None"} ($cetfTs) | Inside Qualifying Array=$interactedInside")
+            if (interaction != null) {
+                appendLine(
+                    "Confirmation Candle: idx=${interaction.candleIndex}, ${TimeUtils.formatDateTime(interaction.candleTimestampMs)}, " +
+                        "low=${FormatUtils.formatPrice(interaction.candleLow, cleanSym)}, " +
+                        "high=${FormatUtils.formatPrice(interaction.candleHigh, cleanSym)}, " +
+                        "close=${FormatUtils.formatPrice(interaction.candleClose, cleanSym)}"
+                )
+            } else {
+                appendLine("Confirmation Candle Interaction: not established")
+            }
             if (failureReasons.isNotEmpty()) {
                 append("Rejections: ${failureReasons.joinToString(" | ")}")
             } else {

@@ -99,7 +99,7 @@ fun MoreToolsHubScreen(
     onUpdateMtfConfig: (MtfConfig) -> Unit = {},
     onRiskDefaultsChange: (Double, Double, Double) -> Unit = { _, _, _ -> },
     onUpdateSpreadGuard: (SpreadGuardConfig) -> Unit = {},
-    onSmcConfigChange: (Int, Int, BreakMethod) -> Unit,
+    onSmcConfigChange: (Int, BreakMethod) -> Unit,
     onNotificationsToggle: (Boolean) -> Unit,
     onBackgroundMonitorToggle: (Boolean) -> Unit = {},
     onSignOut: () -> Unit,

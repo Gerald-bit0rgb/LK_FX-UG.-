@@ -1508,15 +1508,13 @@ class TradingViewModel(
         viewModelScope.launch { preferencesStore.updateOverlays(overlays) }
     }
 
-    fun updateSmcConfig(extBars: Int, intBars: Int, method: BreakMethod) {
-        lastSmcConfig = SmcConfig(
+    fun updateSmcConfig(extBars: Int, method: BreakMethod) {
+        lastSmcConfig = lastSmcConfig.copy(
             externalLeftBars = extBars,
             externalRightBars = extBars,
-            internalLeftBars = intBars,
-            internalRightBars = intBars,
             breakMethod = method
         )
-        viewModelScope.launch { preferencesStore.updateSmcConfig(extBars, intBars, method) }
+        viewModelScope.launch { preferencesStore.updateSmcConfig(extBars, method) }
         val candles = _state.value.candles
         val dirCandles = _state.value.directionCandles
         val sym = _state.value.selectedSymbol

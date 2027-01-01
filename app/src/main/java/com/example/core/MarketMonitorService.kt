@@ -86,7 +86,7 @@ class MarketMonitorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null || intent.action == ACTION_STOP) {
+        if (intent?.action == ACTION_STOP) {
             _isRunning.value = false
             stopSelf()
             return START_NOT_STICKY
@@ -123,7 +123,7 @@ class MarketMonitorService : Service() {
 
         _isRunning.value = true
         startMonitoringLoop()
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onTimeout(startId: Int) {
@@ -293,6 +293,19 @@ class MarketMonitorService : Service() {
                     // 3. Deterministic 3-TF SMC Watchlist Evaluation
                     val userScopeId = activeUid ?: "guest"
                     val signalStore = SignalStore(applicationContext, userScopeId)
+                    for (pendingSignal in signalStore.loadPendingSignalNotifications(now)) {
+                        val posted = SignalNotificationHelper.notifySmcTradeSignal(
+                            context = applicationContext,
+                            snapshot = pendingSignal,
+                            tzId = latestPrefs.timezoneId
+                        )
+                        signalStore.recordNotificationOutcome(
+                            pendingSignal.eventKey,
+                            posted,
+                            if (posted) null else "Notification blocked or channel muted"
+                        )
+                        if (posted) signalStore.markSignalNotificationSent(pendingSignal.eventKey)
+                    }
 
                     // 3a. Evaluate lifecycle transitions for existing approved signals
                     for (snap in signalStore.loadHistory()) {
