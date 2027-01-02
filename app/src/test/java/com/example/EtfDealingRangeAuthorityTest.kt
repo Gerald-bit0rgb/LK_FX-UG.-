@@ -483,7 +483,7 @@ class EtfDealingRangeAuthorityTest {
 
         assertTrue(bounds.low < range.swingLow)
         assertTrue(bounds.high > range.swingHigh)
-        assertTrue(geometry.valid, geometry.detail)
+        assertTrue(geometry.detail, geometry.valid)
         assertTrue(geometry.highY > 10f)
         assertTrue(geometry.lowY < 510f)
     }

@@ -740,12 +740,7 @@ fun InteractiveCandlestickChart(
                         val x = timeToX(sw.timestampMs)
                         val y = priceToY(sw.price)
                         if (x in 0f..chartW && y in topPad..(topPad + chartH)) {
-                            val lbl = if (overlays.showStructure) {
-                                sw.label?.let { "External ${it.short}" }
-                                    ?: if (sw.type == SwingType.HIGH) "External High" else "External Low"
-                            } else {
-                                if (sw.type == SwingType.HIGH) "External High" else "External Low"
-                            }
+                            val lbl = sw.label?.short ?: if (sw.type == SwingType.HIGH) "H" else "L"
                             val col = if (sw.type == SwingType.HIGH) BullishGreen else BearishRed
                             drawCircle(col, radius = if (overlays.showSwings) 4.5f else 3.5f, center = Offset(x, y))
                             labelPaint.color = col.toArgb()
@@ -821,7 +816,7 @@ fun InteractiveCandlestickChart(
                                 StructureEventType.CHOCH -> "CHoCH"
                                 StructureEventType.MSS -> "MSS"
                             }
-                            val tag = "External $direction $eventName"
+                            val tag = "$direction $eventName"
 
                             drawLine(
                                 color = col.copy(alpha = 0.95f),
