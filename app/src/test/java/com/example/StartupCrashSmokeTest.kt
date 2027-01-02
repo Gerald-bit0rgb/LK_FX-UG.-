@@ -13,6 +13,7 @@ import com.example.ui.viewmodel.TradingViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -56,8 +57,8 @@ class StartupCrashSmokeTest {
 
         val nullController = Robolectric.buildService(MarketMonitorService::class.java, null)
         val nullSvc = nullController.create().get()
-        assertEquals(Service.START_NOT_STICKY, nullSvc.onStartCommand(null, 0, 1))
-        assertFalse(MarketMonitorService.isRunning.value)
+        assertEquals(Service.START_STICKY, nullSvc.onStartCommand(null, 0, 1))
+        assertTrue(MarketMonitorService.isRunning.value)
         nullController.destroy()
 
         val controller = Robolectric.buildService(
@@ -66,7 +67,7 @@ class StartupCrashSmokeTest {
         )
         val svc = controller.create().get()
         assertEquals(
-            Service.START_NOT_STICKY,
+            Service.START_STICKY,
             svc.onStartCommand(
                 Intent(ctx, MarketMonitorService::class.java).apply { action = MarketMonitorService.ACTION_START },
                 0,
