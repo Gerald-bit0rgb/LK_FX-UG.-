@@ -154,7 +154,7 @@ fun onGoogleSignInClicked(
             if (isConfigError) {
                 onAuthError("Sign-In config mismatch ($msg). Register this APK's SHA-1 in Firebase Console.$shaPart")
             } else {
-                onAuthError("Sign-In was cancelled or rejected after account selection. If you tapped your account and nothing happened, this APK's signing SHA-1 is not registered in Firebase.$shaPart")
+                onAuthError("Google Sign-In did not complete. If you selected an account and returned here, verify that Google is enabled for this Firebase project and that this app's package name and signing SHA-1 are registered in Firebase Console.$shaPart")
                 onAuthCancelled()
             }
         } catch (e: CancellationException) {

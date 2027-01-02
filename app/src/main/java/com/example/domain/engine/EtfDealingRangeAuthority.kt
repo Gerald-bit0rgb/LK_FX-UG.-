@@ -28,6 +28,28 @@ import kotlin.math.abs
  */
 object ChartCoordinateMath {
 
+    data class PriceBounds(val low: Double, val high: Double)
+
+    fun calculateVisiblePriceBounds(
+        candleLow: Double,
+        candleHigh: Double,
+        dealingRange: PremiumDiscountRange?,
+        includeDealingRange: Boolean
+    ): PriceBounds {
+        val visibleLow = if (includeDealingRange && dealingRange?.isValidBounds == true) {
+            minOf(candleLow, dealingRange.swingLow)
+        } else {
+            candleLow
+        }
+        val visibleHigh = if (includeDealingRange && dealingRange?.isValidBounds == true) {
+            maxOf(candleHigh, dealingRange.swingHigh)
+        } else {
+            candleHigh
+        }
+        val padding = ((visibleHigh - visibleLow) * 0.08).coerceAtLeast(visibleHigh * 0.0005)
+        return PriceBounds(low = visibleLow - padding, high = visibleHigh + padding)
+    }
+
     fun priceToY(
         price: Double,
         chartLo: Double,
