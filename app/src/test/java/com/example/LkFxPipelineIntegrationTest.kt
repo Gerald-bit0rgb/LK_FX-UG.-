@@ -175,7 +175,7 @@ class LkFxPipelineIntegrationTest {
         cetfConfirmClose: Double = 1.08620,
         cetfClosed: Boolean = true,
         recentKeys: Set<String> = emptySet(),
-        overrideEventTs: Long? = null
+        confirmationIndex: Int = 34
     ) = run {
         // ETF M15 dealing range: Swing Low 1.08000 (idx 10) -> Swing High 1.10000 (idx 22), EQ = 1.09000
         val etfCandles = buildClosedSeries(
@@ -189,14 +189,14 @@ class LkFxPipelineIntegrationTest {
         )
         val dtfCandles = buildClosedSeries(count = 35, stepMs = 4 * 60 * 60_000L, basePrice = 1.08600)
         val cetfCandles = buildClosedSeries(
-            count = 35,
+            count = 36,
             stepMs = 60_000L,
             basePrice = 1.08580,
-            highFn = { i -> if (i == 34) cetfConfirmHigh else 1.08660 },
-            lowFn = { i -> if (i == 34) cetfConfirmLow else 1.08500 },
-            openFn = { if (it == 34) 1.08530 else 1.08560 },
-            closeFn = { if (it == 34) cetfConfirmClose else 1.08580 },
-            closedFn = { i -> if (i == 34) cetfClosed else true }
+            highFn = { i -> if (i == confirmationIndex) cetfConfirmHigh else 1.08660 },
+            lowFn = { i -> if (i == confirmationIndex) cetfConfirmLow else 1.08500 },
+            openFn = { if (it == confirmationIndex) 1.08530 else 1.08560 },
+            closeFn = { if (it == confirmationIndex) cetfConfirmClose else 1.08580 },
+            closedFn = { i -> if (i == confirmationIndex) cetfClosed else true }
         )
         val etfRange = PremiumDiscountRange(
             swingHigh = 1.10000,
@@ -225,7 +225,7 @@ class LkFxPipelineIntegrationTest {
             relatedBreakLabel = "Bullish BOS",
             mitigation = etfObMitigation
         )
-        val evTs = overrideEventTs ?: cetfCandles[34].openTimeMs
+        val evTs = cetfCandles[confirmationIndex].openTimeMs
         val cetfEvent = StructureEvent(
             id = "CETF_EV_BUY",
             type = cetfEventType,
@@ -233,7 +233,7 @@ class LkFxPipelineIntegrationTest {
             tier = StructureTier.EXTERNAL,
             levelPrice = 1.08590,
             breakPrice = cetfConfirmClose,
-            breakCandleIndex = 34,
+            breakCandleIndex = confirmationIndex,
             brokenSwingIndex = 30,
             timestampMs = evTs,
             timeframe = "M1",
@@ -259,7 +259,7 @@ class LkFxPipelineIntegrationTest {
             cetfCandles = cetfCandles,
             dtfSmc = buildSmc("H4", MarketBias.BULLISH, currentPrice = cetfConfirmClose),
             etfSmc = buildSmc("M15", MarketBias.BULLISH, range = etfRange, obs = listOf(etfOb), currentPrice = cetfConfirmClose),
-            cetfSmc = buildSmc("M1", cetfEventDir, events = listOf(cetfEvent), currentPrice = cetfConfirmClose),
+            cetfSmc = buildSmc("M1", cetfEventDir, events = listOf(cetfEvent), currentPrice = cetfConfirmClose, lastClosedIdx = confirmationIndex),
             quote = quote,
             recentApprovedEventKeys = recentKeys,
             nowMs = baseNowMs,
@@ -471,7 +471,7 @@ class LkFxPipelineIntegrationTest {
         // Distinct newer event timestamp -> approved
         val nextEvent = buildBuyFixture(
             recentKeys = setOf(first.eventKey),
-            overrideEventTs = (first.confirmationEventTimestampMs ?: baseNowMs) + 60_000L
+            confirmationIndex = 35
         )
         assertTrue("Expected distinct new confirmation event to be approved", nextEvent.isApprovedSignal)
     }
@@ -593,8 +593,8 @@ class LkFxPipelineIntegrationTest {
         val pd = requireNotNull(result.premiumDiscount)
         assertEquals(28.00, pd.swingLow, 1e-6)
         assertEquals(32.55, pd.swingHigh, 1e-6)
-        assertTrue(result.strongWeakLevels.any { it.label == "Strong Low" })
-        assertTrue(result.strongWeakLevels.any { it.label == "Weak High" })
+        assertTrue(result.strongWeakLevels.any { it.label == "External Strong Low" })
+        assertTrue(result.strongWeakLevels.any { it.label == "External Weak High" })
         assertNull(
             EtfDealingRangeAuthority.verifyEtfDealingRange(
                 "XAGUSD", "H1", MarketBias.BULLISH, result, candles

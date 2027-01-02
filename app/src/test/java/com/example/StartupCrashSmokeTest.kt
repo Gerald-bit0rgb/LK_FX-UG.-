@@ -67,7 +67,7 @@ class StartupCrashSmokeTest {
         )
         val svc = controller.create().get()
         assertEquals(
-            Service.START_NOT_STICKY,
+            Service.START_STICKY,
             svc.onStartCommand(
                 Intent(ctx, MarketMonitorService::class.java).apply { action = MarketMonitorService.ACTION_START },
                 0,
