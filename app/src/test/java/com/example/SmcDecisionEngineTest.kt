@@ -235,11 +235,11 @@ class SmcDecisionEngineTest {
     fun `approves valid BUY signal with bullish DTF, bullish ETF, Discount PD array, and CETF CHoCH inside array`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
-        // Confirmation candle index 33 dips into Discount OB [1.07850..1.08050] (low=1.07960) and closes bullish at 1.08090
+        // Bar 32 taps the Discount OB; bar 33 confirms bullish CHoCH after the interaction.
         val cetfCandles = buildClosedCandles(
             35,
             basePrice = 1.08080,
-            lowOverride = { if (it == 33) 1.07960 else null },
+            lowOverride = { if (it == 32 || it == 33) 1.07960 else null },
             highOverride = { if (it == 33) 1.08120 else null },
             closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
@@ -269,7 +269,7 @@ class SmcDecisionEngineTest {
         assertEquals(StructureEventType.CHOCH, snap.confirmationEventType)
         assertNotNull(snap.etfDealingRange)
         assertNotNull(snap.htfPdArrayInteraction)
-        assertEquals(33, snap.htfPdArrayInteraction!!.candleIndex)
+        assertEquals(32, snap.htfPdArrayInteraction!!.candleIndex)
         assertEquals(PdArrayZoneClass.DISCOUNT, snap.htfPdArrayInteraction.pdArray.zoneClassification)
         assertNotNull(snap.signalPlan)
         val plan = snap.signalPlan!!
@@ -281,12 +281,12 @@ class SmcDecisionEngineTest {
     fun `approves valid SELL signal with bearish DTF, bearish ETF, Premium PD array, and CETF MSS inside array`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
-        // Confirmation candle 33 wicks inside Bearish Premium OB [1.08150..1.08350] (high=1.08220) and closes bearish at 1.08080
+        // Bar 32 taps the Bearish Premium OB; bar 33 confirms bearish MSS afterward.
         val cetfCandles = buildClosedCandles(
             35,
             basePrice = 1.08120,
-            highOverride = { if (it == 33) 1.08220 else null },
-            lowOverride = { if (it == 33) 1.08050 else null },
+            highOverride = { if (it == 32) 1.08170 else if (it == 33) 1.08220 else null },
+            lowOverride = { if (it == 32) 1.08130 else if (it == 33) 1.08050 else null },
             closeOverride = { if (it == 33) 1.08080 else 1.08110 }
         )
 
@@ -441,7 +441,7 @@ class SmcDecisionEngineTest {
         val cetfCandles = buildClosedCandles(
             35,
             basePrice = 1.08080,
-            lowOverride = { if (it == 33) 1.07960 else null },
+            lowOverride = { if (it == 32 || it == 33) 1.07960 else null },
             closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
 
@@ -741,7 +741,7 @@ class SmcDecisionEngineTest {
             35,
             basePrice = 1.08080,
             endTimeMs = baseNowMs - 6 * 3_600_000L, // 6h old on M15 -> stale!
-            lowOverride = { if (it == 33) 1.07960 else null },
+            lowOverride = { if (it == 32 || it == 33) 1.07960 else null },
             closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
 
@@ -763,7 +763,7 @@ class SmcDecisionEngineTest {
         val freshCetf = buildClosedCandles(
             35,
             basePrice = 1.08080,
-            lowOverride = { if (it == 33) 1.07960 else null },
+            lowOverride = { if (it == 32 || it == 33) 1.07960 else null },
             closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
         val wideSpreadSnap = SmcDecisionEngine.evaluateAnalyzed(
@@ -799,7 +799,7 @@ class SmcDecisionEngineTest {
         val cetfCandles = buildClosedCandles(
             35,
             basePrice = 1.08080,
-            lowOverride = { if (it == 33) 1.07960 else null },
+            lowOverride = { if (it == 32 || it == 33) 1.07960 else null },
             closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
         val evTs = cetfCandles[33].closeTimeMs
@@ -828,7 +828,7 @@ class SmcDecisionEngineTest {
         val cetfCandles = buildClosedCandles(
             35,
             basePrice = 1.08080,
-            lowOverride = { if (it == 33) 1.07960 else null },
+            lowOverride = { if (it == 32 || it == 33) 1.07960 else null },
             closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
         val base = SmcDecisionEngine.evaluateAnalyzed(
@@ -961,7 +961,7 @@ class SmcDecisionEngineTest {
         val cetfCandles = buildClosedCandles(
             35,
             basePrice = 1.08080,
-            lowOverride = { if (it == 33) 1.07960 else null },
+            lowOverride = { if (it == 32 || it == 33) 1.07960 else null },
             closeOverride = { if (it == 33) 1.08090 else 1.08085 }
         )
         val snap = SmcDecisionEngine.evaluateAnalyzed(
@@ -996,8 +996,8 @@ class SmcDecisionEngineTest {
     fun `editable SpreadGuardConfig controls spread threshold, custom spread override, and advisory mode`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
-        // Bar 33 (confirmation bar) overlaps Bearish Premium OB [1.08060..1.08140] (with etfRange eq=1.08000)
-        val sgEtfRange = defaultEtfRange.copy(swingHigh = 1.08500, swingLow = 1.07500) // eq = 1.08000
+        // Bar 32 taps Bearish Premium OB [1.08060..1.08140]; bar 33 is the later confirmation.
+        val sgEtfRange = defaultEtfRange.copy(swingHigh = 1.08500, swingLow = 1.07500, timeframe = "H1") // eq = 1.08000
         val cetfCandles = buildClosedCandles(
             35,
             basePrice = 1.08070,
@@ -1012,12 +1012,12 @@ class SmcDecisionEngineTest {
             obs = listOf(makeHtfBearOb("H1").copy(lower = 1.08060, upper = 1.08140)),
             premiumDiscount = sgEtfRange
         )
-        val interaction33 = SmcDecisionEngine.findHtfPdArrayInteraction(
+        val interaction32 = SmcDecisionEngine.findHtfPdArrayInteraction(
             SmcDecisionEngine.extractHtfPdArrays(MarketBias.BEARISH, dtfSmc, etfSmc),
             cetfCandles,
-            33
+            32
         )
-        assertNotNull(interaction33)
+        assertNotNull(interaction32)
         val quote15 = liveQuote(symbol = "EURUSD", price = 1.08093, spread = 0.00015)
 
         // With a tight risk (~0.00034), a 0.00015 spread is ~44% of risk:
@@ -1032,7 +1032,7 @@ class SmcDecisionEngineTest {
             dtfBias = MarketBias.BEARISH,
             etfBias = MarketBias.BEARISH,
             cetfBias = MarketBias.BEARISH,
-            htfPdInteraction = interaction33,
+            htfPdInteraction = interaction32,
             confirmationEventType = StructureEventType.CHOCH,
             confirmationCandleClosed = true,
             entryLow = 1.08080,
@@ -1062,7 +1062,7 @@ class SmcDecisionEngineTest {
             dtfBias = MarketBias.BEARISH,
             etfBias = MarketBias.BEARISH,
             cetfBias = MarketBias.BEARISH,
-            htfPdInteraction = interaction33,
+            htfPdInteraction = interaction32,
             confirmationEventType = StructureEventType.CHOCH,
             confirmationCandleClosed = true,
             entryLow = 1.08080,
@@ -1091,7 +1091,7 @@ class SmcDecisionEngineTest {
             dtfBias = MarketBias.BEARISH,
             etfBias = MarketBias.BEARISH,
             cetfBias = MarketBias.BEARISH,
-            htfPdInteraction = interaction33,
+            htfPdInteraction = interaction32,
             confirmationEventType = StructureEventType.CHOCH,
             confirmationCandleClosed = true,
             entryLow = 1.08080,
@@ -1125,7 +1125,7 @@ class SmcDecisionEngineTest {
             dtfBias = MarketBias.BEARISH,
             etfBias = MarketBias.BEARISH,
             cetfBias = MarketBias.BEARISH,
-            htfPdInteraction = interaction33,
+            htfPdInteraction = interaction32,
             confirmationEventType = StructureEventType.CHOCH,
             confirmationCandleClosed = true,
             entryLow = 1.08080,
@@ -1156,7 +1156,7 @@ class SmcDecisionEngineTest {
             dtfBias = MarketBias.BEARISH,
             etfBias = MarketBias.BEARISH,
             cetfBias = MarketBias.BEARISH,
-            htfPdInteraction = interaction33,
+            htfPdInteraction = interaction32,
             confirmationEventType = StructureEventType.CHOCH,
             confirmationCandleClosed = true,
             entryLow = 1.08080,
@@ -1268,16 +1268,16 @@ class SmcDecisionEngineTest {
     }
 
     @Test
-    fun `SELL setup with CETF confirmation inside ETF Premium OB is rejected if live price is in ETF Discount`() {
+    fun `SELL setup allows later confirmation after Premium OB tap even if live price is in ETF Discount`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
         // ETF range [1.07500 .. 1.08700], eq = 1.08100; Bearish OB [1.08150 .. 1.08350] is strictly in ETF Premium.
-        // Bar 30 confirms MSS inside the OB, then price drops to 1.07920 (ETF Discount < 1.08100) by bar 34.
+        // Bar 29 taps the OB, bar 30 confirms MSS, then price drops to 1.07920 (ETF Discount).
         val cetfCandles = buildClosedCandles(
             35,
             basePrice = 1.07950,
-            highOverride = { if (it == 30) 1.08240 else 1.07980 },
-            lowOverride = { if (it == 30) 1.08060 else 1.07900 },
+            highOverride = { if (it == 29) 1.08240 else 1.07980 },
+            lowOverride = { if (it == 29) 1.08060 else 1.07900 },
             closeOverride = { if (it == 30) 1.08080 else 1.07920 }
         )
         val dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BEARISH)
@@ -1314,24 +1314,20 @@ class SmcDecisionEngineTest {
             nowMs = baseNowMs
         )
 
-        assertFalse("SELL must be rejected when current price/quote is in ETF Discount", snap.isApprovedSignal)
-        assertTrue(
-            "Rejection should mention ETF Discount: ${snap.rejectionReasons}",
-            snap.rejectionReasons.any { it.contains("Discount", ignoreCase = true) }
-        )
+        assertTrue("A prior Premium-array reaction followed by external confirmation remains valid even if price later moves into Discount: ${snap.rejectionReasons}", snap.isApprovedSignal)
     }
 
     @Test
-    fun `BUY setup with CETF confirmation inside ETF Discount OB is rejected if live price is in ETF Premium`() {
+    fun `BUY setup allows later confirmation after Discount OB tap even if live price is in ETF Premium`() {
         val dtfCandles = buildClosedCandles(35, stepMs = 4 * 3_600_000L)
         val etfCandles = buildClosedCandles(35, stepMs = 3_600_000L)
         // ETF range [1.07500 .. 1.08700], eq = 1.08100; Bullish OB [1.07850 .. 1.08050] is strictly in ETF Discount.
-        // Bar 30 confirms CHoCH inside OB, then price rallies above 1.08100 to 1.08280 (ETF Premium).
+        // Bar 29 taps the OB; bar 30 confirms, then price rallies above 1.08100 to 1.08280 (ETF Premium).
         val cetfCandles = buildClosedCandles(
             35,
             basePrice = 1.08250,
-            lowOverride = { if (it == 30) 1.07960 else 1.08220 },
-            highOverride = { if (it == 30) 1.08120 else 1.08290 },
+            lowOverride = { if (it == 29 || it == 30) 1.07960 else 1.08220 },
+            highOverride = { if (it == 29) 1.08030 else if (it == 30) 1.08120 else 1.08290 },
             closeOverride = { if (it == 30) 1.08110 else 1.08280 }
         )
         val dtfSmc = makeSmcResult("EURUSD", "H4", MarketBias.BULLISH)
@@ -1368,11 +1364,7 @@ class SmcDecisionEngineTest {
             nowMs = baseNowMs
         )
 
-        assertFalse("BUY must be rejected when current price/quote is in ETF Premium", snap.isApprovedSignal)
-        assertTrue(
-            "Rejection should mention ETF Premium: ${snap.rejectionReasons}",
-            snap.rejectionReasons.any { it.contains("Premium", ignoreCase = true) }
-        )
+        assertTrue("A prior Discount-array reaction followed by external confirmation remains valid even if price later moves into Premium: ${snap.rejectionReasons}", snap.isApprovedSignal)
     }
 
     @Test

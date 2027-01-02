@@ -192,7 +192,12 @@ object EtfDealingRangeAuthority {
 
         val high = if (bias == MarketBias.BULLISH) endpoint else origin
         val low = if (bias == MarketBias.BULLISH) origin else endpoint
-        if (high.index <= low.index || high.price <= low.price) return null
+        val chronologicalOrderValid = when (bias) {
+            MarketBias.BULLISH -> low.index < high.index
+            MarketBias.BEARISH -> high.index < low.index
+            else -> false
+        }
+        if (!chronologicalOrderValid || high.price <= low.price) return null
         val invalidated = when (bias) {
             MarketBias.BULLISH -> ((low.index + 1) until closedEtfCandles.size).any {
                 closedEtfCandles[it].close < low.price - 1e-9

@@ -91,7 +91,10 @@ class LkFxEngineTest {
             listOf(106.5, 108.8, 106.2, 108.5), // 18
             listOf(108.5, 111.0, 108.0, 110.5), // 19
             listOf(110.5, 114.5, 110.0, 114.0), // 20 HH break
-            listOf(114.0, 116.0, 113.5, 115.2)  // 21
+            listOf(114.0, 116.0, 113.5, 115.2), // 21 external high; confirmed by following candles
+            listOf(115.2, 115.5, 114.2, 114.8), // 22
+            listOf(114.8, 115.0, 113.8, 114.4), // 23
+            listOf(114.4, 114.8, 113.5, 114.0)  // 24
         )
         return prices.mapIndexed { i, p -> makeCandle(i, p[0], p[1], p[2], p[3]) }
     }
