@@ -452,6 +452,71 @@ class EtfDealingRangeAuthorityTest {
         assertTrue(badGeom.eqMidpointErrorPx > 1.5f)
     }
 
+    @Test
+    fun `chart price scale expands to keep dealing range zones visible`() {
+        val range = PremiumDiscountRange(
+            swingHigh = 32.10,
+            swingLow = 27.90,
+            highTimeMs = 2L,
+            lowTimeMs = 1L,
+            currentPrice = 30.00,
+            tier = StructureTier.EXTERNAL,
+            timeframe = "H1",
+            biasContext = MarketBias.BEARISH
+        )
+
+        val bounds = ChartCoordinateMath.calculateVisiblePriceBounds(
+            candleLow = 30.8,
+            candleHigh = 31.2,
+            dealingRange = range,
+            includeDealingRange = true
+        )
+        val geometry = ChartCoordinateMath.verifyPremiumDiscountDrawGeometry(
+            rangeHigh = range.swingHigh,
+            rangeLow = range.swingLow,
+            displayedEq = range.equilibrium,
+            chartLo = bounds.low,
+            chartSpan = bounds.high - bounds.low,
+            topPad = 10f,
+            chartH = 500f
+        )
+
+        assertTrue(bounds.low < range.swingLow)
+        assertTrue(bounds.high > range.swingHigh)
+        assertTrue(geometry.valid, geometry.detail)
+        assertTrue(geometry.highY > 10f)
+        assertTrue(geometry.lowY < 510f)
+    }
+
+    @Test
+    fun `hidden dealing range overlay does not change candle price scale`() {
+        val range = PremiumDiscountRange(
+            swingHigh = 32.10,
+            swingLow = 27.90,
+            highTimeMs = 2L,
+            lowTimeMs = 1L,
+            currentPrice = 30.00,
+            tier = StructureTier.EXTERNAL,
+            timeframe = "H1",
+            biasContext = MarketBias.BEARISH
+        )
+
+        val bounds = ChartCoordinateMath.calculateVisiblePriceBounds(
+            candleLow = 30.8,
+            candleHigh = 31.2,
+            dealingRange = range,
+            includeDealingRange = false
+        )
+        val candleOnly = ChartCoordinateMath.calculateVisiblePriceBounds(
+            candleLow = 30.8,
+            candleHigh = 31.2,
+            dealingRange = null,
+            includeDealingRange = false
+        )
+
+        assertEquals(candleOnly, bounds)
+    }
+
     // 12. Wrong Premium/Discount zone boundary detection
     @Test
     fun `12 premium and discount zone boundaries align strictly to verified EQ 50 percent`() {

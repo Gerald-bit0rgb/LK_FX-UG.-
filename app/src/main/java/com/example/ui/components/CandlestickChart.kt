@@ -129,6 +129,11 @@ fun InteractiveCandlestickChart(
     val indexByTime = remember(candles) {
         candles.mapIndexed { idx, c -> c.openTimeMs to idx }.toMap()
     }
+    val activePdRange = when {
+        isDirectionView -> smc?.premiumDiscount
+        isCetfView -> signalSnapshot?.etfDealingRange ?: etfDealingRange
+        else -> etfDealingRange ?: smc?.premiumDiscount
+    }
     val candleStepMs = remember(candles) {
         if (candles.size < 2) 3_600_000L
         else candles.zipWithNext { a, b -> b.openTimeMs - a.openTimeMs }
@@ -158,7 +163,7 @@ fun InteractiveCandlestickChart(
                     }
                 }
             }
-            .pointerInput(candles, activeDrawingTool, visibleCount, scrollOffset, magnetSnap, overlays, rightAxisW, topPadPx, bottomPadPx) {
+            .pointerInput(candles, activeDrawingTool, visibleCount, scrollOffset, magnetSnap, overlays, activePdRange, rightAxisW, topPadPx, bottomPadPx) {
                 detectTapGestures { offset ->
                     if (candles.isEmpty()) return@detectTapGestures
                     val chartW = (size.width - rightAxisW).coerceAtLeast(100f)
@@ -172,9 +177,14 @@ fun InteractiveCandlestickChart(
                     val slice = candles.subList(startIdx, endIdx)
                     val minP = slice.minOf { it.low }
                     val maxP = slice.maxOf { it.high }
-                    val pad = ((maxP - minP) * 0.08).coerceAtLeast(maxP * 0.0005)
-                    val lo = minP - pad
-                    val hi = maxP + pad
+                    val priceBounds = ChartCoordinateMath.calculateVisiblePriceBounds(
+                        candleLow = minP,
+                        candleHigh = maxP,
+                        dealingRange = activePdRange,
+                        includeDealingRange = overlays.showPremiumDiscount
+                    )
+                    val lo = priceBounds.low
+                    val hi = priceBounds.high
 
                     val localIdx = ((offset.x / chartW) * slice.size).toInt().coerceIn(0, slice.lastIndex)
                     val absIdx = startIdx + localIdx
@@ -238,9 +248,14 @@ fun InteractiveCandlestickChart(
 
             val minRaw = slice.minOf { it.low }
             val maxRaw = slice.maxOf { it.high }
-            val pad = ((maxRaw - minRaw) * 0.08).coerceAtLeast(maxRaw * 0.0005)
-            val lo = minRaw - pad
-            val hi = maxRaw + pad
+            val priceBounds = ChartCoordinateMath.calculateVisiblePriceBounds(
+                candleLow = minRaw,
+                candleHigh = maxRaw,
+                dealingRange = activePdRange,
+                includeDealingRange = overlays.showPremiumDiscount
+            )
+            val lo = priceBounds.low
+            val hi = priceBounds.high
             val span = (hi - lo).coerceAtLeast(1e-9)
 
             fun priceToY(p: Double): Float = ChartCoordinateMath.priceToY(p, lo, span, topPad, chartH)
@@ -340,11 +355,6 @@ fun InteractiveCandlestickChart(
                 }
 
                 // ETF (or DTF when on DTF chart) Dealing Range / 50% Equilibrium / Premium & Discount Zones
-                val activePdRange = when {
-                    isDirectionView -> smc?.premiumDiscount
-                    isCetfView -> signalSnapshot?.etfDealingRange ?: etfDealingRange
-                    else -> etfDealingRange ?: smc?.premiumDiscount
-                }
                 val pdScopePrefix = when {
                     isDirectionView -> "DTF"
                     isCetfView && etfTimeframeCode.isNotBlank() -> "ETF $etfTimeframeCode"
@@ -408,7 +418,7 @@ fun InteractiveCandlestickChart(
                     val premColor = if (isEngineVerified) VioletAccent else AmberWarn
                     val discColor = if (isEngineVerified) CyanInfo else AmberWarn
                     val eqColor = if (isEngineVerified) AmberWarn else BearishRed
-                    val bandAlpha = if (isEngineVerified) 0.065f else 0.03f
+                    val bandAlpha = if (isEngineVerified) 0.14f else 0.08f
 
                     if (eqClamped > highY) {
                         drawRect(premColor.copy(alpha = bandAlpha), Offset(rangeStartX, highY), Size(rangeWidth, eqClamped - highY))
